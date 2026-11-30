@@ -22,6 +22,7 @@ import { cache } from '../cache.js';
 import { MATCHUP_CACHE_VERSION } from './matchup.js';
 import {
     PLAYER_ID_RE,
+    classifySackmannRow,
     cleanText,
     linkRoster,
     normMatchupSurface,
@@ -101,7 +102,13 @@ function parseMatch(raw) {
     }
     const [playerLo, playerHi] = sortPair(playerA, playerB);
     const aIsLo = playerA === playerLo;
-    const level = matchLevel(raw.level, tour);
+    const classified = classifySackmannRow(raw.tourneyLevel, raw.round);
+    // Qualifying (Q1, Q2, …) is not a meeting. The caller may still fold it
+    // into tour-average summaries.
+    if (classified === 'qualifying') return { omit: true };
+    const level = classified === 'tour' || classified === 'challenger'
+        ? classified
+        : matchLevel(raw.level, tour);
     return {
         tour,
         matchKey,
@@ -152,13 +159,15 @@ async function importMatches(env, body) {
     if (body.matches.length > cap) httpError(400, `Too many rows. Send at most ${cap} per request.`);
     const parsed = [];
     let skipped = 0;
+    let omitted = 0;
     for (const raw of body.matches) {
         const row = parseMatch(raw);
+        if (row?.omit) { omitted += 1; continue; }
         if (!row) skipped += 1;
         else parsed.push(row);
     }
     const rows = collapse(parsed, row => `${row.tour}\0${row.matchKey}`);
-    if (!rows.length) return { kind: 'matches', written: 0, skipped, budget: false };
+    if (!rows.length) return { kind: 'matches', written: 0, skipped, omitted, budget: false };
 
     let maxStatDate = '';
     for (const row of rows) {
@@ -183,6 +192,7 @@ async function importMatches(env, body) {
         kind: 'matches',
         written: saved.written,
         skipped,
+        omitted,
         budget: saved.budget === true,
     };
 }

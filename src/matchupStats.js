@@ -14,6 +14,20 @@
 
 export const PLAYER_ID_RE = /^(?:s\d{1,10}|\d{1,10})$/;
 
+// Sackmann qual_chall files mix Challenger main draws with qualifying rounds
+// for tour events and for Challengers. Q1, Q2, Q3, … are qualifying.
+// QF is a quarterfinal and stays a main-draw match.
+const TOUR_LEVELS = new Set(['G', 'M', 'A', 'F', 'D', 'O']);
+
+export function classifySackmannRow(tourneyLevel, round) {
+    const rnd = String(round || '').trim().toUpperCase();
+    if (/^Q\d/.test(rnd)) return 'qualifying';
+    const level = String(tourneyLevel || '').trim().toUpperCase();
+    if (level === 'C') return 'challenger';
+    if (TOUR_LEVELS.has(level)) return 'tour';
+    return null;
+}
+
 export const MATCHUP_WINDOWS = ['career', '2y', '12m'];
 export const MATCHUP_SURFACES = ['all', 'hard', 'clay', 'grass'];
 

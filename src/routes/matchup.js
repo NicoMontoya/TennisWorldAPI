@@ -175,6 +175,9 @@ export async function handleMatchup(request, env) {
     const tourMeetings = meetings.filter(meeting => meeting.level !== 'challenger');
     const record = buildRecord(tourMeetings, lo);
     const tourAvg = tourAverage(yearRows, lo, hi, statsThrough);
+    // Tour-average month rows include Challenger main draws and qualifying
+    // rounds (Q1, Q2, …). Quarterfinals (QF) are main draw, not qualifying.
+    // The flag is true whenever those non-tour-main-draw rows contribute.
     tourAvg.includesChallenger = true;
     const payload = {
         players: [

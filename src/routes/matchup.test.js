@@ -9,6 +9,7 @@ import { RL_PER_MINUTE, rateLimitCacheUrl } from '../security.js';
 import {
     MATCHUP_FILTER_KEYS,
     buildFilters,
+    classifySackmannRow,
     dateInWindow,
     linkRoster,
     monthOverlapsWindow,
@@ -190,6 +191,19 @@ afterEach(() => {
 });
 
 describe('matchup stat math', () => {
+    it('classifies qualifying rounds separately from Challenger main draws and quarterfinals', () => {
+        expect(classifySackmannRow('C', 'R64')).toBe('challenger');
+        expect(classifySackmannRow('C', 'Q1')).toBe('qualifying');
+        expect(classifySackmannRow('G', 'Q2')).toBe('qualifying');
+        expect(classifySackmannRow('M', 'Q1')).toBe('qualifying');
+        expect(classifySackmannRow('A', 'Q2')).toBe('qualifying');
+        expect(classifySackmannRow('G', 'QF')).toBe('tour');
+        expect(classifySackmannRow('M', 'R16')).toBe('tour');
+        expect(classifySackmannRow('F', 'F')).toBe('tour');
+        expect(classifySackmannRow('D', 'RR')).toBe('tour');
+        expect(classifySackmannRow('O', 'F')).toBe('tour');
+    });
+
     it('folds carpet into hard and sorts the pair numerically', () => {
         expect(normMatchupSurface('Carpet')).toBe('hard');
         expect(normMatchupSurface('I.hard')).toBe('hard');
@@ -555,10 +569,11 @@ describe('GET /api/matchup', () => {
             { id: fixture.alcarazId, name: 'Carlos Alcaraz', rank: 2 },
         ]);
         const matches = fixture.matches.map((row, index) => {
-            const challenger = row.level === 'C' || String(row.file).includes('qual_chall');
+            const kind = classifySackmannRow(row.level, row.round);
             return {
-                tour: challenger ? 'ATPCH' : 'ATP',
-                level: challenger ? 'challenger' : 'tour',
+                tour: kind === 'challenger' ? 'ATPCH' : 'ATP',
+                tourneyLevel: row.level,
+                level: kind === 'challenger' ? 'challenger' : 'tour',
                 matchKey: `sa-${index + 1}`,
                 playerA: fixture.sinnerId,
                 playerB: fixture.alcarazId,
@@ -572,6 +587,23 @@ describe('GET /api/matchup', () => {
                 a: row.sinner,
                 b: row.alcaraz,
             };
+        });
+        matches.push({
+            tour: 'ATP',
+            tourneyLevel: 'G',
+            level: 'tour',
+            matchKey: 'wimbledon-q2',
+            playerA: fixture.sinnerId,
+            playerB: fixture.alcarazId,
+            winnerId: fixture.sinnerId,
+            date: '2025-06-24',
+            event: 'Wimbledon',
+            surface: 'Grass',
+            round: 'Q2',
+            score: '6-4 6-2',
+            hasStats: true,
+            a: { svpt: 50, firstIn: 30, firstWon: 20, secondWon: 8, svGms: 10, ace: 2, df: 1, bpSaved: 2, bpFaced: 3 },
+            b: { svpt: 48, firstIn: 28, firstWon: 18, secondWon: 8, svGms: 9, ace: 1, df: 2, bpSaved: 1, bpFaced: 4 },
         });
         // A later Challenger row must not move statsThrough past the newest tour stat.
         matches.push({
@@ -611,7 +643,9 @@ describe('GET /api/matchup', () => {
             matches,
         }), env);
         expect(imported.status).toBe(200);
-        expect((await imported.json()).data.written).toBe(matches.length);
+        const importedBody = await imported.json();
+        expect(importedBody.data.omitted).toBe(1);
+        expect(importedBody.data.written).toBe(matches.length - 1);
 
         const res = await worker.fetch(get(`/api/matchup?a=${fixture.alcarazId}&b=${fixture.sinnerId}`), env);
         const data = (await res.json()).data;
@@ -619,6 +653,10 @@ describe('GET /api/matchup', () => {
         expect(data.record).toMatchObject({ a: 10, b: 7 });
         expect(data.record.a + data.record.b).toBe(17);
         expect(data.meetings.some(meeting => meeting.event === 'Villena CH' && meeting.level === 'challenger')).toBe(true);
+        expect(data.meetings.some(meeting => meeting.round === 'Q2')).toBe(false);
+        expect(data.meetings.some(meeting => meeting.round === 'QF' && meeting.level === 'tour')).toBe(true);
+        expect(JSON.stringify(data.record)).not.toContain('Q2');
+        expect(JSON.stringify(data.meetings)).not.toContain('Q2');
         expect(data.meetings.some(meeting => meeting.event === 'Birmingham CH' && meeting.level === 'challenger')).toBe(true);
         expect(data.lastMeeting.level).toBe('tour');
         expect(data.lastMeeting.date).toBe('2026-04-05');

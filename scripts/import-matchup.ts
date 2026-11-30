@@ -39,6 +39,7 @@ import {
 import {
     addSides,
     buildFilters,
+    classifySackmannRow,
     emptyCounts,
     normMatchupSurface,
     normPlayerName,
@@ -314,9 +315,7 @@ async function main() {
             continue;
         }
         const challengerFile = /qual_chall|qual_itf/.test(file);
-        const matchTour = challengerFile ? `${tourArg}CH` : tourArg;
         for (const cols of table.slice(1)) {
-            if (challengerFile && cell(cols, ix.level) !== 'C') continue;
             const date = isoDate(cell(cols, ix.date));
             if (!date || date < '1991-01-01') continue;
             const wid = cell(cols, ix.wid);
@@ -331,8 +330,13 @@ async function main() {
             const wname = cell(cols, ix.wname);
             const lname = cell(cols, ix.lname);
             const surface = normMatchupSurface(cell(cols, ix.surface));
-            const level = challengerFile ? 'challenger' : 'tour';
-            matches.push({
+            const kind = classifySackmannRow(cell(cols, ix.level), cell(cols, ix.round))
+                || (challengerFile ? 'qualifying' : 'tour');
+            // Qualifying (Q1, Q2, …) is not a meeting. It can still feed the
+            // tour-average summary below. QF is a quarterfinal, not qualifying.
+            const level = kind === 'challenger' ? 'challenger' : 'tour';
+            const matchTour = kind === 'challenger' ? `${tourArg}CH` : tourArg;
+            if (kind !== 'qualifying') matches.push({
                 tour: matchTour,
                 matchKey: `${cell(cols, ix.tid)}-${cell(cols, ix.num)}`,
                 playerA,
@@ -348,7 +352,7 @@ async function main() {
                 a: wSide,
                 b: lSide,
             });
-            if (!challengerFile && hasStats && date > statsThrough) statsThrough = date;
+            if (kind === 'tour' && hasStats && date > statsThrough) statsThrough = date;
             if (hasStats) {
                 statRows += 1;
                 addSummary(summaries, playerA, surface, date, wSide as Side, lSide as Side);
@@ -358,7 +362,7 @@ async function main() {
             const ln = normPlayerName(lname);
             const sinnerWin = wn === 'jannik sinner' && ln === 'carlos alcaraz';
             const alcarazWin = wn === 'carlos alcaraz' && ln === 'jannik sinner';
-            if ((sinnerWin || alcarazWin) && wSide && lSide) {
+            if ((sinnerWin || alcarazWin) && wSide && lSide && kind !== 'qualifying') {
                 spot.push({
                     date,
                     surface,
