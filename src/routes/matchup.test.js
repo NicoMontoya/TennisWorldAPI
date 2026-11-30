@@ -1,0 +1,693 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import worker from '../index.js';
+import { rapidAPI } from '../apiClient.js';
+import { createMemoryD1 } from '../d1Memory.js';
+import { rememberStandings } from '../d1Store.js';
+import { TTL } from '../config.js';
+import { RL_PER_MINUTE, rateLimitCacheUrl } from '../security.js';
+import {
+    MATCHUP_FILTER_KEYS,
+    buildFilters,
+    dateInWindow,
+    linkRoster,
+    monthOverlapsWindow,
+    normMatchupSurface,
+    sortPair,
+} from '../matchupStats.js';
+
+const SECRET = 'test-admin-secret';
+
+function urlOf(req) {
+    return typeof req === 'string' ? req : req.url;
+}
+
+function installCaches() {
+    const store = new Map();
+    globalThis.caches = {
+        default: {
+            async match(req) {
+                const entry = store.get(urlOf(req));
+                if (!entry) return undefined;
+                return new Response(entry.body, { status: 200, headers: entry.headers });
+            },
+            async put(req, response) {
+                const headers = {};
+                response.headers.forEach((v, k) => { headers[k] = v; });
+                store.set(urlOf(req), { body: await response.clone().text(), headers });
+            },
+            async delete(req) {
+                return store.delete(urlOf(req));
+            },
+            _store: store,
+        },
+    };
+    return store;
+}
+
+function mockEnv(extra = {}) {
+    const store = new Map();
+    return {
+        CORS_ORIGIN: '*',
+        ADMIN_SECRET: SECRET,
+        DEMO_MODE: 'false',
+        RAPIDAPI_KEY: 'rapid-key-sentinel',
+        TENNIS_API_KEY: 'tennis-key-sentinel',
+        DB: createMemoryD1(),
+        TENNIS_CACHE: {
+            async get(key, type) {
+                const raw = store.get(key);
+                if (raw === undefined) return null;
+                if (type === 'json' || type?.type === 'json') {
+                    try { return JSON.parse(raw); } catch { return raw; }
+                }
+                return raw;
+            },
+            async put(key, value) { store.set(key, value); },
+            async delete(key) { store.delete(key); },
+            _store: store,
+        },
+        ...extra,
+    };
+}
+
+function watch(env) {
+    const sql = [];
+    const kv = [];
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (text) => {
+        sql.push(String(text).replace(/\s+/g, ' ').trim());
+        return prepare(text);
+    };
+    const get = env.TENNIS_CACHE.get.bind(env.TENNIS_CACHE);
+    env.TENNIS_CACHE.get = async (key, type) => {
+        kv.push(String(key));
+        return get(key, type);
+    };
+    return { sql, kv };
+}
+
+let ipSeq = 1;
+function nextIp() {
+    const n = ipSeq++;
+    return `10.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}`;
+}
+
+function get(path, ip = nextIp()) {
+    return new Request(`https://example.test${path}`, {
+        headers: { 'CF-Connecting-IP': ip },
+    });
+}
+
+function post(path, body, { secret = SECRET, ip = nextIp(), origin = 'https://example.test' } = {}) {
+    const headers = {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': ip,
+    };
+    if (origin) headers.Origin = origin;
+    if (secret != null) headers['x-admin-secret'] = secret;
+    return new Request(`https://example.test${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+    });
+}
+
+function side(over = {}) {
+    return {
+        svpt: 10,
+        firstIn: 6,
+        firstWon: 4,
+        secondWon: 2,
+        svGms: 2,
+        ace: 2,
+        df: 0,
+        bpSaved: 1,
+        bpFaced: 1,
+        ...over,
+    };
+}
+
+function matchBody(over = {}) {
+    const { a, b, ...rest } = over;
+    return {
+        tour: 'ATP',
+        matchKey: '2024-580-1',
+        playerA: '100',
+        playerB: '200',
+        winnerId: '100',
+        date: '2024-06-01',
+        event: 'Paris',
+        surface: 'Hard',
+        round: 'SF',
+        score: '6-4 7-6',
+        hasStats: true,
+        a: side(),
+        b: side({ ace: 0, df: 1, bpSaved: 0 }),
+        ...rest,
+        ...(a ? { a } : {}),
+        ...(b ? { b } : {}),
+    };
+}
+
+async function seedRoster(env, players) {
+    await rememberStandings(env, 'ATP', players.map(player => ({
+        playerKey: player.id,
+        name: player.name,
+        rank: player.rank,
+        tour: 'ATP',
+    })));
+}
+
+function seedH2H(env, idA, idB, matches) {
+    const key = `tw:h2h-v11:ATP:${idA}:${idB}`;
+    return env.TENNIS_CACHE.put(key, JSON.stringify({
+        data: { h2hMatches: matches, surfaceSplits: {} },
+        cachedAt: '2026-05-01T00:00:00.000Z',
+        stale: false,
+    }));
+}
+
+let fetchCalls;
+let pastSpy;
+
+beforeEach(() => {
+    installCaches();
+    fetchCalls = [];
+    globalThis.fetch = vi.fn(async (url) => {
+        fetchCalls.push(String(url));
+        return new Response('upstream', { status: 599 });
+    });
+    pastSpy = vi.spyOn(rapidAPI, 'playerPastMatches').mockRejectedValue(new Error('upstream'));
+});
+
+afterEach(() => {
+    expect(fetchCalls.filter(url => /rapidapi|api-tennis|player\/past-matches/i.test(url))).toEqual([]);
+    expect(pastSpy).not.toHaveBeenCalled();
+    delete globalThis.caches;
+    delete globalThis.fetch;
+    vi.restoreAllMocks();
+});
+
+describe('matchup stat math', () => {
+    it('folds carpet into hard and sorts the pair numerically', () => {
+        expect(normMatchupSurface('Carpet')).toBe('hard');
+        expect(normMatchupSurface('I.hard')).toBe('hard');
+        expect(normMatchupSurface('Clay')).toBe('clay');
+        expect(normMatchupSurface('Grass')).toBe('grass');
+        expect(sortPair('1000', '999')).toEqual(['999', '1000']);
+        expect(sortPair('s10', '10')).toEqual(['10', 's10']);
+        expect(MATCHUP_FILTER_KEYS).toHaveLength(12);
+        expect(MATCHUP_FILTER_KEYS.some(key => key.includes('carpet'))).toBe(false);
+    });
+
+    it('computes counting-stat percentages and leaves a zero-attempt stat null', () => {
+        // One meeting. Aces are per service game (8/12), not per match (8).
+        const filters = buildFilters([{
+            date: '2025-06-01',
+            surface: 'hard',
+            a: { svpt: 80, firstIn: 48, firstWon: 36, secondWon: 16, svGms: 12, ace: 8, df: 3, bpSaved: 4, bpFaced: 6 },
+            b: { svpt: 70, firstIn: 42, firstWon: 28, secondWon: 12, svGms: 11, ace: 4, df: 2, bpSaved: 2, bpFaced: 5 },
+        }], '2026-05-25');
+        const a = filters['career-all'].a;
+        expect(filters['career-all'].n).toBe(1);
+        expect(a.pointsWonPct).toBe(54.7);
+        expect(a.firstServeInPct).toBe(60);
+        expect(a.firstServeWonPct).toBe(75);
+        expect(a.secondServeWonPct).toBe(50);
+        expect(a.serviceGamesHeldPct).toBe(83.3);
+        expect(a.returnGamesWonPct).toBe(27.3);
+        expect(a.returnPointsWonPct).toBe(42.9);
+        expect(a.breakPointsSaved).toEqual({ won: 4, total: 6, pct: 66.7 });
+        expect(a.breakPointsConverted).toEqual({ won: 3, total: 5, pct: 60 });
+        expect(a.acesPerServiceGame).toBe(0.67);
+        expect(a.doubleFaultsPerServiceGame).toBe(0.25);
+        expect(a.acesPerServiceGame).not.toBe(8);
+
+        const empty = buildFilters([{
+            date: '2025-06-01',
+            surface: 'hard',
+            a: { svpt: 0, firstIn: 0, firstWon: 0, secondWon: 0, svGms: 0, ace: 0, df: 0, bpSaved: 0, bpFaced: 0 },
+            b: { svpt: 4, firstIn: 2, firstWon: 1, secondWon: 1, svGms: 1, ace: 0, df: 0, bpSaved: 0, bpFaced: 0 },
+        }], null);
+        expect(empty['career-all'].a.firstServeInPct).toBeNull();
+        expect(empty['career-all'].a.breakPointsSaved).toBeNull();
+        expect(empty['career-all'].a.acesPerServiceGame).toBeNull();
+        expect(empty['12m-all'].n).toBe(0);
+    });
+
+    it('anchors last-12-months and last-2-years to the dataset date', () => {
+        const anchor = '2026-05-25';
+        expect(dateInWindow('2025-05-25', '12m', anchor)).toBe(true);
+        expect(dateInWindow('2025-05-24', '12m', anchor)).toBe(false);
+        expect(dateInWindow('2024-05-25', '2y', anchor)).toBe(true);
+        expect(dateInWindow('2024-05-24', '2y', anchor)).toBe(false);
+        expect(dateInWindow('1991-01-01', 'career', anchor)).toBe(true);
+        expect(monthOverlapsWindow(2025, 5, '12m', anchor)).toBe(true);
+        expect(monthOverlapsWindow(2025, 4, '12m', anchor)).toBe(false);
+        expect(monthOverlapsWindow(2024, 1, '2y', anchor)).toBe(false);
+        expect(monthOverlapsWindow(2024, 5, '2y', anchor)).toBe(true);
+    });
+
+    it('logs only the top 200 and skips ambiguous names', () => {
+        const linked = linkRoster([
+            { playerId: '47275', name: 'Jannik Sinner', rank: 1 },
+            { playerId: '33648', name: 'Carlos Alcaraz', rank: 2 },
+            { playerId: '7', name: 'Alex Smith', rank: 4 },
+            { playerId: '8', name: 'Nobody Known', rank: 12 },
+            { playerId: '9', name: 'Deep Cut', rank: 250 },
+        ], {
+            'jannik sinner': ['206173'],
+            'carlos alcaraz': ['207989'],
+            'alex smith': ['111', '222'],
+        });
+        expect(linked.mapped.map(row => row.playerId)).toEqual(['47275', '33648']);
+        expect(linked.ambiguousTop200).toEqual([
+            { name: 'Alex Smith', rank: 4, playerId: '7', sackmannIds: ['111', '222'] },
+        ]);
+        expect(linked.unmatchedTop200).toEqual([
+            { name: 'Nobody Known', rank: 12, playerId: '8' },
+        ]);
+    });
+});
+
+describe('GET /api/matchup', () => {
+    it('makes zero RapidAPI fetches on a cache miss and on a cache hit', async () => {
+        const env = mockEnv();
+        const seen = watch(env);
+        await seedRoster(env, [
+            { id: '100', name: 'Jannik Sinner', rank: 1 },
+            { id: '200', name: 'Carlos Alcaraz', rank: 2 },
+        ]);
+        const imported = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody()],
+        }), env);
+        expect(imported.status).toBe(200);
+
+        seen.sql.length = 0;
+        seen.kv.length = 0;
+        const first = await worker.fetch(get('/api/matchup?a=200&b=100'), env);
+        const miss = await first.json();
+        expect(first.status).toBe(200);
+        expect(miss.ok).toBe(true);
+        expect(miss.data.players.map(player => player.id)).toEqual(['100', '200']);
+        expect(seen.sql.length).toBeLessThanOrEqual(5);
+        expect(seen.kv.length).toBeLessThanOrEqual(4);
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+
+        const sqlAfterMiss = seen.sql.length;
+        const kvAfterMiss = seen.kv.length;
+        const second = await worker.fetch(get('/api/matchup?a=100&b=200'), env);
+        const hit = await second.json();
+        expect(second.status).toBe(200);
+        expect(hit.data.players.map(player => player.id)).toEqual(['100', '200']);
+        expect(seen.sql.length).toBe(sqlAfterMiss);
+        expect(seen.kv.length).toBe(kvAfterMiss);
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+        expect(second.headers.get('Cache-Control')).toBe(`public, max-age=${TTL.matchup}`);
+    });
+
+    it('returns 200 with H2H-cache record and empty stats for a listed player with no Sackmann link', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Listed One', rank: 5 },
+            { id: '200', name: 'Listed Two', rank: 8 },
+        ]);
+        await seedH2H(env, '100', '200', [
+            {
+                date: '2024-03-01',
+                tournamentName: 'Indian Wells',
+                surface: 'Hard',
+                round: 'Quarterfinal',
+                winner: 'First Player',
+                player1Key: '100',
+                player2Key: '200',
+                player1Name: 'Listed One',
+                player2Name: 'Listed Two',
+                finalResult: '6-3 6-4',
+                setScores: [{ p1: 6, p2: 3 }, { p1: 6, p2: 4 }],
+            },
+            {
+                date: '2025-11-02',
+                tournamentName: 'Paris',
+                surface: 'Hard',
+                round: 'Semifinal',
+                winner: 'Second Player',
+                player1Key: '100',
+                player2Key: '200',
+                finalResult: '7-6(5) 6-4',
+                setScores: [{ p1: 6, p2: 7, tiebreak: { p1: 7, p2: 5 } }, { p1: 4, p2: 6 }],
+            },
+        ]);
+        const res = await worker.fetch(get('/api/matchup?a=100&b=200'), env);
+        const body = await res.json();
+        expect(res.status).toBe(200);
+        expect(body.data.players).toEqual([
+            { id: '100', name: 'Listed One', rank: 5 },
+            { id: '200', name: 'Listed Two', rank: 8 },
+        ]);
+        expect(body.data.record).toEqual({ a: 1, b: 1, bySurface: { hard: { a: 1, b: 1 } } });
+        expect(body.data.meetings).toHaveLength(2);
+        expect(body.data.meetings.every(meeting => meeting.hasStats === false)).toBe(true);
+        expect(body.data.lastMeeting).toMatchObject({
+            date: '2025-11-02',
+            event: 'Paris',
+            round: 'SF',
+            winnerId: '200',
+            hasStats: false,
+        });
+        expect(body.data.recordAsOf).toBe('2025-11-02');
+        expect(body.data.statsThrough).toBeNull();
+        for (const block of Object.values(body.data.stats)) expect(block.n).toBe(0);
+        for (const block of Object.values(body.data.tourAvg)) {
+            expect(block.a.n).toBe(0);
+            expect(block.b.n).toBe(0);
+        }
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('returns a generic 400 for a same-id pair and a generic 404 for an unknown id, echoing neither', async () => {
+        const env = mockEnv();
+        const seen = watch(env);
+        await seedRoster(env, [{ id: '100', name: 'Listed One', rank: 5 }]);
+        seen.sql.length = 0;
+        seen.kv.length = 0;
+
+        const same = await worker.fetch(get('/api/matchup?a=5550001&b=5550001'), env);
+        const sameText = await same.text();
+        expect(same.status).toBe(400);
+        expect(JSON.parse(sameText)).toEqual({ ok: false, error: 'Invalid matchup.' });
+        expect(sameText).not.toContain('5550001');
+        expect(same.headers.get('Cache-Control')).toBe('no-store');
+
+        const junk = await worker.fetch(get('/api/matchup?a=not-an-id&b=100'), env);
+        const junkText = await junk.text();
+        expect(junk.status).toBe(400);
+        expect(junkText).not.toContain('not-an-id');
+        expect(seen.sql).toEqual([]);
+        expect(seen.kv).toEqual([]);
+
+        const missing = await worker.fetch(get('/api/matchup?a=100&b=24681357'), env);
+        const missingText = await missing.text();
+        expect(missing.status).toBe(404);
+        expect(JSON.parse(missingText)).toEqual({ ok: false, error: "We couldn't find this matchup." });
+        expect(missingText).not.toContain('24681357');
+        expect(missingText).not.toContain('100');
+        expect(missing.headers.get('Cache-Control')).toBe('no-store');
+        expect(seen.sql.some(sql => sql.includes('matchup_matches'))).toBe(false);
+        expect(seen.kv.length).toBeLessThanOrEqual(4);
+        expect(seen.sql.length).toBeLessThanOrEqual(2);
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('does not treat a stat row alone as a known player', async () => {
+        const env = mockEnv();
+        const imported = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({ playerA: '888001', playerB: '888002', winnerId: '888001' })],
+        }), env);
+        expect(imported.status).toBe(200);
+        const missing = await worker.fetch(get('/api/matchup?a=888001&b=888002'), env);
+        const text = await missing.text();
+        expect(missing.status).toBe(404);
+        expect(text).not.toContain('888001');
+        expect(text).not.toContain('888002');
+
+        await seedRoster(env, [
+            { id: '888001', name: 'Now Listed', rank: 20 },
+            { id: '888002', name: 'Also Listed', rank: 21 },
+        ]);
+        const res = await worker.fetch(get('/api/matchup?a=888002&b=888001'), env);
+        const body = await res.json();
+        expect(res.status).toBe(200);
+        expect(body.data.players[0]).toMatchObject({ id: '888001', name: 'Now Listed' });
+        expect(body.data.stats['career-all'].n).toBe(1);
+    });
+
+    it('keeps live-feed meetings in the record and out of the stat sample', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Jannik Sinner', rank: 1 },
+            { id: '200', name: 'Carlos Alcaraz', rank: 2 },
+        ]);
+        const matches = [
+            matchBody({ matchKey: 'm1', date: '2024-01-15', surface: 'Hard' }),
+            matchBody({ matchKey: 'm2', date: '2025-06-01', surface: 'Clay', winnerId: '200' }),
+            matchBody({ matchKey: 'm3', date: '2026-05-20', surface: 'Grass' }),
+            matchBody({ matchKey: 'm4', date: '2026-12-01', surface: 'Hard', hasStats: false, a: undefined, b: undefined }),
+        ];
+        const imported = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches,
+        }), env);
+        expect((await imported.json()).data.written).toBe(4);
+        await seedH2H(env, '200', '100', [{
+            date: '2026-11-01',
+            tournamentName: 'Paris',
+            surface: 'Hard',
+            round: 'F',
+            winner: 'First Player',
+            player1Key: '200',
+            player2Key: '100',
+            finalResult: '6-4 6-4',
+            setScores: [{ p1: 6, p2: 4 }, { p1: 6, p2: 4 }],
+        }]);
+        const res = await worker.fetch(get('/api/matchup?a=100&b=200'), env);
+        const data = (await res.json()).data;
+        expect(data.statsThrough).toBe('2026-05-20');
+        expect(data.recordAsOf).toBe('2026-12-01');
+        expect(data.record.a + data.record.b).toBe(5);
+        expect(data.meetings.find(meeting => meeting.date === '2026-11-01').hasStats).toBe(false);
+        expect(data.meetings.find(meeting => meeting.date === '2026-12-01').hasStats).toBe(false);
+        expect(data.stats['career-all'].n).toBe(3);
+        expect(data.stats['12m-all'].n).toBe(2);
+        expect(data.stats['2y-all'].n).toBe(2);
+        expect(data.stats['career-grass'].n).toBe(1);
+        expect(data.stats['career-hard'].n).toBe(1);
+        // 2 aces / 2 service games on each of 3 stat matches → 1, not 2 per match.
+        expect(data.stats['career-all'].a.acesPerServiceGame).toBe(1);
+        expect(data.stats['career-all'].b.doubleFaultsPerServiceGame).toBe(0.5);
+    });
+
+    it('counts a carpet meeting as hard and orients stats after sorting the pair', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Low', rank: 1 },
+            { id: '200', name: 'High', rank: 2 },
+        ]);
+        await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({
+                surface: 'Carpet',
+                event: 'Indoor Cup',
+                playerA: '200',
+                playerB: '100',
+                winnerId: '100',
+                a: side({ ace: 9, svGms: 2 }),
+                b: side({ ace: 1, svGms: 2 }),
+            })],
+        }), env);
+        const data = (await (await worker.fetch(get('/api/matchup?b=200&a=100'), env)).json()).data;
+        expect(data.meetings[0].surface).toBe('hard');
+        expect(data.record.bySurface.grass).toBeUndefined();
+        expect(data.record.bySurface.hard).toEqual({ a: 1, b: 0 });
+        expect(data.stats['career-hard'].n).toBe(1);
+        expect(data.stats['career-grass'].n).toBe(0);
+        expect(data.stats['career-all'].a.acesPerServiceGame).toBe(0.5);
+        expect(JSON.stringify(data.stats)).not.toMatch(/carpet/i);
+    });
+
+    it('rate limits per IP with the retry copy and does not call upstream', async () => {
+        const env = mockEnv();
+        const ip = '203.0.113.77';
+        await caches.default.put(rateLimitCacheUrl('matchup', ip), new Response(
+            JSON.stringify({ count: RL_PER_MINUTE.max, windowStart: Date.now() }),
+            { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=60' } },
+        ));
+        const res = await worker.fetch(get('/api/matchup?a=100&b=200', ip), env);
+        const text = await res.text();
+        expect(res.status).toBe(429);
+        expect(text).toMatch(/Too many requests\. Try again in \d+s\./);
+        expect(res.headers.get('Retry-After')).toMatch(/^\d+$/);
+        expect(text).not.toContain('100');
+        expect(text).not.toContain('200');
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('POST /api/admin/import-matchup', () => {
+    it('rejects a missing secret without echoing it', async () => {
+        const env = mockEnv();
+        const res = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [],
+        }, { secret: 'SENTINEL_SECRET_VALUE' }), env);
+        const text = await res.text();
+        expect(res.status).toBe(401);
+        expect(JSON.parse(text)).toEqual({ ok: false, error: 'Unauthorized' });
+        expect(text).not.toContain('SENTINEL_SECRET_VALUE');
+    });
+
+    it('caps the chunk, upserts matches, and never moves statsThrough backwards', async () => {
+        const env = mockEnv({ D1_BACKFILL_BATCH: '2' });
+        const tooMany = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [
+                matchBody({ matchKey: 'a-1', event: 'EVENT_SENTINEL_XYZ' }),
+                matchBody({ matchKey: 'a-2' }),
+                matchBody({ matchKey: 'a-3' }),
+            ],
+        }), env);
+        const tooManyText = await tooMany.text();
+        expect(tooMany.status).toBe(400);
+        expect(tooManyText).toContain('at most 2');
+        expect(tooManyText).not.toContain('EVENT_SENTINEL_XYZ');
+        expect(env.DB._tables.matchup_matches).toHaveLength(0);
+
+        const first = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [
+                matchBody({ matchKey: 'pair-1', date: '2024-01-01', score: '6-0 6-0' }),
+                matchBody({ matchKey: 'pair-2', date: '2026-05-25', hasStats: true }),
+            ],
+        }), env);
+        expect((await first.json()).data.written).toBe(2);
+
+        const again = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({ matchKey: 'pair-1', date: '2024-01-01', score: '7-5 6-3' })],
+        }), env);
+        expect((await again.json()).data.written).toBe(1);
+        expect(env.DB._tables.matchup_matches).toHaveLength(2);
+        expect(env.DB._tables.matchup_matches.find(row => row.match_key === 'pair-1').score).toBe('7-5 6-3');
+
+        const older = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({ matchKey: 'pair-3', date: '2020-06-01' })],
+        }), env);
+        expect((await older.json()).data.written).toBe(1);
+        const dateless = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({ matchKey: 'pair-4', date: '2026-12-01', hasStats: false })],
+        }), env);
+        expect((await dateless.json()).data.written).toBe(1);
+        const through = env.DB._tables.matchup_meta.find(row => row.key === 'stats_through');
+        expect(through.value).toBe('2026-05-25');
+    });
+
+    it('replaces a month summary instead of adding it, and returns the top-200 log', async () => {
+        const env = mockEnv({ D1_BACKFILL_BATCH: '1' });
+        const month = {
+            playerId: '100',
+            surface: 'hard',
+            year: 2026,
+            month: 5,
+            matches: 10,
+            svpt: 100, firstIn: 60, firstWon: 40, secondWon: 20, svGms: 20,
+            ace: 10, df: 4, bpSaved: 8, bpFaced: 10,
+            oppSvpt: 90, oppFirstWon: 30, oppSecondWon: 20, oppSvGms: 18,
+            oppBpSaved: 4, oppBpFaced: 9,
+        };
+        await worker.fetch(post('/api/admin/import-matchup', { kind: 'summaries', rows: [month] }), env);
+        await worker.fetch(post('/api/admin/import-matchup', { kind: 'summaries', rows: [month] }), env);
+        expect(env.DB._tables.matchup_player_year).toHaveLength(1);
+        expect(env.DB._tables.matchup_player_year[0].matches).toBe(10);
+
+        const roster = [
+            { playerId: '100', name: 'Jannik Sinner', rank: 1 },
+            { playerId: '500', name: 'Carlos Alcaraz', rank: 2 },
+            { playerId: '200', name: 'Alex Smith', rank: 4 },
+            { playerId: '300', name: 'Nobody Known', rank: 12 },
+            { playerId: '400', name: 'Deep Cut', rank: 250 },
+        ];
+        const byName = {
+            'jannik sinner': ['206173'],
+            'carlos alcaraz': ['207989'],
+            'alex smith': ['111', '222'],
+        };
+        const first = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'id-map',
+            tour: 'ATP',
+            roster,
+            byName,
+            offset: 0,
+        }), env);
+        const page = (await first.json()).data;
+        expect(page.written).toBe(1);
+        expect(page.mapped).toBe(2);
+        expect(page.nextOffset).toBe(1);
+        expect(page.unmatchedTop200.map(row => row.playerId)).toEqual(['300']);
+        expect(page.ambiguousTop200.map(row => row.playerId)).toEqual(['200']);
+        expect(page.unmatchedTop200.some(row => row.rank === 250)).toBe(false);
+
+        const second = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'id-map',
+            tour: 'ATP',
+            roster,
+            byName,
+            offset: page.nextOffset,
+        }), env);
+        expect((await second.json()).data.nextOffset).toBeNull();
+        expect(env.DB._tables.matchup_id_map).toHaveLength(2);
+
+        const again = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'id-map',
+            tour: 'ATP',
+            roster,
+            byName,
+        }), env);
+        expect((await again.json()).data.written).toBe(1);
+        expect(env.DB._tables.matchup_id_map).toHaveLength(2);
+
+        const unknown = await worker.fetch(get('/api/matchup?a=100&b=300'), env);
+        const unknownText = await unknown.text();
+        expect(unknown.status).toBe(404);
+        expect(unknownText).not.toContain('300');
+        const linked = await worker.fetch(get('/api/matchup?a=500&b=100'), env);
+        const linkedBody = await linked.json();
+        expect(linked.status).toBe(200);
+        expect(linkedBody.data.players).toEqual([
+            { id: '100', name: 'Jannik Sinner', rank: null },
+            { id: '500', name: 'Carlos Alcaraz', rank: null },
+        ]);
+        expect(linkedBody.data.stats['career-all'].n).toBe(0);
+        expect(linkedBody.data.tourAvg['career-hard'].a.n).toBe(10);
+        expect(linkedBody.data.tourAvg['12m-hard'].a.n).toBe(0);
+    });
+
+    it('still returns the top-200 log when the daily write budget is closed', async () => {
+        const env = mockEnv({ D1_DAILY_WRITE_BUDGET: '0' });
+        const res = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'id-map',
+            tour: 'ATP',
+            roster: [
+                { playerId: '16', name: 'Linked Ace', rank: 1 },
+                { playerId: '15', name: 'Unmatched Ace', rank: 3 },
+            ],
+            byName: { 'linked ace': ['999'] },
+        }), env);
+        const data = (await res.json()).data;
+        expect(res.status).toBe(200);
+        expect(data.written).toBe(0);
+        expect(data.budget).toBe(true);
+        expect(data.unmatchedTop200).toEqual([
+            { name: 'Unmatched Ace', rank: 3, playerId: '15' },
+        ]);
+        expect(env.DB._tables.matchup_id_map).toHaveLength(0);
+    });
+});
+
+describe('matchup migration', () => {
+    it('creates the pair, summary, and id-map tables and does not add a carpet surface', () => {
+        const sql = readFileSync(new URL('../../migrations/0004_matchup.sql', import.meta.url), 'utf8');
+        expect(sql).toContain('CREATE TABLE IF NOT EXISTS matchup_matches');
+        expect(sql).toContain('CREATE TABLE IF NOT EXISTS matchup_player_year');
+        expect(sql).toContain('CREATE TABLE IF NOT EXISTS matchup_id_map');
+        expect(sql).toContain('Carpet is stored as hard');
+        expect(sql).not.toContain("'carpet'");
+    });
+});

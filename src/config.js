@@ -19,6 +19,7 @@ export const TTL = {
     tournaments:   48 * 60 * 60,  // 48 hr  — tournament schedule rarely changes
     players:       72 * 60 * 60,  // 72 hr  — player stats/profiles, very stable
     h2h:           48 * 60 * 60,  // 48 hr  — new H2H results are rare events
+    matchup:       48 * 60 * 60,  // 48 hr  — public pair payload; one edge key for both orders
     // playerStats past-matches. Shared so PR #17 (player route guards) can
     // import this instead of keeping a local 6h literal.
     playerPastMatches: 24 * 60 * 60,

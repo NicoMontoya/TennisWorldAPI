@@ -1,6 +1,6 @@
 // In-memory D1 double for tests. Understands the statements d1Store.js sends.
 
-const TABLES = ['tournaments', 'draws', 'fixtures', 'standings', 'd1_write_ledger', 'api_tennis_lists', 'call_tally', 'invites', 'picks'];
+const TABLES = ['tournaments', 'draws', 'fixtures', 'standings', 'd1_write_ledger', 'api_tennis_lists', 'call_tally', 'invites', 'picks', 'matchup_matches', 'matchup_player_year', 'matchup_id_map', 'matchup_meta'];
 const PK = {
     tournaments: ['tour', 'tournament_key'],
     draws: ['tour', 'tournament_key'],
@@ -11,6 +11,10 @@ const PK = {
     call_tally: ['provider', 'utc_day'],
     invites: ['hash'],
     picks: ['member_id', 'match_key'],
+    matchup_matches: ['tour', 'match_key'],
+    matchup_player_year: ['player_id', 'surface', 'year', 'month'],
+    matchup_id_map: ['tour', 'sackmann_id'],
+    matchup_meta: ['key'],
 };
 
 function claimCallTally(tables, args) {
@@ -172,6 +176,33 @@ export function createMemoryD1() {
     }
 
     function query(sql, args) {
+        if (sql.includes('FROM matchup_matches')) {
+            return tables.matchup_matches
+                .filter(row => row.player_lo === args[0] && row.player_hi === args[1])
+                .map(row => ({ ...row }));
+        }
+        if (sql.includes('FROM matchup_player_year')) {
+            const ids = new Set(args.map(value => String(value)));
+            return tables.matchup_player_year
+                .filter(row => ids.has(String(row.player_id)))
+                .map(row => ({ ...row }));
+        }
+        if (sql.includes('FROM matchup_id_map')) {
+            const ids = new Set(args.map(value => String(value)));
+            return tables.matchup_id_map
+                .filter(row => ids.has(String(row.player_id)))
+                .map(row => ({ ...row }));
+        }
+        if (sql.includes('FROM matchup_meta')) {
+            const row = tables.matchup_meta.find(item => item.key === args[0]);
+            return row ? [{ value: row.value }] : [];
+        }
+        if (sql.includes('FROM standings') && sql.includes('player_key = ?')) {
+            const ids = new Set(args.map(value => String(value)));
+            return tables.standings
+                .filter(row => ids.has(String(row.player_key)))
+                .map(row => ({ ...row }));
+        }
         if (sql.includes('FROM picks')) {
             let rows = tables.picks;
             if (sql.includes('member_id = ?') && sql.includes('match_key = ?')) {
