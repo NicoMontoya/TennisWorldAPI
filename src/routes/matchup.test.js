@@ -212,6 +212,8 @@ describe('matchup stat math', () => {
         const a = filters['career-all'].a;
         expect(filters['career-all'].n).toBe(1);
         expect(a.pointsWonPct).toBe(54.7);
+        expect(filters['career-all'].b.pointsWonPct).toBe(45.3);
+        expect(Math.round((a.pointsWonPct + filters['career-all'].b.pointsWonPct) * 10)).toBe(1000);
         expect(a.firstServeInPct).toBe(60);
         expect(a.firstServeWonPct).toBe(75);
         expect(a.secondServeWonPct).toBe(50);
@@ -262,6 +264,18 @@ describe('matchup stat math', () => {
         expect(a.breakPointChances).not.toBe(a.breakPointsFaced);
         expect(b.breakPointsWon).toBe(a.breakPointsFaced - a.breakPointsSaved);
         expect(b.breakPointChances).toBe(a.breakPointsFaced);
+
+        // 201 of 2000 points rounds to 10.1, and the complement rounds to 90.0.
+        // Publishing both rounded shares would sum to 100.1. B is 100 - A.
+        const split = buildFilters([{
+            date: '2025-01-01',
+            surface: 'clay',
+            a: { svpt: 2000, firstIn: 201, firstWon: 201, secondWon: 0, svGms: 1, ace: 0, df: 0, bpSaved: 0, bpFaced: 0 },
+            b: { svpt: 0, firstIn: 0, firstWon: 0, secondWon: 0, svGms: 1, ace: 0, df: 0, bpSaved: 0, bpFaced: 0 },
+        }], null)['career-clay'];
+        expect(split.a.pointsWonPct).toBe(10.1);
+        expect(split.b.pointsWonPct).toBe(89.9);
+        expect(Math.round((split.a.pointsWonPct + split.b.pointsWonPct) * 10)).toBe(1000);
     });
 
     it('anchors last-12-months and last-2-years to the dataset date', () => {
@@ -597,6 +611,17 @@ describe('GET /api/matchup', () => {
             const right = serve(rows, bWho);
             expect(a.returnPointsWonPct, key).toBe(pct(right.svpt - right.firstWon - right.secondWon, right.svpt));
             expect(b.returnPointsWonPct, key).toBe(pct(left.svpt - left.firstWon - left.secondWon, left.svpt));
+            const den = left.svpt + right.svpt;
+            if (!den) {
+                expect(a.pointsWonPct, key).toBeNull();
+                expect(b.pointsWonPct, key).toBeNull();
+            } else {
+                const aWon = (left.firstWon + left.secondWon) + (right.svpt - right.firstWon - right.secondWon);
+                const aPct = pct(aWon, den);
+                expect(a.pointsWonPct, key).toBe(aPct);
+                expect(b.pointsWonPct, key).toBe(complement(aPct));
+                expect(Math.round((a.pointsWonPct + b.pointsWonPct) * 10), key).toBe(1000);
+            }
         }
     });
 

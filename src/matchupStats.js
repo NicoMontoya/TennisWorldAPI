@@ -221,6 +221,20 @@ function returnPointsPct(server) {
     return pct(lost, server.svpt);
 }
 
+function servePointsWon(counts) {
+    return (counts?.firstWon || 0) + (counts?.secondWon || 0);
+}
+
+// One point pool. A's share is rounded, and B is that figure's complement,
+// so the published percentages add to 100.
+function totalPointsPct(countsA, countsB) {
+    const den = (countsA?.svpt || 0) + (countsB?.svpt || 0);
+    if (den <= 0) return { a: null, b: null };
+    const aWon = servePointsWon(countsA) + (countsB.svpt - servePointsWon(countsB));
+    const aPct = pct(Math.min(den, aWon), den);
+    return { a: aPct, b: complementPct(aPct) };
+}
+
 function breaksAgainst(server) {
     if (!server || !server.bpFaced) return { won: null, chances: null };
     return {
@@ -272,6 +286,9 @@ export function pairStats(countsA, countsB) {
     const b = ownServeStat(countsB);
     const aBreaks = breaksAgainst(countsB);
     const bBreaks = breaksAgainst(countsA);
+    const points = totalPointsPct(countsA, countsB);
+    a.pointsWonPct = points.a;
+    b.pointsWonPct = points.b;
     a.returnGamesWonPct = complementPct(b.serviceGamesHeldPct);
     b.returnGamesWonPct = complementPct(a.serviceGamesHeldPct);
     a.returnPointsWonPct = returnPointsPct(countsB);
