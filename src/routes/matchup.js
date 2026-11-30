@@ -36,7 +36,7 @@ import {
     readStatsThrough,
 } from '../matchupStore.js';
 
-export const MATCHUP_CACHE_VERSION = 'matchup-v1';
+export const MATCHUP_CACHE_VERSION = 'matchup-v2';
 
 // One roster read, one id-map read, one meta read, one pair read, one
 // summary read. H2H is at most both orders on both tours.
@@ -74,6 +74,7 @@ function meetingFromRow(row) {
         score: cleanText(row.score, 80),
         winnerId: String(row.winner_id || ''),
         hasStats: Number(row.has_stats) === 1,
+        level: row.level === 'challenger' ? 'challenger' : 'tour',
     };
 }
 
@@ -158,7 +159,9 @@ export async function handleMatchup(request, env) {
         const meeting = meetingFromRow(row);
         if (!meeting || (meeting.winnerId !== lo && meeting.winnerId !== hi)) continue;
         storedMeetings.push(meeting);
-        if (meeting.hasStats) {
+        // Head-to-head percentages use tour meetings only. Challenger rows
+        // stay on the meetings list.
+        if (meeting.hasStats && meeting.level === 'tour') {
             statMatches.push({
                 date: meeting.date,
                 surface: meeting.surface,
@@ -169,19 +172,22 @@ export async function handleMatchup(request, env) {
     }
 
     const meetings = mergeMeetings(storedMeetings, h2h.meetings);
-    const record = buildRecord(meetings, lo);
+    const tourMeetings = meetings.filter(meeting => meeting.level !== 'challenger');
+    const record = buildRecord(tourMeetings, lo);
+    const tourAvg = tourAverage(yearRows, lo, hi, statsThrough);
+    tourAvg.includesChallenger = true;
     const payload = {
         players: [
             profile(lo, roster, mapped, h2h.names),
             profile(hi, roster, mapped, h2h.names),
         ],
         record,
-        lastMeeting: meetings[0] || null,
+        lastMeeting: tourMeetings[0] || null,
         meetings,
         stats: statMatches.length ? buildFilters(statMatches, statsThrough) : emptyFilters(),
-        tourAvg: tourAverage(yearRows, lo, hi, statsThrough),
+        tourAvg,
         statsThrough,
-        recordAsOf: meetings[0]?.date || null,
+        recordAsOf: tourMeetings[0]?.date || null,
     };
 
     await cache.setEdge(TTL.matchup, payload, MATCHUP_CACHE_VERSION, lo, hi);

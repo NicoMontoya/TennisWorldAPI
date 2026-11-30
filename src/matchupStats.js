@@ -400,6 +400,9 @@ export function meetingFromH2H(match) {
         score: scoreWinnerFirst(match, p1Won),
         winnerId,
         hasStats: false,
+        // Live-feed and stored H2H rows are tour results. Challenger level
+        // comes only from imported Sackmann challenger rows.
+        level: 'tour',
     };
 }
 

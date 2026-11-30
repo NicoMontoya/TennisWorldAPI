@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS matchup_matches (
     round TEXT NOT NULL,
     score TEXT NOT NULL,
     has_stats INTEGER NOT NULL CHECK (has_stats IN (0, 1)),
+    -- tour meetings feed the record and the head-to-head stat blocks.
+    -- challenger meetings stay in the meetings list and in tour averages.
+    level TEXT NOT NULL CHECK (level IN ('tour', 'challenger')),
     lo_svpt INTEGER,
     lo_first_in INTEGER,
     lo_first_won INTEGER,
@@ -91,8 +94,8 @@ CREATE TABLE IF NOT EXISTS matchup_id_map (
 CREATE INDEX IF NOT EXISTS matchup_id_map_player
     ON matchup_id_map (player_id);
 
--- stats_through is the newest match_date imported with has_stats = 1.
--- It is never a hard-coded date.
+-- stats_through is the newest tour-level match_date imported with has_stats = 1.
+-- Challenger rows do not move it. It is never a hard-coded date.
 CREATE TABLE IF NOT EXISTS matchup_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

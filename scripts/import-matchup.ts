@@ -331,6 +331,7 @@ async function main() {
             const wname = cell(cols, ix.wname);
             const lname = cell(cols, ix.lname);
             const surface = normMatchupSurface(cell(cols, ix.surface));
+            const level = challengerFile ? 'challenger' : 'tour';
             matches.push({
                 tour: matchTour,
                 matchKey: `${cell(cols, ix.tid)}-${cell(cols, ix.num)}`,
@@ -343,10 +344,11 @@ async function main() {
                 round: cell(cols, ix.round),
                 score: cell(cols, ix.score),
                 hasStats,
+                level,
                 a: wSide,
                 b: lSide,
             });
-            if (hasStats && date > statsThrough) statsThrough = date;
+            if (!challengerFile && hasStats && date > statsThrough) statsThrough = date;
             if (hasStats) {
                 statRows += 1;
                 addSummary(summaries, playerA, surface, date, wSide as Side, lSide as Side);
@@ -360,6 +362,7 @@ async function main() {
                 spot.push({
                     date,
                     surface,
+                    level,
                     winner: sinnerWin ? 'Sinner' : 'Alcaraz',
                     score: cell(cols, ix.score),
                     sinner: sinnerWin ? wSide : lSide,
@@ -415,23 +418,26 @@ function addSummary(map: Map<string, any>, playerId: string, surface: string, da
     addSides(row, side, opp);
 }
 
-function printSpot(spot: Array<{ date: string; surface: string; winner: string; score: string; sinner: Side; alcaraz: Side }>, statsThrough: string) {
+function printSpot(spot: Array<{ date: string; surface: string; level: string; winner: string; score: string; sinner: Side; alcaraz: Side }>, statsThrough: string) {
     console.log('\nSinner–Alcaraz from this local scan (not a production import):');
-    if (!spot.length) {
-        console.log('  No Sinner–Alcaraz meetings with serve stats in these files.');
+    const tour = spot.filter(row => row.level !== 'challenger');
+    if (!tour.length) {
+        console.log('  No tour-level Sinner–Alcaraz meetings with serve stats in these files.');
         return;
     }
-    const sinnerWins = spot.filter(row => row.winner === 'Sinner').length;
-    const filters = buildFilters(spot.map(row => ({
+    const sinnerWins = tour.filter(row => row.winner === 'Sinner').length;
+    const filters = buildFilters(tour.map(row => ({
         date: row.date,
         surface: row.surface,
         a: row.sinner,
         b: row.alcaraz,
-    })), statsThrough || spot.map(row => row.date).sort().at(-1) || null);
+    })), statsThrough || tour.map(row => row.date).sort().at(-1) || null);
     const career = filters['career-all'];
-    console.log(`  meetings with stats: ${spot.length}   Sinner ${sinnerWins}–${spot.length - sinnerWins} Alcaraz`);
-    console.log(`  newest stat meeting: ${spot.map(row => row.date).sort().at(-1)}`);
-    console.log(`  dataset statsThrough: ${statsThrough || '(none)'}`);
+    const challengers = spot.length - tour.length;
+    console.log(`  tour meetings with stats: ${tour.length}   Sinner ${sinnerWins}–${tour.length - sinnerWins} Alcaraz`);
+    console.log(`  challenger meetings kept on the list: ${challengers}`);
+    console.log(`  newest tour stat meeting: ${tour.map(row => row.date).sort().at(-1)}`);
+    console.log(`  tour statsThrough: ${statsThrough || '(none)'}`);
     console.log(`  career-all n=${career.n}`);
     console.log(`  total points won %     Sinner ${career.a.pointsWonPct}   Alcaraz ${career.b.pointsWonPct}`);
     console.log(`  service games held %   Sinner ${career.a.serviceGamesHeldPct}   Alcaraz ${career.b.serviceGamesHeldPct}`);

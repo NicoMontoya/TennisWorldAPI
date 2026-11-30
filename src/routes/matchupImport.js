@@ -68,6 +68,14 @@ function parseSide(raw) {
     return side;
 }
 
+function matchLevel(raw, tour) {
+    const explicit = String(raw || '').trim().toLowerCase();
+    if (explicit === 'challenger' || explicit === 'c') return 'challenger';
+    if (explicit === 'tour') return 'tour';
+    if (tour === 'ATPCH' || tour === 'WTACH') return 'challenger';
+    return 'tour';
+}
+
 function parseMatch(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const tour = String(raw.tour || '').trim().toUpperCase();
@@ -93,6 +101,7 @@ function parseMatch(raw) {
     }
     const [playerLo, playerHi] = sortPair(playerA, playerB);
     const aIsLo = playerA === playerLo;
+    const level = matchLevel(raw.level, tour);
     return {
         tour,
         matchKey,
@@ -101,6 +110,7 @@ function parseMatch(raw) {
         winnerId,
         date,
         event: cleanText(raw.event, 200),
+        level,
         // Carpet, indoor hard, and blank all become hard. No carpet value is stored.
         surface: normMatchupSurface(raw.surface),
         round: shortenRound(raw.round),
@@ -152,7 +162,7 @@ async function importMatches(env, body) {
 
     let maxStatDate = '';
     for (const row of rows) {
-        if (row.hasStats && row.date > maxStatDate) maxStatDate = row.date;
+        if (row.level === 'tour' && row.hasStats && row.date > maxStatDate) maxStatDate = row.date;
     }
     const statsThrough = await raiseStatsThrough(env, maxStatDate || null);
     let saved;

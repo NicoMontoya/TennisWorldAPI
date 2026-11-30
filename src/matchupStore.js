@@ -11,10 +11,10 @@ const SELECT_MATCHES = `SELECT * FROM matchup_matches WHERE player_lo = ? AND pl
 const SELECT_YEARS = `SELECT * FROM matchup_player_year WHERE player_id = ? OR player_id = ?`;
 
 const INSERT_MATCH = `INSERT INTO matchup_matches (
-    tour, match_key, player_lo, player_hi, winner_id, match_date, event, surface, round, score, has_stats,
+    tour, match_key, player_lo, player_hi, winner_id, match_date, event, surface, round, score, has_stats, level,
     lo_svpt, lo_first_in, lo_first_won, lo_second_won, lo_sv_gms, lo_ace, lo_df, lo_bp_saved, lo_bp_faced,
     hi_svpt, hi_first_in, hi_first_won, hi_second_won, hi_sv_gms, hi_ace, hi_df, hi_bp_saved, hi_bp_faced
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const INSERT_YEAR = `INSERT INTO matchup_player_year (
     player_id, surface, year, month, matches,
@@ -134,7 +134,7 @@ export async function writeMatchRows(env, rows, statsThrough) {
     if (grant <= 0) return { written: 0, budget: true };
     const statements = rows.map(row => env.DB.prepare(INSERT_MATCH).bind(
         row.tour, row.matchKey, row.playerLo, row.playerHi, row.winnerId,
-        row.date, row.event, row.surface, row.round, row.score, row.hasStats ? 1 : 0,
+        row.date, row.event, row.surface, row.round, row.score, row.hasStats ? 1 : 0, row.level,
         ...statBinds(row.hasStats ? row.lo : null),
         ...statBinds(row.hasStats ? row.hi : null),
     ));

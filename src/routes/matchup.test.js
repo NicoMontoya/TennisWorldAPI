@@ -404,7 +404,9 @@ describe('GET /api/matchup', () => {
         expect(body.data.recordAsOf).toBe('2025-11-02');
         expect(body.data.statsThrough).toBeNull();
         for (const block of Object.values(body.data.stats)) expect(block.n).toBe(0);
-        for (const block of Object.values(body.data.tourAvg)) {
+        expect(body.data.tourAvg.includesChallenger).toBe(true);
+        for (const [key, block] of Object.entries(body.data.tourAvg)) {
+            if (key === 'includesChallenger') continue;
             expect(block.a.n).toBe(0);
             expect(block.b.n).toBe(0);
         }
@@ -552,21 +554,58 @@ describe('GET /api/matchup', () => {
             { id: fixture.sinnerId, name: 'Jannik Sinner', rank: 1 },
             { id: fixture.alcarazId, name: 'Carlos Alcaraz', rank: 2 },
         ]);
-        const matches = fixture.matches.map((row, index) => ({
+        const matches = fixture.matches.map((row, index) => {
+            const challenger = row.level === 'C' || String(row.file).includes('qual_chall');
+            return {
+                tour: challenger ? 'ATPCH' : 'ATP',
+                level: challenger ? 'challenger' : 'tour',
+                matchKey: `sa-${index + 1}`,
+                playerA: fixture.sinnerId,
+                playerB: fixture.alcarazId,
+                winnerId: row.winner === 'sinner' ? fixture.sinnerId : fixture.alcarazId,
+                date: row.date,
+                event: row.event,
+                surface: row.surface,
+                round: row.round,
+                score: row.score,
+                hasStats: true,
+                a: row.sinner,
+                b: row.alcaraz,
+            };
+        });
+        // A later Challenger row must not move statsThrough past the newest tour stat.
+        matches.push({
             tour: 'ATP',
-            matchKey: `sa-${index + 1}`,
+            level: 'tour',
+            matchKey: 'tour-through',
+            playerA: '910001',
+            playerB: '910002',
+            winnerId: '910001',
+            date: '2026-05-25',
+            event: 'Tour Marker',
+            surface: 'Hard',
+            round: 'F',
+            score: '6-4 6-4',
+            hasStats: true,
+            a: { svpt: 10, firstIn: 6, firstWon: 4, secondWon: 2, svGms: 2, ace: 1, df: 0, bpSaved: 1, bpFaced: 1 },
+            b: { svpt: 10, firstIn: 6, firstWon: 4, secondWon: 2, svGms: 2, ace: 0, df: 1, bpSaved: 0, bpFaced: 1 },
+        });
+        matches.push({
+            tour: 'ATPCH',
+            level: 'challenger',
+            matchKey: 'challenger-later',
             playerA: fixture.sinnerId,
             playerB: fixture.alcarazId,
-            winnerId: row.winner === 'sinner' ? fixture.sinnerId : fixture.alcarazId,
-            date: row.date,
-            event: row.event,
-            surface: row.surface,
-            round: row.round,
-            score: row.score,
+            winnerId: fixture.alcarazId,
+            date: '2026-06-01',
+            event: 'Birmingham CH',
+            surface: 'Grass',
+            round: 'R32',
+            score: '6-3 6-4',
             hasStats: true,
-            a: row.sinner,
-            b: row.alcaraz,
-        }));
+            a: { svpt: 40, firstIn: 20, firstWon: 12, secondWon: 6, svGms: 8, ace: 1, df: 1, bpSaved: 1, bpFaced: 2 },
+            b: { svpt: 42, firstIn: 22, firstWon: 14, secondWon: 6, svGms: 8, ace: 2, df: 1, bpSaved: 2, bpFaced: 3 },
+        });
         const imported = await worker.fetch(post('/api/admin/import-matchup', {
             kind: 'matches',
             matches,
@@ -577,7 +616,16 @@ describe('GET /api/matchup', () => {
         const res = await worker.fetch(get(`/api/matchup?a=${fixture.alcarazId}&b=${fixture.sinnerId}`), env);
         const data = (await res.json()).data;
         expect(res.status).toBe(200);
-        expect(data.stats['career-all'].n).toBe(18);
+        expect(data.record).toMatchObject({ a: 10, b: 7 });
+        expect(data.record.a + data.record.b).toBe(17);
+        expect(data.meetings.some(meeting => meeting.event === 'Villena CH' && meeting.level === 'challenger')).toBe(true);
+        expect(data.meetings.some(meeting => meeting.event === 'Birmingham CH' && meeting.level === 'challenger')).toBe(true);
+        expect(data.lastMeeting.level).toBe('tour');
+        expect(data.lastMeeting.date).toBe('2026-04-05');
+        expect(data.recordAsOf).toBe('2026-04-05');
+        expect(data.statsThrough).toBe('2026-05-25');
+        expect(data.stats['career-all'].n).toBe(17);
+        expect(data.tourAvg.includesChallenger).toBe(true);
         expect(data.stats['career-all'].a.breakPointsConverted).toBeUndefined();
 
         const complement = (value) => (value == null ? null : Math.round((100 - value) * 10) / 10);
@@ -592,6 +640,7 @@ describe('GET /api/matchup', () => {
         for (const [key, block] of Object.entries(data.stats)) {
             const [window, surface] = key.split('-');
             const rows = fixture.matches.filter((row) => {
+                if (row.level === 'C' || String(row.file).includes('qual_chall')) return false;
                 if (surface !== 'all' && normMatchupSurface(row.surface) !== surface) return false;
                 return dateInWindow(row.date, window, data.statsThrough);
             });
