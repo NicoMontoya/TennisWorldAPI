@@ -128,10 +128,12 @@ function rate(num, den) {
     return Math.round((Math.max(0, Number(num) || 0) / den) * 100) / 100;
 }
 
-function ratio(won, total) {
-    if (!total || total <= 0) return null;
-    const n = Math.max(0, Number(won) || 0);
-    return { won: n, total, pct: pct(n, total) };
+// 100 minus a published one-decimal percentage, rounded back to one decimal.
+// Return games won is this complement of the opponent's service-games-held
+// figure, so the two published numbers add to 100.
+function complementPct(held) {
+    if (held == null) return null;
+    return Math.round((100 - held) * 10) / 10;
 }
 
 export function emptyCounts() {
@@ -164,8 +166,14 @@ export function emptyStat() {
         firstServeWonPct: null,
         secondServeWonPct: null,
         returnPointsWonPct: null,
-        breakPointsConverted: null,
+        // Converted: chances are the opponent's bpFaced. Won is opponent
+        // bpFaced - opponent bpSaved. Null when that opponent faced none.
+        breakPointsWon: null,
+        breakPointChances: null,
+        // Saved: both numbers are this player's own serve. breakPointsFaced
+        // is only the saved-stat denominator, never the conversion one.
         breakPointsSaved: null,
+        breakPointsFaced: null,
         acesPerServiceGame: null,
         doubleFaultsPerServiceGame: null,
     };
@@ -196,27 +204,83 @@ function num(value) {
     return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
-export function countsToStat(counts) {
+// Sackmann bpFaced / bpSaved belong to the server. A player's hold and
+// break points saved use that player's own columns. Everything the player
+// did on return uses the opponent's serve columns:
+//   converted = opponent bpFaced - opponent bpSaved, over opponent bpFaced
+//   return games won % = 100% - opponent service games held %
+//   return points won % = 1 - (opponent 1stWon + opponent 2ndWon) / opponent svpt
+function serveHoldPct(c) {
+    const breaksConceded = Math.max(0, c.bpFaced - c.bpSaved);
+    return pct(c.svGms - breaksConceded, c.svGms);
+}
+
+function returnPointsPct(server) {
+    if (!server || !server.svpt) return null;
+    const lost = server.svpt - server.firstWon - server.secondWon;
+    return pct(lost, server.svpt);
+}
+
+function breaksAgainst(server) {
+    if (!server || !server.bpFaced) return { won: null, chances: null };
+    return {
+        won: Math.max(0, server.bpFaced - server.bpSaved),
+        chances: server.bpFaced,
+    };
+}
+
+function ownServeStat(counts) {
     const c = counts || emptyCounts();
     const secondAttempts = c.svpt - c.firstIn;
-    const breaksConceded = Math.max(0, c.bpFaced - c.bpSaved);
-    const held = c.svGms - breaksConceded;
-    const converted = Math.max(0, c.oppBpFaced - c.oppBpSaved);
     const returnPoints = c.oppSvpt - c.oppFirstWon - c.oppSecondWon;
     const pointsWon = c.firstWon + c.secondWon + returnPoints;
+    const savedFaced = c.bpFaced > 0;
+    const against = breaksAgainst({
+        bpFaced: c.oppBpFaced,
+        bpSaved: c.oppBpSaved,
+    });
     return {
         pointsWonPct: pct(pointsWon, c.svpt + c.oppSvpt),
-        serviceGamesHeldPct: pct(held, c.svGms),
-        returnGamesWonPct: pct(converted, c.oppSvGms),
+        serviceGamesHeldPct: serveHoldPct(c),
+        returnGamesWonPct: complementPct(serveHoldPct({
+            svGms: c.oppSvGms,
+            bpFaced: c.oppBpFaced,
+            bpSaved: c.oppBpSaved,
+        })),
         firstServeInPct: pct(c.firstIn, c.svpt),
         firstServeWonPct: pct(c.firstWon, c.firstIn),
         secondServeWonPct: pct(c.secondWon, secondAttempts),
-        returnPointsWonPct: pct(returnPoints, c.oppSvpt),
-        breakPointsConverted: ratio(converted, c.oppBpFaced),
-        breakPointsSaved: ratio(c.bpSaved, c.bpFaced),
+        returnPointsWonPct: returnPointsPct({
+            svpt: c.oppSvpt,
+            firstWon: c.oppFirstWon,
+            secondWon: c.oppSecondWon,
+        }),
+        breakPointsWon: against.won,
+        breakPointChances: against.chances,
+        breakPointsSaved: savedFaced ? c.bpSaved : null,
+        breakPointsFaced: savedFaced ? c.bpFaced : null,
         acesPerServiceGame: rate(c.ace, c.svGms),
         doubleFaultsPerServiceGame: rate(c.df, c.svGms),
     };
+}
+
+// Head-to-head block. Return-side numbers are copied off the opponent's own
+// serve totals (not off a second copy of those columns) so the identities
+// hold on the published fields.
+export function pairStats(countsA, countsB) {
+    const a = ownServeStat(countsA);
+    const b = ownServeStat(countsB);
+    const aBreaks = breaksAgainst(countsB);
+    const bBreaks = breaksAgainst(countsA);
+    a.returnGamesWonPct = complementPct(b.serviceGamesHeldPct);
+    b.returnGamesWonPct = complementPct(a.serviceGamesHeldPct);
+    a.returnPointsWonPct = returnPointsPct(countsB);
+    b.returnPointsWonPct = returnPointsPct(countsA);
+    a.breakPointsWon = aBreaks.won;
+    a.breakPointChances = aBreaks.chances;
+    b.breakPointsWon = bBreaks.won;
+    b.breakPointChances = bBreaks.chances;
+    return { a, b };
 }
 
 function surfaceOk(surface, filterSurface) {
@@ -238,11 +302,8 @@ export function buildFilters(matches, anchor) {
                 addSides(countsA, match.a, match.b);
                 addSides(countsB, match.b, match.a);
             }
-            out[filterKey(window, surface)] = {
-                n,
-                a: n ? countsToStat(countsA) : emptyStat(),
-                b: n ? countsToStat(countsB) : emptyStat(),
-            };
+            const face = n ? pairStats(countsA, countsB) : { a: emptyStat(), b: emptyStat() };
+            out[filterKey(window, surface)] = { n, a: face.a, b: face.b };
         }
     }
     return out;
@@ -255,8 +316,8 @@ export function tourAverage(monthRows, idA, idB, anchor) {
             const a = sumMonths(monthRows, idA, surface, window, anchor);
             const b = sumMonths(monthRows, idB, surface, window, anchor);
             out[filterKey(window, surface)] = {
-                a: { n: a.matches, ...(a.matches ? countsToStat(a) : emptyStat()) },
-                b: { n: b.matches, ...(b.matches ? countsToStat(b) : emptyStat()) },
+                a: { n: a.matches, ...(a.matches ? ownServeStat(a) : emptyStat()) },
+                b: { n: b.matches, ...(b.matches ? ownServeStat(b) : emptyStat()) },
             };
         }
     }

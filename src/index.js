@@ -25,6 +25,7 @@ import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
 import { TTL } from './config.js';
+import { PLAYER_ID_RE } from './matchupStats.js';
 import { publicErrorMessage } from './publicError.js';
 import { handleBackfillRankings, handleClearRankHistory, handleImportRankHistory, handleImportMatches } from './routes/adminBackfill.js';
 import { handleBackfillLastGood } from './routes/adminLastGood.js';
@@ -112,6 +113,23 @@ export function sprint1ShellPath(pathname) {
         ? pathname.slice(0, -1)
         : pathname;
     return SPRINT1_PATHS.has(bare) ? bare : null;
+}
+
+// Direct /matchup/{idA}-{idB}. 'shell' serves the same app shell as the tab
+// routes. 'invalid' is a matchup-shaped path whose segment is not two player
+// ids; the response must not echo that segment. null is some other path.
+export function matchupShellPath(pathname) {
+    if (typeof pathname !== 'string' || !pathname.startsWith('/matchup/')) return null;
+    if (pathname.includes('//')) return 'invalid';
+    let bare = pathname;
+    if (bare.length > 1 && bare.endsWith('/')) bare = bare.slice(0, -1);
+    const segment = bare.slice('/matchup/'.length);
+    if (!segment || segment.includes('/')) return 'invalid';
+    const parts = segment.split('-');
+    if (parts.length !== 2 || !PLAYER_ID_RE.test(parts[0]) || !PLAYER_ID_RE.test(parts[1])) {
+        return 'invalid';
+    }
+    return 'shell';
 }
 
 // Session, invite, and per-user payloads. Browsers, shared proxies, and the
@@ -255,7 +273,12 @@ export default {
             return headIfNeeded(request, robotsTxtResponse());
         }
 
-        if ((request.method === 'GET' || request.method === 'HEAD') && sprint1ShellPath(pathname)) {
+        const matchupShell = matchupShellPath(pathname);
+        if (matchupShell === 'invalid') {
+            return jsonResponse({ error: 'Not found' }, 404, env, request);
+        }
+        if ((request.method === 'GET' || request.method === 'HEAD')
+            && (sprint1ShellPath(pathname) || matchupShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
         }
 

@@ -218,8 +218,10 @@ describe('matchup stat math', () => {
         expect(a.serviceGamesHeldPct).toBe(83.3);
         expect(a.returnGamesWonPct).toBe(27.3);
         expect(a.returnPointsWonPct).toBe(42.9);
-        expect(a.breakPointsSaved).toEqual({ won: 4, total: 6, pct: 66.7 });
-        expect(a.breakPointsConverted).toEqual({ won: 3, total: 5, pct: 60 });
+        expect(a.breakPointsSaved).toBe(4);
+        expect(a.breakPointsFaced).toBe(6);
+        expect(a.breakPointsWon).toBe(3);
+        expect(a.breakPointChances).toBe(5);
         expect(a.acesPerServiceGame).toBe(0.67);
         expect(a.doubleFaultsPerServiceGame).toBe(0.25);
         expect(a.acesPerServiceGame).not.toBe(8);
@@ -232,8 +234,34 @@ describe('matchup stat math', () => {
         }], null);
         expect(empty['career-all'].a.firstServeInPct).toBeNull();
         expect(empty['career-all'].a.breakPointsSaved).toBeNull();
+        expect(empty['career-all'].a.breakPointsFaced).toBeNull();
+        expect(empty['career-all'].a.breakPointsWon).toBeNull();
+        expect(empty['career-all'].a.breakPointChances).toBeNull();
         expect(empty['career-all'].a.acesPerServiceGame).toBeNull();
         expect(empty['12m-all'].n).toBe(0);
+    });
+
+    it('derives return stats from the opponent serve columns', () => {
+        // 201 breaks in 2000 games rounds to 10.1 on its own, while the
+        // opponent's hold rounds to 90.0. Return games won must be 100 - hold.
+        const filters = buildFilters([{
+            date: '2025-01-01',
+            surface: 'hard',
+            a: { svpt: 30, firstIn: 20, firstWon: 10, secondWon: 5, svGms: 2000, ace: 1, df: 1, bpSaved: 10, bpFaced: 40 },
+            b: { svpt: 80, firstIn: 40, firstWon: 20, secondWon: 10, svGms: 2000, ace: 1, df: 1, bpSaved: 5, bpFaced: 206 },
+        }], null);
+        const { a, b } = filters['career-all'];
+        expect(b.serviceGamesHeldPct).toBe(90);
+        expect(a.returnGamesWonPct).toBe(10);
+        expect(a.returnGamesWonPct).toBe(Math.round((100 - b.serviceGamesHeldPct) * 10) / 10);
+        expect(b.returnGamesWonPct).toBe(Math.round((100 - a.serviceGamesHeldPct) * 10) / 10);
+        // 1 - (20 + 10) / 80 = 62.5
+        expect(a.returnPointsWonPct).toBe(62.5);
+        expect(a.breakPointsWon).toBe(b.breakPointsFaced - b.breakPointsSaved);
+        expect(a.breakPointChances).toBe(b.breakPointsFaced);
+        expect(a.breakPointChances).not.toBe(a.breakPointsFaced);
+        expect(b.breakPointsWon).toBe(a.breakPointsFaced - a.breakPointsSaved);
+        expect(b.breakPointChances).toBe(a.breakPointsFaced);
     });
 
     it('anchors last-12-months and last-2-years to the dataset date', () => {
@@ -498,6 +526,78 @@ describe('GET /api/matchup', () => {
         expect(data.stats['career-grass'].n).toBe(0);
         expect(data.stats['career-all'].a.acesPerServiceGame).toBe(0.5);
         expect(JSON.stringify(data.stats)).not.toMatch(/carpet/i);
+    });
+
+    it('keeps return-side identities on every filter for the imported Sinner–Alcaraz rows', async () => {
+        const fixture = JSON.parse(readFileSync(
+            new URL('../fixtures/matchup/sinner-alcaraz.json', import.meta.url),
+            'utf8',
+        ));
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: fixture.sinnerId, name: 'Jannik Sinner', rank: 1 },
+            { id: fixture.alcarazId, name: 'Carlos Alcaraz', rank: 2 },
+        ]);
+        const matches = fixture.matches.map((row, index) => ({
+            tour: 'ATP',
+            matchKey: `sa-${index + 1}`,
+            playerA: fixture.sinnerId,
+            playerB: fixture.alcarazId,
+            winnerId: row.winner === 'sinner' ? fixture.sinnerId : fixture.alcarazId,
+            date: row.date,
+            event: row.event,
+            surface: row.surface,
+            round: row.round,
+            score: row.score,
+            hasStats: true,
+            a: row.sinner,
+            b: row.alcaraz,
+        }));
+        const imported = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches,
+        }), env);
+        expect(imported.status).toBe(200);
+        expect((await imported.json()).data.written).toBe(matches.length);
+
+        const res = await worker.fetch(get(`/api/matchup?a=${fixture.alcarazId}&b=${fixture.sinnerId}`), env);
+        const data = (await res.json()).data;
+        expect(res.status).toBe(200);
+        expect(data.stats['career-all'].n).toBe(18);
+        expect(data.stats['career-all'].a.breakPointsConverted).toBeUndefined();
+
+        const complement = (value) => (value == null ? null : Math.round((100 - value) * 10) / 10);
+        const pct = (num, den) => (!den || den <= 0 ? null : Math.round((Math.max(0, num) / den) * 1000) / 10);
+        const serve = (rows, who) => rows.reduce((acc, row) => {
+            acc.svpt += row[who].svpt;
+            acc.firstWon += row[who].firstWon;
+            acc.secondWon += row[who].secondWon;
+            return acc;
+        }, { svpt: 0, firstWon: 0, secondWon: 0 });
+
+        for (const [key, block] of Object.entries(data.stats)) {
+            const [window, surface] = key.split('-');
+            const rows = fixture.matches.filter((row) => {
+                if (surface !== 'all' && normMatchupSurface(row.surface) !== surface) return false;
+                return dateInWindow(row.date, window, data.statsThrough);
+            });
+            const { a, b } = block;
+            expect(a.returnGamesWonPct, key).toBe(complement(b.serviceGamesHeldPct));
+            expect(b.returnGamesWonPct, key).toBe(complement(a.serviceGamesHeldPct));
+            expect(a.breakPointChances, key).toBe(b.breakPointsFaced);
+            expect(b.breakPointChances, key).toBe(a.breakPointsFaced);
+            if (b.breakPointsFaced == null) expect(a.breakPointsWon, key).toBeNull();
+            else expect(a.breakPointsWon, key).toBe(b.breakPointsFaced - b.breakPointsSaved);
+            if (a.breakPointsFaced == null) expect(b.breakPointsWon, key).toBeNull();
+            else expect(b.breakPointsWon, key).toBe(a.breakPointsFaced - a.breakPointsSaved);
+            const [lo] = [fixture.sinnerId, fixture.alcarazId].sort((x, y) => Number(x) - Number(y));
+            const aWho = lo === fixture.sinnerId ? 'sinner' : 'alcaraz';
+            const bWho = aWho === 'sinner' ? 'alcaraz' : 'sinner';
+            const left = serve(rows, aWho);
+            const right = serve(rows, bWho);
+            expect(a.returnPointsWonPct, key).toBe(pct(right.svpt - right.firstWon - right.secondWon, right.svpt));
+            expect(b.returnPointsWonPct, key).toBe(pct(left.svpt - left.firstWon - left.secondWon, left.svpt));
+        }
     });
 
     it('rate limits per IP with the retry copy and does not call upstream', async () => {

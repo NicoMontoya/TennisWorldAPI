@@ -437,7 +437,7 @@ function printSpot(spot: Array<{ date: string; surface: string; winner: string; 
     console.log(`  service games held %   Sinner ${career.a.serviceGamesHeldPct}   Alcaraz ${career.b.serviceGamesHeldPct}`);
     console.log(`  1st serve in %         Sinner ${career.a.firstServeInPct}   Alcaraz ${career.b.firstServeInPct}`);
     console.log(`  aces / service game    Sinner ${career.a.acesPerServiceGame}   Alcaraz ${career.b.acesPerServiceGame}`);
-    console.log(`  break points converted Sinner ${JSON.stringify(career.a.breakPointsConverted)}   Alcaraz ${JSON.stringify(career.b.breakPointsConverted)}`);
+    console.log(`  break points converted Sinner ${career.a.breakPointsWon}/${career.a.breakPointChances}   Alcaraz ${career.b.breakPointsWon}/${career.b.breakPointChances}`);
 }
 
 await main();

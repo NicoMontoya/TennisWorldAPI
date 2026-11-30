@@ -161,4 +161,50 @@ describe('sprint1 shell routes', () => {
         expect(fetched).not.toContain('/api/today');
         expect(fetched).toContain('/rankings');
     });
+
+    it('serves the shell for /matchup/{idA}-{idB} and does not echo a bad segment', async () => {
+        const { env, fetched } = assetsEnv({
+            'Content-Type': 'text/html; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+        });
+        const good = [
+            '/matchup/100-200',
+            '/matchup/200-100/',
+            '/matchup/s103819-47275',
+            '/matchup/47275-s206173?tour=ATP',
+        ];
+        for (const path of good) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env);
+            expect(res.status, path).toBe(200);
+            expect(res.headers.get('content-type'), path).toMatch(/text\/html/i);
+            expect(await res.text(), path).toBe(HTML_WITH_META);
+            expect(res.headers.get('x-robots-tag'), path).toBe('noindex, nofollow');
+            expect(res.headers.get('x-content-type-options'), path).toBe('nosniff');
+            expect(res.headers.get('referrer-policy'), path).toBe('no-referrer');
+        }
+        const head = await worker.fetch(new Request('https://example.test/matchup/100-200', { method: 'HEAD' }), env);
+        expect(head.status).toBe(200);
+        expect(await head.text()).toBe('');
+        expect(head.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+        expect(fetched.every(url => url.endsWith('/sprint1.html'))).toBe(true);
+
+        const bad = [
+            '/matchup/not-an-id',
+            '/matchup/100',
+            '/matchup/100-200-300',
+            '/matchup/100-<script>',
+            '/matchup/SINNER-200',
+        ];
+        for (const path of bad) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env);
+            const text = await res.text();
+            expect(res.status, path).toBe(404);
+            expect(JSON.parse(text), path).toEqual({ error: 'Not found' });
+            expect(text, path).not.toContain('not-an-id');
+            expect(text, path).not.toContain('script');
+            expect(text, path).not.toContain('SINNER');
+            expect(res.headers.get('x-robots-tag'), path).toBe('noindex, nofollow');
+        }
+    });
 });
