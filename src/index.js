@@ -10,6 +10,7 @@ import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js
 import { handleFixtures }         from './routes/fixtures.js';
 import { handlePlayer }           from './routes/players.js';
 import { handleH2H }              from './routes/h2h.js';
+import { handleMatchup }          from './routes/matchup.js';
 import { handleTournaments }      from './routes/tournaments.js';
 import { handleSurfaceStandings } from './routes/surfaceStandings.js';
 import { handleHub }              from './routes/hub.js';
@@ -23,9 +24,12 @@ import { getCalendarYear } from './calendarYear.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
+import { TTL } from './config.js';
+import { PLAYER_ID_RE } from './matchupStats.js';
 import { publicErrorMessage } from './publicError.js';
 import { handleBackfillRankings, handleClearRankHistory, handleImportRankHistory, handleImportMatches } from './routes/adminBackfill.js';
 import { handleBackfillLastGood } from './routes/adminLastGood.js';
+import { handleImportMatchup } from './routes/matchupImport.js';
 import { handleImportOfficialDraw } from './routes/officialDrawAdmin.js';
 import { handleRankingsHistory, handleImportRankingsHistory } from './routes/rankingsHistory.js';
 import { handleSurfaceForm } from './routes/surfaceForm.js';
@@ -48,6 +52,7 @@ const GET_ROUTES = {
     '/api/fixtures':          handleFixtures,
     '/api/players':           handlePlayer,
     '/api/h2h':               handleH2H,
+    '/api/matchup':           handleMatchup,
     '/api/tournaments':       handleTournaments,
     '/api/surface-standings': handleSurfaceStandings,
     '/api/hub':               handleHub,
@@ -95,6 +100,7 @@ const POST_ROUTES = {
     '/api/admin/backfill-rankings':       handleBackfillRankings,
     '/api/admin/clear-rank-history':      handleClearRankHistory,
     '/api/admin/backfill-last-good':      handleBackfillLastGood,
+    '/api/admin/import-matchup':          handleImportMatchup,
 };
 
 // Sprint 1 shell. The client router pushStates these paths. /rankings is an
@@ -107,6 +113,23 @@ export function sprint1ShellPath(pathname) {
         ? pathname.slice(0, -1)
         : pathname;
     return SPRINT1_PATHS.has(bare) ? bare : null;
+}
+
+// Direct /matchup/{idA}-{idB}. 'shell' serves the same app shell as the tab
+// routes. 'invalid' is a matchup-shaped path whose segment is not two player
+// ids; the response must not echo that segment. null is some other path.
+export function matchupShellPath(pathname) {
+    if (typeof pathname !== 'string' || !pathname.startsWith('/matchup/')) return null;
+    if (pathname.includes('//')) return 'invalid';
+    let bare = pathname;
+    if (bare.length > 1 && bare.endsWith('/')) bare = bare.slice(0, -1);
+    const segment = bare.slice('/matchup/'.length);
+    if (!segment || segment.includes('/')) return 'invalid';
+    const parts = segment.split('-');
+    if (parts.length !== 2 || !PLAYER_ID_RE.test(parts[0]) || !PLAYER_ID_RE.test(parts[1])) {
+        return 'invalid';
+    }
+    return 'shell';
 }
 
 // Session, invite, and per-user payloads. Browsers, shared proxies, and the
@@ -250,7 +273,12 @@ export default {
             return headIfNeeded(request, robotsTxtResponse());
         }
 
-        if ((request.method === 'GET' || request.method === 'HEAD') && sprint1ShellPath(pathname)) {
+        const matchupShell = matchupShellPath(pathname);
+        if (matchupShell === 'invalid') {
+            return jsonResponse({ error: 'Not found' }, 404, env, request);
+        }
+        if ((request.method === 'GET' || request.method === 'HEAD')
+            && (sprint1ShellPath(pathname) || matchupShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
         }
 
@@ -461,6 +489,13 @@ function jsonResponse(body, status, env, request, extraHeaders, cookies) {
         let path = '';
         try { path = new URL(request.url).pathname; } catch { path = ''; }
         const method = request.method;
+        // Public pair payload. Both id orders share one response. Errors are
+        // not cacheable: a 404 must not stick after a player is added.
+        if (path === '/api/matchup' && (method === 'GET' || method === 'HEAD')) {
+            headers.set('Cache-Control', status === 200
+                ? `public, max-age=${TTL.matchup}`
+                : 'no-store');
+        }
         if ((method === 'GET' || method === 'POST' || method === 'HEAD') && isPrivateNoStore(path)) {
             headers.set('Cache-Control', 'private, no-store');
         }
