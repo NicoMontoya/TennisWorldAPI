@@ -5,6 +5,8 @@ import { rememberFixtures, rememberStandings } from '../d1Store.js';
 import { resetFixtureStatusMemoryForTests } from './fixtures.js';
 import { setPicksNowForTests } from '../picksClock.js';
 import { UPSERT_PICK_SQL } from '../picksStore.js';
+import { LEADERBOARD_PER_MINUTE } from './picks.js';
+import { rateLimitCacheUrl } from '../security.js';
 
 const ORIGIN = 'https://example.test';
 const SECRET = 'test-admin-secret';
@@ -651,11 +653,197 @@ describe('picks API', () => {
         expect(env.DB._tables.picks.find(row => row.match_key === 'a' && row.member_id.includes('ada')).rank_gap).toBe(17);
 
         expect(boardBody.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 1, graded: 1 },
-            { rank: 1, displayName: 'Cam P', points: 1, graded: 1 },
-            { rank: 3, displayName: 'Grace P', points: 1, graded: 2 },
-            { rank: 4, displayName: 'Bea P', points: 0, graded: 1 },
+            { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: true },
+            { rank: 1, displayName: 'Cam P', points: 1, graded: 1, isMe: false },
+            { rank: 3, displayName: 'Grace P', points: 1, graded: 2, isMe: false },
+            { rank: 4, displayName: 'Bea P', points: 0, graded: 1, isMe: false },
         ]);
+        expect(keys).toContain('isMe');
+    });
+
+    it('marks isMe from the session only', async () => {
+        const adaEmail = 'secret-ada@example.test';
+        const beaEmail = 'secret-bea@example.test';
+        const danEmail = 'secret-dan@example.test';
+        const ada = await member(adaEmail, 'Ada P', '203.0.113.10');
+        const bea = await member(beaEmail, 'Bea P', '203.0.113.11');
+        const dan = await member(danEmail, 'Dan P', '203.0.113.12');
+        await seed(env, [
+            fixture({ matchKey: 'a' }),
+            fixture({ matchKey: 'b', player1Key: '20', player2Key: '21', player1Name: 'Zverev', player2Name: 'Medvedev' }),
+        ]);
+        now = 1_700_000_000_000;
+        expect((await postPick(ada, { matchKey: 'a', playerKey: '10' }, '203.0.113.10')).status).toBe(200);
+        expect((await postPick(bea, { matchKey: 'b', playerKey: '20' }, '203.0.113.11')).status).toBe(200);
+        putLivescore(env, [
+            live({ matchKey: 'a', winner: '10', setScores: ['6-4', '6-4'] }),
+            live({ matchKey: 'b', player1Key: '20', player2Key: '21', winner: '20', setScores: ['6-3', '6-2'] }),
+        ], new Date(now).toISOString());
+
+        const queried = '/api/leaderboard?email=secret-bea@example.test&memberId=secret-bea@example.test';
+        const asAda = await worker.fetch(call(queried, { cookie: ada, ip: '203.0.113.11' }), env);
+        expect(asAda.status).toBe(200);
+        expect(asAda.headers.get('Cache-Control')).toBe('private, no-store');
+        const adaBody = await asAda.json();
+        expect(adaBody.data).toEqual([
+            { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: true },
+            { rank: 1, displayName: 'Bea P', points: 1, graded: 1, isMe: false },
+        ]);
+
+        const asBea = await worker.fetch(call('/api/leaderboard', { cookie: bea, ip: '203.0.113.10' }), env);
+        expect((await asBea.json()).data).toEqual([
+            { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: false },
+            { rank: 1, displayName: 'Bea P', points: 1, graded: 1, isMe: true },
+        ]);
+
+        const asDan = await worker.fetch(call('/api/leaderboard', { cookie: dan }), env);
+        const danRows = (await asDan.json()).data;
+        expect(danRows.every(row => row.isMe === false)).toBe(true);
+        expect(danRows.map(row => row.displayName)).toEqual(['Ada P', 'Bea P']);
+
+        const packed = JSON.stringify([adaBody, danRows]);
+        for (const secret of [adaEmail, beaEmail, danEmail, 'member_id', 'memberId', 'rank_gap']) {
+            expect(packed.includes(secret), secret).toBe(false);
+        }
+        const keys = keysDeep(adaBody);
+        expect(keys).toContain('isMe');
+        expect(keys).not.toContain('email');
+        expect(keys).not.toContain('member_id');
+        expect(keys).not.toContain('memberId');
+    });
+
+    it('ranks members tied on points by the earlier latest graded pick', async () => {
+        // Ada's only graded pick is earlier, even though a later void pick
+        // exists. Bea (1/1) and Cam (1/2) graded at the same later time, so
+        // they share a rank: accuracy is not a key. Name, then member id,
+        // orders a tie without leaving the response.
+        const ada = await member('secret-ada@example.test', 'Ada P', '203.0.113.20');
+        const bea = await member('secret-bea@example.test', 'Bea P', '203.0.113.21');
+        const cam = await member('secret-cam@example.test', 'Cam P', '203.0.113.22');
+        await seed(env, [
+            fixture({ matchKey: 'a' }),
+            fixture({ matchKey: 'b', player1Key: '20', player2Key: '21' }),
+            fixture({ matchKey: 'c', player1Key: '30', player2Key: '31' }),
+            fixture({ matchKey: 'd', player1Key: '50', player2Key: '51' }),
+            fixture({ matchKey: 'w', player1Key: '40', player2Key: '41' }),
+            fixture({ matchKey: 'e', player1Key: '60', player2Key: '61' }),
+        ]);
+        const t0 = 1_700_000_000_000;
+        now = t0;
+        expect((await postPick(ada, { matchKey: 'a', playerKey: '10' }, '203.0.113.20')).status).toBe(200);
+        expect((await postPick(ada, { matchKey: 'w', playerKey: '40' }, '203.0.113.20')).status).toBe(200);
+        now = t0 + 1000;
+        expect((await postPick(bea, { matchKey: 'b', playerKey: '20' }, '203.0.113.21')).status).toBe(200);
+        expect((await postPick(cam, { matchKey: 'c', playerKey: '30' }, '203.0.113.22')).status).toBe(200);
+        expect((await postPick(cam, { matchKey: 'd', playerKey: '50' }, '203.0.113.22')).status).toBe(200);
+        now = t0 + 5000;
+        expect((await postPick(ada, { matchKey: 'w', playerKey: '41' }, '203.0.113.20')).status).toBe(200);
+
+        putLivescore(env, [
+            live({ matchKey: 'a', winner: '10', setScores: ['6-4', '6-4'] }),
+            live({ matchKey: 'b', player1Key: '20', player2Key: '21', winner: '20', setScores: ['6-3', '6-2'] }),
+            live({ matchKey: 'c', player1Key: '30', player2Key: '31', winner: '30', setScores: ['7-5', '6-4'] }),
+            live({ matchKey: 'd', player1Key: '50', player2Key: '51', winner: '51', setScores: ['6-2', '6-4'] }),
+            live({ matchKey: 'w', player1Key: '40', player2Key: '41', status: 'Cancelled', statusText: 'Cancelled', winner: '', setScores: [] }),
+        ], new Date(now).toISOString());
+
+        const board = await worker.fetch(call('/api/leaderboard', { cookie: ada }), env);
+        expect(board.status).toBe(200);
+        expect((await board.json()).data).toEqual([
+            { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: true },
+            { rank: 2, displayName: 'Bea P', points: 1, graded: 1, isMe: false },
+            { rank: 2, displayName: 'Cam P', points: 1, graded: 2, isMe: false },
+        ]);
+        const adaCorrect = env.DB._tables.picks.find(row => row.match_key === 'a');
+        const adaVoid = env.DB._tables.picks.find(row => row.match_key === 'w');
+        const beaRow = env.DB._tables.picks.find(row => row.match_key === 'b');
+        expect(adaCorrect).toMatchObject({ result: 'correct', updated_at: t0 });
+        expect(adaVoid).toMatchObject({ result: 'void', updated_at: t0 + 5000 });
+        expect(beaRow).toMatchObject({ result: 'correct', updated_at: t0 + 1000 });
+
+        const earlyEmail = 'a-tie@example.test';
+        const lateEmail = 'm-tie@example.test';
+        const early = await member(earlyEmail, 'Early P', '203.0.113.23');
+        const late = await member(lateEmail, 'Late P', '203.0.113.24');
+        for (const email of [earlyEmail, lateEmail]) {
+            const key = `_user:${email}`;
+            const user = JSON.parse(env.TENNIS_CACHE._store.get(key));
+            user.displayName = 'same@name';
+            env.TENNIS_CACHE._store.set(key, JSON.stringify(user));
+        }
+        now = t0 + 9000;
+        expect((await postPick(early, { matchKey: 'e', playerKey: '60' }, '203.0.113.23')).status).toBe(200);
+        expect((await postPick(late, { matchKey: 'e', playerKey: '60' }, '203.0.113.24')).status).toBe(200);
+        putLivescore(env, [
+            live({ matchKey: 'a', winner: '10', setScores: ['6-4', '6-4'] }),
+            live({ matchKey: 'b', player1Key: '20', player2Key: '21', winner: '20', setScores: ['6-3', '6-2'] }),
+            live({ matchKey: 'c', player1Key: '30', player2Key: '31', winner: '30', setScores: ['7-5', '6-4'] }),
+            live({ matchKey: 'd', player1Key: '50', player2Key: '51', winner: '51', setScores: ['6-2', '6-4'] }),
+            live({ matchKey: 'w', player1Key: '40', player2Key: '41', status: 'Cancelled', statusText: 'Cancelled', winner: '', setScores: [] }),
+            live({ matchKey: 'e', player1Key: '60', player2Key: '61', winner: '60', setScores: ['6-1', '6-2'] }),
+        ], new Date(now).toISOString());
+        const tied = await worker.fetch(call('/api/leaderboard', { cookie: early }), env);
+        const tiedRows = (await tied.json()).data.filter(row => row.displayName === 'Member');
+        expect(tiedRows).toEqual([
+            { rank: tiedRows[0].rank, displayName: 'Member', points: 1, graded: 1, isMe: true },
+            { rank: tiedRows[0].rank, displayName: 'Member', points: 1, graded: 1, isMe: false },
+        ]);
+        const flipped = await worker.fetch(call('/api/leaderboard', { cookie: late }), env);
+        const flippedRows = (await flipped.json()).data.filter(row => row.displayName === 'Member');
+        expect(flippedRows.map(row => row.isMe)).toEqual([false, true]);
+        const packed = JSON.stringify(flippedRows);
+        expect(packed.includes(earlyEmail)).toBe(false);
+        expect(packed.includes(lateEmail)).toBe(false);
+    });
+
+    it('limits leaderboard reads per member before regrading', async () => {
+        const adaEmail = 'secret-ada@example.test';
+        const ada = await member(adaEmail, 'Ada P', '203.0.113.30');
+        const bea = await member('secret-bea@example.test', 'Bea P', '203.0.113.31');
+        await seed(env, [fixture()]);
+        now = 1_700_000_000_000;
+        expect((await postPick(ada, { matchKey: 'm1', playerKey: '10' }, '203.0.113.30')).status).toBe(200);
+        putLivescore(env, [live()], new Date(now).toISOString());
+        expect(env.DB._tables.picks[0]).toMatchObject({ result: 'pending', locked_at: null });
+        await caches.default.put(rateLimitCacheUrl('leaderboard', adaEmail), new Response(
+            JSON.stringify({ count: LEADERBOARD_PER_MINUTE, windowStart: Date.now() }),
+            { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=60' } },
+        ));
+
+        const frozen = JSON.stringify(env.DB._tables.picks);
+        const limited = await worker.fetch(call('/api/leaderboard', {
+            cookie: ada,
+            ip: '203.0.113.30',
+        }), env);
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get('Cache-Control')).toBe('private, no-store');
+        const retry = Number(limited.headers.get('Retry-After'));
+        expect(Number.isInteger(retry)).toBe(true);
+        expect(retry).toBeGreaterThan(0);
+        const bodyText = await limited.text();
+        expect(JSON.parse(bodyText)).toEqual({
+            ok: false,
+            error: 'Too many requests. Please try again shortly.',
+        });
+        expect(bodyText.includes(adaEmail)).toBe(false);
+        expect(JSON.stringify(env.DB._tables.picks)).toBe(frozen);
+
+        const otherIp = await worker.fetch(call('/api/leaderboard', {
+            cookie: ada,
+            ip: '198.51.100.8',
+        }), env);
+        expect(otherIp.status).toBe(429);
+        expect(otherIp.headers.get('Cache-Control')).toBe('private, no-store');
+        expect(Number(otherIp.headers.get('Retry-After'))).toBeGreaterThan(0);
+        expect(JSON.stringify(env.DB._tables.picks)).toBe(frozen);
+
+        const sameIp = await worker.fetch(call('/api/leaderboard', {
+            cookie: bea,
+            ip: '203.0.113.30',
+        }), env);
+        expect(sameIp.status).toBe(200);
+        expect(sameIp.headers.get('Cache-Control')).toBe('private, no-store');
+        expect(env.DB._tables.picks[0].result).toBe('correct');
     });
 
     it('persisted lock and grade do not depend on statusMemory', async () => {
