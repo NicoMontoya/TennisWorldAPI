@@ -107,20 +107,36 @@ const POST_ROUTES = {
 // stays the old scores page. The desktop pages live under /classic.
 const SPRINT1_PATHS = new Set(['/', '/today', '/schedule', '/picks', '/rankings', '/me']);
 
-// Old desktop documents, served unchanged from the asset paths they used
-// before `/` and `/rankings` became the mobile shell.
-const CLASSIC_ASSETS = {
-    '/classic': '/',
-    '/classic/scores': '/scores',
-    '/classic/rankings': '/rankings',
-};
+// Fixed redirect targets only. Never concatenate the request path or query.
+const CLASSIC_REDIRECTS = new Map([
+    ['/classic', '/index.html'],
+    ['/classic/scores', '/scores.html'],
+    ['/classic/rankings', '/rankings.html'],
+]);
+const CLASSIC_LOCATIONS = new Set(['/index.html', '/scores.html', '/rankings.html']);
 
-export function classicAssetPath(pathname) {
+export function classicRedirectTarget(pathname) {
     if (typeof pathname !== 'string' || pathname.includes('//')) return null;
     const bare = pathname.length > 1 && pathname.endsWith('/')
         ? pathname.slice(0, -1)
         : pathname;
-    return CLASSIC_ASSETS[bare] || null;
+    const target = CLASSIC_REDIRECTS.get(bare);
+    if (!CLASSIC_LOCATIONS.has(target)) return null;
+    return target;
+}
+
+function classicRedirectResponse(target) {
+    if (!CLASSIC_LOCATIONS.has(target)) {
+        return jsonResponse({ error: 'Not found' }, 404, null, null);
+    }
+    return new Response(null, {
+        status: 302,
+        headers: {
+            Location: target,
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+        },
+    });
 }
 
 export function sprint1ShellPath(pathname) {
@@ -298,16 +314,9 @@ export default {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
         }
 
-        const classic = classicAssetPath(pathname);
+        const classic = classicRedirectTarget(pathname);
         if ((request.method === 'GET' || request.method === 'HEAD') && classic) {
-            const url = new URL(request.url);
-            url.pathname = classic;
-            const asset = await serveBoundAsset(new Request(url, {
-                method: 'GET',
-                headers: request.headers,
-            }), env);
-            if (asset) return headIfNeeded(request, asset);
-            return jsonResponse({ error: `Unknown route: ${pathname}` }, 404, env, request);
+            return classicRedirectResponse(classic);
         }
 
         let handler;
