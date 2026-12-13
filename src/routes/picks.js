@@ -1,7 +1,7 @@
 // GET  /api/picks/open   — tour singles that are not locked, with my pick
 // POST /api/picks        — { matchKey, playerKey }; lock check is one D1 upsert
 // GET  /api/picks/mine   — my picks, newest first, with voidReason
-// GET  /api/leaderboard  — display names, points, graded. No ids, emails, rank_gap.
+// GET  /api/leaderboard  — display names, points, graded, isMe. No ids, emails, rank_gap.
 //
 // Grading reads the 2b cache overlay only. It does not call RapidAPI and it
 // does not consult statusMemory.
@@ -19,6 +19,8 @@ import { listPicks, lockPick, readPick, saveGrade, upsertPick } from '../picksSt
 
 const KEY_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 const PICKS_PER_MINUTE = 60;
+// Reads regrade every pick, so the cap is per session member, not per IP.
+export const LEADERBOARD_PER_MINUTE = 60;
 
 function httpError(message, status) {
     return Object.assign(new Error(message), { status });
@@ -210,39 +212,77 @@ async function displayNameFor(env, email) {
     return name;
 }
 
-function leaderboardOf(picks, names) {
+function gradedAt(pick) {
+    if (pick.result !== 'correct' && pick.result !== 'wrong') return null;
+    const updated = Number(pick.updated_at);
+    return Number.isFinite(updated) ? updated : 0;
+}
+
+// Rank order, highest first:
+//   1. points descending
+//   2. accuracy descending, accuracy = points / graded. Compared by
+//      cross-multiplying integers, never floats. A member with 0 graded
+//      ranks below any member with graded > 0 at the same points.
+//   3. earlier latest graded pick ranks higher. That time is the updated_at
+//      of the member's latest correct or wrong pick. Pending and void picks
+//      do not move it.
+//   4. display name (en), then member id. This only orders a tie. It is not
+//      a rank break, and the member id is never copied onto the response.
+// Rows share a rank when points, accuracy, and latest-graded time all match.
+// `me` is the session email from assertMember. isMe is that comparison.
+function accuracyOrder(a, b) {
+    const ag = a.graded;
+    const bg = b.graded;
+    if (ag <= 0 || bg <= 0) {
+        if (ag > 0) return -1;
+        if (bg > 0) return 1;
+        return 0;
+    }
+    return (b.points * ag) - (a.points * bg);
+}
+
+function leaderboardOf(picks, names, me) {
+    const sessionId = typeof me === 'string' ? me : '';
     const byMember = new Map();
     for (const pick of picks) {
         let row = byMember.get(pick.member_id);
-        if (!row) row = byMember.set(pick.member_id, { points: 0, graded: 0, lastPick: 0 }).get(pick.member_id);
-        const updated = Number(pick.updated_at) || 0;
-        if (updated > row.lastPick) row.lastPick = updated;
-        if (pick.result === 'correct') {
-            row.points += 1;
-            row.graded += 1;
-        } else if (pick.result === 'wrong') row.graded += 1;
+        if (!row) {
+            row = { points: 0, graded: 0, latestGraded: null };
+            byMember.set(pick.member_id, row);
+        }
+        const at = gradedAt(pick);
+        if (at == null) continue;
+        if (row.latestGraded == null || at > row.latestGraded) row.latestGraded = at;
+        if (pick.result === 'correct') row.points += 1;
+        row.graded += 1;
     }
     const ranked = [...byMember.entries()].filter(([, row]) => row.graded > 0);
+    const atOf = (row) => (row.latestGraded == null ? Number.POSITIVE_INFINITY : row.latestGraded);
+    const sameStanding = (left, right) => left.points === right.points
+        && accuracyOrder(left, right) === 0
+        && atOf(left) === atOf(right);
     ranked.sort((a, b) => {
         if (b[1].points !== a[1].points) return b[1].points - a[1].points;
-        const accuracy = (b[1].points * a[1].graded) - (a[1].points * b[1].graded);
-        if (accuracy !== 0) return accuracy;
-        if (a[1].lastPick !== b[1].lastPick) return a[1].lastPick - b[1].lastPick;
-        return (names.get(a[0]) || '').localeCompare(names.get(b[0]) || '');
+        const byAccuracy = accuracyOrder(a[1], b[1]);
+        if (byAccuracy !== 0) return byAccuracy;
+        if (atOf(a[1]) !== atOf(b[1])) return atOf(a[1]) - atOf(b[1]);
+        const byName = (names.get(a[0]) || '').localeCompare(names.get(b[0]) || '', 'en');
+        if (byName !== 0) return byName;
+        return String(a[0]).localeCompare(String(b[0]), 'en');
     });
     let rank = 0;
-    let prev = '';
+    let prev = null;
     return ranked.map(([memberId, row], index) => {
-        const key = `${row.points}|${row.graded}|${row.lastPick}`;
-        if (key !== prev) {
+        if (!prev || !sameStanding(prev, row)) {
             rank = index + 1;
-            prev = key;
+            prev = row;
         }
         return {
             rank,
             displayName: names.get(memberId) || 'Member',
             points: row.points,
             graded: row.graded,
+            isMe: memberId === sessionId,
         };
     });
 }
@@ -371,7 +411,15 @@ export async function handlePicksMine(request, env) {
 }
 
 export async function handleLeaderboard(request, env) {
-    await assertMember(request, env);
+    const user = await assertMember(request, env);
+    // Session member, not the client IP and not any query param. A limited
+    // member must not lock or regrade picks.
+    await rateLimit(env, request, 'leaderboard', {
+        max: LEADERBOARD_PER_MINUTE,
+        windowSec: 60,
+        subject: user.email,
+        retryAfter: true,
+    });
     const nowMs = picksNow();
     const board = await loadBoard(env, nowMs);
     const picks = await reconcileList(env, await listPicks(env), board, nowMs);
@@ -380,5 +428,5 @@ export async function handleLeaderboard(request, env) {
         if (names.has(pick.member_id)) continue;
         names.set(pick.member_id, await displayNameFor(env, pick.member_id));
     }
-    return leaderboardOf(picks, names);
+    return leaderboardOf(picks, names, user.email);
 }
