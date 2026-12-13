@@ -35,9 +35,11 @@ describe('sprint1 shell routes', () => {
             'Referrer-Policy': 'no-referrer',
         });
         const paths = [
+            '/',
             '/today',
             '/schedule',
             '/picks',
+            '/rankings',
             '/me',
             '/today/',
             '/schedule/?week=1',
@@ -147,7 +149,7 @@ describe('sprint1 shell routes', () => {
                 },
             },
         };
-        const paths = ['/rankings', '/todayx', '/api/today', '/foo', '/today//', '/today/extra'];
+        const paths = ['/todayx', '/api/today', '/foo', '/today//', '/today/extra', '/classic/nope'];
         for (const path of paths) {
             const res = await worker.fetch(new Request(`https://example.test${path}`), env);
             expect(res.status, path).toBe(404);
@@ -159,7 +161,121 @@ describe('sprint1 shell routes', () => {
         expect(await post.json()).toEqual({ error: 'Unknown route: /today' });
         expect(fetched).not.toContain('/sprint1.html');
         expect(fetched).not.toContain('/api/today');
-        expect(fetched).toContain('/rankings');
+        expect(fetched).toContain('/foo');
+    });
+
+    it('serves the mobile shell at / and the old home at /classic', async () => {
+        const fetched = [];
+        const env = {
+            CORS_ORIGIN: '*',
+            ASSETS: {
+                async fetch(request) {
+                    const path = new URL(request.url).pathname;
+                    fetched.push(path);
+                    if (path === '/sprint1.html') {
+                        return new Response(HTML, {
+                            status: 200,
+                            headers: {
+                                'Content-Type': 'text/html; charset=utf-8',
+                                'X-Content-Type-Options': 'nosniff',
+                                'Referrer-Policy': 'no-referrer',
+                            },
+                        });
+                    }
+                    if (path === '/shared.js') {
+                        return new Response('shared-js', {
+                            status: 200,
+                            headers: { 'Content-Type': 'text/javascript; charset=utf-8' },
+                        });
+                    }
+                    if (path === '/' || path === '/scores' || path === '/rankings') {
+                        const title = path === '/'
+                            ? 'Career Trajectories'
+                            : (path === '/scores' ? 'Scores' : 'Rankings');
+                        return new Response(`<html><title>${title}</title></html>`, {
+                            status: 200,
+                            headers: {
+                                'Content-Type': 'text/html; charset=utf-8',
+                                'X-Content-Type-Options': 'nosniff',
+                            },
+                        });
+                    }
+                    return new Response('missing', { status: 404 });
+                },
+            },
+        };
+
+        const root = await worker.fetch(new Request('https://example.test/'), env);
+        expect(root.status).toBe(200);
+        expect(root.headers.get('location')).toBeNull();
+        expect(await root.text()).toBe(HTML_WITH_META);
+        expect(root.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+        expect(root.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(root.headers.get('referrer-policy')).toBe('no-referrer');
+
+        const rankings = await worker.fetch(new Request('https://example.test/rankings'), env);
+        expect(rankings.status).toBe(200);
+        expect(await rankings.text()).toBe(HTML_WITH_META);
+        expect(rankings.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const scores = await worker.fetch(new Request('https://example.test/scores'), env);
+        expect(await scores.text()).toContain('Scores');
+        expect(scores.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const shared = await worker.fetch(new Request('https://example.test/shared.js'), env);
+        expect(shared.status).toBe(200);
+        expect(await shared.text()).toBe('shared-js');
+        expect(shared.headers.get('content-type')).toMatch(/javascript/i);
+        expect(fetched).toContain('/shared.js');
+
+        const unknown = await worker.fetch(new Request('https://example.test/no-such-page'), env);
+        expect(unknown.status).toBe(404);
+        expect(await unknown.json()).toEqual({ error: 'Unknown route: /no-such-page' });
+        expect(unknown.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const nope = await worker.fetch(new Request('https://example.test/classic/nope'), env);
+        expect(nope.status).toBe(404);
+        expect(await nope.json()).toEqual({ error: 'Unknown route: /classic/nope' });
+        expect(nope.headers.get('location')).toBeNull();
+
+        expect(fetched.filter(path => path === '/sprint1.html').length).toBeGreaterThan(0);
+        expect(fetched).toContain('/scores');
+        expect(fetched).not.toContain('/classic');
+    });
+
+    it('redirects /classic to a fixed html path and drops the query', async () => {
+        const cases = [
+            ['/classic', '/index.html'],
+            ['/classic/', '/index.html'],
+            ['/classic/scores', '/scores.html'],
+            ['/classic/scores/', '/scores.html'],
+            ['/classic/rankings', '/rankings.html'],
+            ['/classic/rankings/', '/rankings.html'],
+        ];
+        for (const [path, location] of cases) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), { CORS_ORIGIN: '*' });
+            expect(res.status, path).toBe(302);
+            expect(res.headers.get('location'), path).toBe(location);
+            expect(res.headers.get('cache-control'), path).toBe('no-store');
+            expect(res.headers.get('x-robots-tag'), path).toBe('noindex, nofollow');
+        }
+
+        const poisoned = await worker.fetch(
+            new Request('https://example.test/classic/scores?next=https://evil.example'),
+            { CORS_ORIGIN: '*' },
+        );
+        expect(poisoned.status).toBe(302);
+        expect(poisoned.headers.get('location')).toBe('/scores.html');
+        expect(poisoned.headers.get('location')).not.toContain('evil');
+        expect(poisoned.headers.get('cache-control')).toBe('no-store');
+
+        const doubled = await worker.fetch(
+            new Request('https://example.test/classic//evil.example'),
+            { CORS_ORIGIN: '*' },
+        );
+        expect(doubled.status).toBe(404);
+        expect(doubled.headers.get('location')).toBeNull();
+        expect(JSON.stringify(doubled.headers)).not.toContain('evil.example');
     });
 
     it('serves the shell for /matchup/{idA}-{idB} and does not echo a bad segment', async () => {

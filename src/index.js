@@ -102,9 +102,42 @@ const POST_ROUTES = {
     '/api/admin/import-matchup':          handleImportMatchup,
 };
 
-// Sprint 1 shell. The client router pushStates these paths. /rankings is an
-// existing page served by the assets binding and is not rewritten here.
-const SPRINT1_PATHS = new Set(['/today', '/schedule', '/picks', '/me']);
+// Sprint 1 shell. The client router treats `/` as Today and `/rankings` as
+// the mobile rankings screen. There is no mobile /scores screen; that URL
+// stays the old scores page. The desktop pages live under /classic.
+const SPRINT1_PATHS = new Set(['/', '/today', '/schedule', '/picks', '/rankings', '/me']);
+
+// Fixed redirect targets only. Never concatenate the request path or query.
+const CLASSIC_REDIRECTS = new Map([
+    ['/classic', '/index.html'],
+    ['/classic/scores', '/scores.html'],
+    ['/classic/rankings', '/rankings.html'],
+]);
+const CLASSIC_LOCATIONS = new Set(['/index.html', '/scores.html', '/rankings.html']);
+
+export function classicRedirectTarget(pathname) {
+    if (typeof pathname !== 'string' || pathname.includes('//')) return null;
+    const bare = pathname.length > 1 && pathname.endsWith('/')
+        ? pathname.slice(0, -1)
+        : pathname;
+    const target = CLASSIC_REDIRECTS.get(bare);
+    if (!CLASSIC_LOCATIONS.has(target)) return null;
+    return target;
+}
+
+function classicRedirectResponse(target) {
+    if (!CLASSIC_LOCATIONS.has(target)) {
+        return jsonResponse({ error: 'Not found' }, 404, null, null);
+    }
+    return new Response(null, {
+        status: 302,
+        headers: {
+            Location: target,
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+        },
+    });
+}
 
 export function sprint1ShellPath(pathname) {
     if (typeof pathname !== 'string' || pathname.includes('//')) return null;
@@ -279,6 +312,11 @@ export default {
         if ((request.method === 'GET' || request.method === 'HEAD')
             && (sprint1ShellPath(pathname) || matchupShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
+        }
+
+        const classic = classicRedirectTarget(pathname);
+        if ((request.method === 'GET' || request.method === 'HEAD') && classic) {
+            return classicRedirectResponse(classic);
         }
 
         let handler;
