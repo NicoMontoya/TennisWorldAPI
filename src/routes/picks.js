@@ -218,14 +218,29 @@ function gradedAt(pick) {
     return Number.isFinite(updated) ? updated : 0;
 }
 
-// More points rank higher. Members tied on points are ordered by the
-// updated_at of each member's latest graded pick (result correct or wrong):
-// the earlier latest-graded pick ranks higher. A pending or void pick does
-// not move that time, and accuracy is not a rank key. Equal points and an
-// equal latest-graded time share a rank. Display name (en), then member id,
-// is a total order so the result does not depend on Map insertion. The
-// member id is only a sort key. It is never copied onto the response.
+// Rank order, highest first:
+//   1. points descending
+//   2. accuracy descending, accuracy = points / graded. Compared by
+//      cross-multiplying integers, never floats. A member with 0 graded
+//      ranks below any member with graded > 0 at the same points.
+//   3. earlier latest graded pick ranks higher. That time is the updated_at
+//      of the member's latest correct or wrong pick. Pending and void picks
+//      do not move it.
+//   4. display name (en), then member id. This only orders a tie. It is not
+//      a rank break, and the member id is never copied onto the response.
+// Rows share a rank when points, accuracy, and latest-graded time all match.
 // `me` is the session email from assertMember. isMe is that comparison.
+function accuracyOrder(a, b) {
+    const ag = a.graded;
+    const bg = b.graded;
+    if (ag <= 0 || bg <= 0) {
+        if (ag > 0) return -1;
+        if (bg > 0) return 1;
+        return 0;
+    }
+    return (b.points * ag) - (a.points * bg);
+}
+
 function leaderboardOf(picks, names, me) {
     const sessionId = typeof me === 'string' ? me : '';
     const byMember = new Map();
@@ -243,20 +258,24 @@ function leaderboardOf(picks, names, me) {
     }
     const ranked = [...byMember.entries()].filter(([, row]) => row.graded > 0);
     const atOf = (row) => (row.latestGraded == null ? Number.POSITIVE_INFINITY : row.latestGraded);
+    const sameStanding = (left, right) => left.points === right.points
+        && accuracyOrder(left, right) === 0
+        && atOf(left) === atOf(right);
     ranked.sort((a, b) => {
         if (b[1].points !== a[1].points) return b[1].points - a[1].points;
+        const byAccuracy = accuracyOrder(a[1], b[1]);
+        if (byAccuracy !== 0) return byAccuracy;
         if (atOf(a[1]) !== atOf(b[1])) return atOf(a[1]) - atOf(b[1]);
         const byName = (names.get(a[0]) || '').localeCompare(names.get(b[0]) || '', 'en');
         if (byName !== 0) return byName;
         return String(a[0]).localeCompare(String(b[0]), 'en');
     });
     let rank = 0;
-    let prev = '';
+    let prev = null;
     return ranked.map(([memberId, row], index) => {
-        const key = `${row.points}|${atOf(row)}`;
-        if (key !== prev) {
+        if (!prev || !sameStanding(prev, row)) {
             rank = index + 1;
-            prev = key;
+            prev = row;
         }
         return {
             rank,

@@ -712,11 +712,11 @@ describe('picks API', () => {
         expect(keys).not.toContain('memberId');
     });
 
-    it('ranks members tied on points by the earlier latest graded pick', async () => {
-        // Ada's only graded pick is earlier, even though a later void pick
-        // exists. Bea (1/1) and Cam (1/2) graded at the same later time, so
-        // they share a rank: accuracy is not a key. Name, then member id,
-        // orders a tie without leaving the response.
+    it('ranks points, then accuracy, then the earlier latest graded pick', async () => {
+        // Ada and Bea are both 1/1, so the earlier latest graded pick ranks
+        // Ada higher. A later void pick does not move Ada's time. Cam is 1/2
+        // at Bea's graded time, so accuracy places Bea above Cam. Name, then
+        // member id, orders a remaining tie without leaving the response.
         const ada = await member('secret-ada@example.test', 'Ada P', '203.0.113.20');
         const bea = await member('secret-bea@example.test', 'Bea P', '203.0.113.21');
         const cam = await member('secret-cam@example.test', 'Cam P', '203.0.113.22');
@@ -749,11 +749,20 @@ describe('picks API', () => {
 
         const board = await worker.fetch(call('/api/leaderboard', { cookie: ada }), env);
         expect(board.status).toBe(200);
-        expect((await board.json()).data).toEqual([
+        const rows = (await board.json()).data;
+        expect(rows).toEqual([
             { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: true },
             { rank: 2, displayName: 'Bea P', points: 1, graded: 1, isMe: false },
-            { rank: 2, displayName: 'Cam P', points: 1, graded: 2, isMe: false },
+            { rank: 3, displayName: 'Cam P', points: 1, graded: 2, isMe: false },
         ]);
+        const adaRow = rows.find(row => row.displayName === 'Ada P');
+        const beaRank = rows.find(row => row.displayName === 'Bea P');
+        const camRank = rows.find(row => row.displayName === 'Cam P');
+        expect(beaRank.points).toBe(camRank.points);
+        expect(beaRank.rank).toBeLessThan(camRank.rank);
+        expect(adaRow.points).toBe(beaRank.points);
+        expect(adaRow.graded).toBe(beaRank.graded);
+        expect(adaRow.rank).toBeLessThan(beaRank.rank);
         const adaCorrect = env.DB._tables.picks.find(row => row.match_key === 'a');
         const adaVoid = env.DB._tables.picks.find(row => row.match_key === 'w');
         const beaRow = env.DB._tables.picks.find(row => row.match_key === 'b');
