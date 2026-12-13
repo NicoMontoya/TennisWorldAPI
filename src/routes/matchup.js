@@ -36,7 +36,14 @@ import {
     readStatsThrough,
 } from '../matchupStore.js';
 
-export const MATCHUP_CACHE_VERSION = 'matchup-v2';
+// Bumped from matchup-v2. Empty 0-0 payloads written before the import were
+// stored under the previous key for 48h. There is no public purge parameter.
+export const MATCHUP_CACHE_VERSION = 'matchup-v3';
+
+// Phones keep a non-empty pair for 5 minutes. s-maxage is the shared-cache
+// lifetime. The Workers Cache API entry is stored separately with max-age
+// TTL.matchup (48h) via cache.put.
+export const MATCHUP_HTTP_CACHE = 'public, max-age=300, s-maxage=172800';
 
 // One roster read, one id-map read, one meta read, one pair read, one
 // summary read. H2H is at most both orders on both tours.
@@ -108,6 +115,27 @@ function profile(id, roster, mapped, h2hNames) {
     const rank = fromRoster?.rank ?? null;
     const name = fromRoster?.name || fromMap?.name || h2hNames.get(id) || '';
     return { id, name, rank };
+}
+
+// A pair opened before any rows exist is 0-0 with n=0 on every block.
+// That response must not be stored: the import would stay invisible for
+// the rest of the edge TTL. A meeting, or any stat/tour-average n, is
+// cacheable.
+export function matchupResponseIsEmpty(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (Array.isArray(data.meetings) && data.meetings.length > 0) return false;
+    if (data.stats && typeof data.stats === 'object') {
+        for (const block of Object.values(data.stats)) {
+            if (block && typeof block === 'object' && Number(block.n) > 0) return false;
+        }
+    }
+    if (data.tourAvg && typeof data.tourAvg === 'object') {
+        for (const [key, block] of Object.entries(data.tourAvg)) {
+            if (key === 'includesChallenger' || !block || typeof block !== 'object') continue;
+            if (Number(block.n) > 0 || Number(block.a?.n) > 0 || Number(block.b?.n) > 0) return false;
+        }
+    }
+    return true;
 }
 
 function emptyFilters() {
@@ -193,6 +221,8 @@ export async function handleMatchup(request, env) {
         recordAsOf: tourMeetings[0]?.date || null,
     };
 
-    await cache.setEdge(TTL.matchup, payload, MATCHUP_CACHE_VERSION, lo, hi);
+    if (!matchupResponseIsEmpty(payload)) {
+        await cache.setEdge(TTL.matchup, payload, MATCHUP_CACHE_VERSION, lo, hi);
+    }
     return payload;
 }

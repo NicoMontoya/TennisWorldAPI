@@ -10,7 +10,7 @@ import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js
 import { handleFixtures }         from './routes/fixtures.js';
 import { handlePlayer }           from './routes/players.js';
 import { handleH2H }              from './routes/h2h.js';
-import { handleMatchup }          from './routes/matchup.js';
+import { handleMatchup, matchupResponseIsEmpty, MATCHUP_HTTP_CACHE } from './routes/matchup.js';
 import { handleTournaments }      from './routes/tournaments.js';
 import { handleSurfaceStandings } from './routes/surfaceStandings.js';
 import { handleHub }              from './routes/hub.js';
@@ -24,7 +24,6 @@ import { getCalendarYear } from './calendarYear.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
-import { TTL } from './config.js';
 import { PLAYER_ID_RE } from './matchupStats.js';
 import { publicErrorMessage } from './publicError.js';
 import { handleBackfillRankings, handleClearRankHistory, handleImportRankHistory, handleImportMatches } from './routes/adminBackfill.js';
@@ -489,11 +488,13 @@ function jsonResponse(body, status, env, request, extraHeaders, cookies) {
         let path = '';
         try { path = new URL(request.url).pathname; } catch { path = ''; }
         const method = request.method;
-        // Public pair payload. Both id orders share one response. Errors are
-        // not cacheable: a 404 must not stick after a player is added.
+        // Non-empty pairs: 5 min in the browser, 48h on a shared cache.
+        // An empty 0-0 (no meetings, n=0 everywhere) is no-store, same as
+        // 400/404, so a pre-import hit cannot stick. No purge query param.
         if (path === '/api/matchup' && (method === 'GET' || method === 'HEAD')) {
-            headers.set('Cache-Control', status === 200
-                ? `public, max-age=${TTL.matchup}`
+            const empty = status === 200 && matchupResponseIsEmpty(body?.data);
+            headers.set('Cache-Control', status === 200 && !empty
+                ? MATCHUP_HTTP_CACHE
                 : 'no-store');
         }
         if ((method === 'GET' || method === 'POST' || method === 'HEAD') && isPrivateNoStore(path)) {
