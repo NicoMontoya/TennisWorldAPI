@@ -102,9 +102,26 @@ const POST_ROUTES = {
     '/api/admin/import-matchup':          handleImportMatchup,
 };
 
-// Sprint 1 shell. The client router pushStates these paths. /rankings is an
-// existing page served by the assets binding and is not rewritten here.
-const SPRINT1_PATHS = new Set(['/today', '/schedule', '/picks', '/me']);
+// Sprint 1 shell. The client router treats `/` as Today and `/rankings` as
+// the mobile rankings screen. There is no mobile /scores screen; that URL
+// stays the old scores page. The desktop pages live under /classic.
+const SPRINT1_PATHS = new Set(['/', '/today', '/schedule', '/picks', '/rankings', '/me']);
+
+// Old desktop documents, served unchanged from the asset paths they used
+// before `/` and `/rankings` became the mobile shell.
+const CLASSIC_ASSETS = {
+    '/classic': '/',
+    '/classic/scores': '/scores',
+    '/classic/rankings': '/rankings',
+};
+
+export function classicAssetPath(pathname) {
+    if (typeof pathname !== 'string' || pathname.includes('//')) return null;
+    const bare = pathname.length > 1 && pathname.endsWith('/')
+        ? pathname.slice(0, -1)
+        : pathname;
+    return CLASSIC_ASSETS[bare] || null;
+}
 
 export function sprint1ShellPath(pathname) {
     if (typeof pathname !== 'string' || pathname.includes('//')) return null;
@@ -279,6 +296,18 @@ export default {
         if ((request.method === 'GET' || request.method === 'HEAD')
             && (sprint1ShellPath(pathname) || matchupShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
+        }
+
+        const classic = classicAssetPath(pathname);
+        if ((request.method === 'GET' || request.method === 'HEAD') && classic) {
+            const url = new URL(request.url);
+            url.pathname = classic;
+            const asset = await serveBoundAsset(new Request(url, {
+                method: 'GET',
+                headers: request.headers,
+            }), env);
+            if (asset) return headIfNeeded(request, asset);
+            return jsonResponse({ error: `Unknown route: ${pathname}` }, 404, env, request);
         }
 
         let handler;

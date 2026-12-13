@@ -35,9 +35,11 @@ describe('sprint1 shell routes', () => {
             'Referrer-Policy': 'no-referrer',
         });
         const paths = [
+            '/',
             '/today',
             '/schedule',
             '/picks',
+            '/rankings',
             '/me',
             '/today/',
             '/schedule/?week=1',
@@ -147,7 +149,7 @@ describe('sprint1 shell routes', () => {
                 },
             },
         };
-        const paths = ['/rankings', '/todayx', '/api/today', '/foo', '/today//', '/today/extra'];
+        const paths = ['/todayx', '/api/today', '/foo', '/today//', '/today/extra', '/classic/nope'];
         for (const path of paths) {
             const res = await worker.fetch(new Request(`https://example.test${path}`), env);
             expect(res.status, path).toBe(404);
@@ -159,7 +161,86 @@ describe('sprint1 shell routes', () => {
         expect(await post.json()).toEqual({ error: 'Unknown route: /today' });
         expect(fetched).not.toContain('/sprint1.html');
         expect(fetched).not.toContain('/api/today');
+        expect(fetched).toContain('/foo');
+    });
+
+    it('serves the mobile shell at / and the old home at /classic', async () => {
+        const fetched = [];
+        const env = {
+            CORS_ORIGIN: '*',
+            ASSETS: {
+                async fetch(request) {
+                    const path = new URL(request.url).pathname;
+                    fetched.push(path);
+                    if (path === '/sprint1.html') {
+                        return new Response(HTML, {
+                            status: 200,
+                            headers: {
+                                'Content-Type': 'text/html; charset=utf-8',
+                                'X-Content-Type-Options': 'nosniff',
+                                'Referrer-Policy': 'no-referrer',
+                            },
+                        });
+                    }
+                    if (path === '/' || path === '/scores' || path === '/rankings') {
+                        const title = path === '/'
+                            ? 'Career Trajectories'
+                            : (path === '/scores' ? 'Scores' : 'Rankings');
+                        return new Response(`<html><title>${title}</title></html>`, {
+                            status: 200,
+                            headers: {
+                                'Content-Type': 'text/html; charset=utf-8',
+                                'X-Content-Type-Options': 'nosniff',
+                            },
+                        });
+                    }
+                    return new Response('missing', { status: 404 });
+                },
+            },
+        };
+
+        const root = await worker.fetch(new Request('https://example.test/'), env);
+        expect(root.status).toBe(200);
+        expect(root.headers.get('location')).toBeNull();
+        expect(await root.text()).toBe(HTML_WITH_META);
+        expect(root.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+        expect(root.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(root.headers.get('referrer-policy')).toBe('no-referrer');
+
+        const rankings = await worker.fetch(new Request('https://example.test/rankings'), env);
+        expect(rankings.status).toBe(200);
+        expect(await rankings.text()).toBe(HTML_WITH_META);
+        expect(rankings.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const classic = await worker.fetch(new Request('https://example.test/classic'), env);
+        const classicHtml = await classic.text();
+        expect(classic.status).toBe(200);
+        expect(classicHtml).toContain('Career Trajectories');
+        expect(classicHtml).toContain('<meta name="robots" content="noindex,nofollow">');
+        expect(classic.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+        expect(classic.headers.get('x-content-type-options')).toBe('nosniff');
+
+        const classicScores = await worker.fetch(new Request('https://example.test/classic/scores'), env);
+        expect(await classicScores.text()).toContain('Scores');
+        expect(classicScores.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const classicRankings = await worker.fetch(new Request('https://example.test/classic/rankings'), env);
+        expect(await classicRankings.text()).toContain('Rankings');
+
+        const scores = await worker.fetch(new Request('https://example.test/scores'), env);
+        expect(await scores.text()).toContain('Scores');
+        expect(scores.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        const unknown = await worker.fetch(new Request('https://example.test/no-such-page'), env);
+        expect(unknown.status).toBe(404);
+        expect(await unknown.json()).toEqual({ error: 'Unknown route: /no-such-page' });
+        expect(unknown.headers.get('x-robots-tag')).toBe('noindex, nofollow');
+
+        expect(fetched.filter(path => path === '/sprint1.html').length).toBeGreaterThan(0);
+        expect(fetched).toContain('/');
+        expect(fetched).toContain('/scores');
         expect(fetched).toContain('/rankings');
+        expect(fetched).not.toContain('/classic');
     });
 
     it('serves the shell for /matchup/{idA}-{idB} and does not echo a bad segment', async () => {
