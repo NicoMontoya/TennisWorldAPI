@@ -4,7 +4,7 @@ import worker from '../index.js';
 import { rapidAPI } from '../apiClient.js';
 import { createMemoryD1 } from '../d1Memory.js';
 import { rememberStandings } from '../d1Store.js';
-import { TTL } from '../config.js';
+import { MATCHUP_CACHE_VERSION, MATCHUP_HTTP_CACHE } from './matchup.js';
 import { RL_PER_MINUTE, rateLimitCacheUrl } from '../security.js';
 import {
     MATCHUP_FILTER_KEYS,
@@ -363,7 +363,28 @@ describe('GET /api/matchup', () => {
         expect(seen.kv.length).toBe(kvAfterMiss);
         expect(fetchCalls).toEqual([]);
         expect(pastSpy).not.toHaveBeenCalled();
-        expect(second.headers.get('Cache-Control')).toBe(`public, max-age=${TTL.matchup}`);
+        expect(second.headers.get('Cache-Control')).toBe(MATCHUP_HTTP_CACHE);
+        expect(second.headers.get('Cache-Control')).toBe('public, max-age=300, s-maxage=172800');
+        const edgeUrls = [...caches.default._store.keys()].map(String);
+        expect(edgeUrls.some(url => url.includes(MATCHUP_CACHE_VERSION))).toBe(true);
+        expect(edgeUrls.some(url => url.includes('matchup-v1') || url.includes('matchup-v2'))).toBe(false);
+        expect(MATCHUP_CACHE_VERSION).toBe('matchup-v3');
+    });
+
+    it('does not store an empty 0-0 pair', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Listed One', rank: 5 },
+            { id: '200', name: 'Listed Two', rank: 8 },
+        ]);
+        const res = await worker.fetch(get('/api/matchup?a=100&b=200'), env);
+        const body = await res.json();
+        expect(res.status).toBe(200);
+        expect(body.data.meetings).toEqual([]);
+        expect(body.data.record).toMatchObject({ a: 0, b: 0 });
+        expect(res.headers.get('Cache-Control')).toBe('no-store');
+        const edgeUrls = [...caches.default._store.keys()].map(String);
+        expect(edgeUrls.some(url => url.includes('matchup-v'))).toBe(false);
     });
 
     it('returns 200 with H2H-cache record and empty stats for a listed player with no Sackmann link', async () => {
