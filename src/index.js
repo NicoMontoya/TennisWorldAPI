@@ -7,7 +7,7 @@
 import { handleStandings }        from './routes/standings.js';
 import { handlePlayerStats }      from './routes/playerStats.js';
 import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js';
-import { handleFixtures }         from './routes/fixtures.js';
+import { handleFixtures, refreshFixturesSchedule } from './routes/fixtures.js';
 import { handlePlayer }           from './routes/players.js';
 import { handleH2H }              from './routes/h2h.js';
 import { handleMatchup, matchupResponseIsEmpty, MATCHUP_HTTP_CACHE } from './routes/matchup.js';
@@ -288,6 +288,11 @@ export async function handleScheduled(env, event) {
 // ── Main fetch handler ────────────────────────────────────────────────────────
 export default {
     async scheduled(event, env) {
+        try {
+            await refreshFixturesSchedule(env);
+        } catch (e) {
+            console.warn('[cron] fixtures refresh failed:', e.message);
+        }
         await handleScheduled(env, event);
     },
 
@@ -387,7 +392,10 @@ function errorResponse(err, request, env, pathname) {
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         extra['Retry-After'] = String(Math.ceil(retryAfter));
     }
-    return jsonResponse({ ok: false, error: message }, status, env, request, extra);
+    const body = { ok: false, error: message };
+    const allowed = { locked: 409, other_tour: 409, schedule_old: 503, tour_required: 400 };
+    if (err?.code && allowed[err.code] === status) body.code = err.code;
+    return jsonResponse(body, status, env, request, extra);
 }
 
 function thrownLivescoreFetchedAt(request) {
