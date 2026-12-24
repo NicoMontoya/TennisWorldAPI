@@ -410,4 +410,79 @@ describe('permanent match lock', () => {
         await refreshFixturesSchedule(env, ['ATP']);
         expect(calls.some(url => url.includes('pageNo=2'))).toBe(true);
     });
+
+    it('interleaved saves name a stored player and a reload shows the last stored pick', async () => {
+        const cookie = await member(env, 'lock-race@example.test', 'Ada', '203.0.113.65');
+        await rememberFixtures(env, 'ATP', [fixture()]);
+        at('2026-11-18T12:00:00Z');
+        const [first, second] = await Promise.all([
+            post(cookie, { matchKey: 'm1', playerKey: '10' }),
+            post(cookie, { matchKey: 'm1', playerKey: '11' }),
+        ]);
+        const stored = env.DB._raw.prepare("SELECT picked_player_key FROM picks WHERE member_id = ? AND match_key = 'm1'")
+            .get('lock-race@example.test');
+        expect(['10', '11']).toContain(String(stored.picked_player_key));
+        for (const [status, body] of [first, second]) {
+            expect(status).toBe(200);
+            expect(['10', '11']).toContain(body.data.pickedPlayerKey);
+        }
+        const mine = await worker.fetch(call('/api/picks/mine', { cookie }), env);
+        expect((await mine.json()).data.picks[0].pickedPlayerKey).toBe(String(stored.picked_player_key));
+    });
+
+    it('a save that cannot be read back returns 500 without a code', async () => {
+        const cookie = await member(env, 'lock-unread@example.test', 'Ada', '203.0.113.66');
+        await rememberFixtures(env, 'ATP', [fixture()]);
+        at('2026-11-18T12:00:00Z');
+        const original = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            const stmt = original(sql);
+            if (!/FROM picks WHERE member_id/i.test(sql)) return stmt;
+            return {
+                bind: (...args) => {
+                    const bound = stmt.bind(...args);
+                    return { ...bound, first: async () => null, all: bound.all.bind(bound), run: bound.run.bind(bound) };
+                },
+            };
+        };
+        const [status, body] = await post(cookie, { matchKey: 'm1', playerKey: '10' });
+        expect(status).toBe(500);
+        expect(body).toEqual({ ok: false, error: "Couldn't save this pick." });
+        expect(body.code).toBeUndefined();
+    });
+
+    it('a save that writes nothing and cannot be read back returns 500 without a code', async () => {
+        const cookie = await member(env, 'lock-nowrite@example.test', 'Ada', '203.0.113.67');
+        await rememberFixtures(env, 'ATP', [fixture()]);
+        at('2026-11-18T12:00:00Z');
+        expect((await post(cookie, { matchKey: 'm1', playerKey: '10' }))[0]).toBe(200);
+        const original = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            const stmt = original(sql);
+            if (/INSERT INTO picks/i.test(sql)) {
+                return {
+                    bind: (...args) => {
+                        const bound = stmt.bind(...args);
+                        return {
+                            ...bound,
+                            run: async () => ({ success: true, meta: { changes: 0 }, results: [] }),
+                            first: bound.first.bind(bound),
+                            all: bound.all.bind(bound),
+                        };
+                    },
+                };
+            }
+            if (!/FROM picks WHERE member_id/i.test(sql)) return stmt;
+            return {
+                bind: (...args) => {
+                    const bound = stmt.bind(...args);
+                    return { ...bound, first: async () => null, all: bound.all.bind(bound), run: bound.run.bind(bound) };
+                },
+            };
+        };
+        const [status, body] = await post(cookie, { matchKey: 'm1', playerKey: '11' });
+        expect(status).toBe(500);
+        expect(body).toEqual({ ok: false, error: "Couldn't save this pick." });
+        expect(body.code).toBeUndefined();
+    });
 });

@@ -571,38 +571,28 @@ export async function handlePicksSave(request, env) {
         pairLo,
         pairHi,
     }, nowMs);
+    const saved = await readPick(env, user.email, matchKey);
+    if (!saved) throw httpError("Couldn't save this pick.", 500);
     if (wrote !== 1) {
-        const existing = await readPick(env, user.email, matchKey);
-        const unchanged = existing && String(existing.picked_player_key) === playerKey
-            && existing.locked_at == null && !(Number(existing.lock_at) <= nowMs)
-            && !(existing.result === 'void' && existing.void_reason !== 'player_changed');
-        if (unchanged) {
-            return {
-                matchKey,
-                pickedPlayerKey: playerKey,
-                result: existing.result || 'pending',
-                voidReason: null,
-                locksAtUtc: new Date(decision.lockAt).toISOString(),
-            };
-        }
-        const storedLocked = existing && (existing.locked_at != null || Number(existing.lock_at) <= nowMs);
-        if (decision.locked || storedLocked) {
+        const storedLocked = saved.locked_at != null || Number(saved.lock_at) <= nowMs;
+        locks = await readLockRowsForMatch(env, matchKey, tour);
+        const matchLocked = decision.locked || rowLocked(locks.get(matchId(tour, matchKey)), nowMs);
+        if (matchLocked || storedLocked) {
             await lockPick(env, {
-                lockedAt: existing?.locked_at == null ? nowMs : existing.locked_at,
+                lockedAt: saved.locked_at == null ? nowMs : saved.locked_at,
                 player1Key: p1,
                 player2Key: p2,
                 rankGap: rankGapFor(p1, p2, await loadRanks(env)),
                 memberId: user.email,
                 matchKey,
             });
+            throw httpError('That match is locked.', 409, 'locked');
         }
-        throw httpError('That match is locked.', 409, 'locked');
     }
-    const saved = await readPick(env, user.email, matchKey);
     return {
         matchKey,
-        pickedPlayerKey: playerKey,
-        result: saved?.result || 'pending',
+        pickedPlayerKey: String(saved.picked_player_key),
+        result: saved.result || 'pending',
         voidReason: null,
         locksAtUtc: new Date(decision.lockAt).toISOString(),
     };
