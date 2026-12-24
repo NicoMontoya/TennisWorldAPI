@@ -104,10 +104,12 @@ export function drawRichness(payload) {
 export function shouldReplaceDraw(previous, next) {
     if (!previous) return true;
     if (previous.slotOrderVerified && !next?.slotOrderVerified) return false;
-    if (previous.slotOrderVerified && next?.slotOrderVerified
-        && JSON.stringify(previous.rounds) !== JSON.stringify(next.rounds)
-        && drawRichness(next) < drawRichness(previous)) {
-        return false;
+    const kept = decidedMatches(previous).every(({ roundId, match }) =>
+        (next?.rounds || []).some(round => Number(round.roundId) === roundId
+            && (round.matches || []).some(item => sameMatch(item, match) && item.winner)));
+    if (!kept) return false;
+    if (previous.slotOrderVerified && next?.slotOrderVerified) {
+        return drawRichness(next) >= drawRichness(previous) || decidedMatches(next).length > decidedMatches(previous).length;
     }
     return drawRichness(next) >= drawRichness(previous);
 }
@@ -179,12 +181,116 @@ export async function buildDrawPayload(env, tour, tournamentKey, { resultsData, 
     };
 }
 
+function sameMatch(a, b) {
+    if (a?.matchKey && b?.matchKey && String(a.matchKey) === String(b.matchKey)) return true;
+    const pair = match => [String(match?.player1Key || ''), String(match?.player2Key || '')].sort().join(':');
+    return pair(a) === pair(b) && pair(a) !== ':';
+}
+
+function decidedMatches(payload) {
+    const out = [];
+    for (const round of payload?.rounds || []) {
+        for (const match of round.matches || []) {
+            if (match?.winner && !match?.synthetic) out.push({ roundId: Number(round.roundId), match });
+        }
+    }
+    return out;
+}
+
+// Keep every stored winner when a later feed answer omits it.
+export function mergeStoredResults(previous, next) {
+    if (!previous?.rounds?.length || !next) return next;
+    const rounds = (next.rounds || []).map(round => ({
+        ...round,
+        matches: [...(round.matches || [])],
+    }));
+    const byRound = new Map(rounds.map(round => [Number(round.roundId), round]));
+    for (const { roundId, match } of decidedMatches(previous)) {
+        let round = byRound.get(roundId);
+        if (!round) {
+            const source = (previous.rounds || []).find(item => Number(item.roundId) === roundId);
+            round = {
+                round: source?.round || match.round,
+                roundId,
+                order: source?.order,
+                matches: [],
+            };
+            rounds.push(round);
+            byRound.set(roundId, round);
+        }
+        const found = round.matches.find(item => sameMatch(item, match));
+        if (!found) {
+            round.matches.push({ ...match });
+            continue;
+        }
+        if (!found.winner) {
+            found.winner = match.winner;
+            found.setScores = match.setScores || found.setScores;
+            found.status = match.status || 'Finished';
+            found.isLive = false;
+        }
+    }
+    const totalMatches = rounds.reduce(
+        (sum, round) => sum + (round.matches || []).filter(match => match?.winner && !match?.synthetic).length,
+        0,
+    );
+    return { ...next, rounds, totalMatches };
+}
+
+function keepOfficialOrder(previous, next) {
+    if (!previous?.slotOrderVerified) return next;
+    if (next?.slotOrderVerified) {
+        return {
+            ...next,
+            slotOrderVerified: true,
+            slotOrderVerification: next.slotOrderVerification || previous.slotOrderVerification,
+        };
+    }
+    const rounds = (previous.rounds || []).map(round => ({
+        ...round,
+        slotOrderVerified: true,
+        matches: (round.matches || []).map(old => {
+            const freshRound = (next?.rounds || []).find(item => Number(item.roundId) === Number(round.roundId));
+            const fresh = (freshRound?.matches || []).find(item => sameMatch(item, old));
+            if (!fresh) return old;
+            return {
+                ...old,
+                winner: fresh.winner || old.winner,
+                setScores: fresh.setScores?.length ? fresh.setScores : old.setScores,
+                status: fresh.winner || old.winner ? 'Finished' : (fresh.status || old.status),
+                isLive: fresh.winner || old.winner ? false : !!fresh.isLive,
+                date: fresh.date || old.date,
+                player1Rank: fresh.player1Rank ?? old.player1Rank,
+                player2Rank: fresh.player2Rank ?? old.player2Rank,
+                player1Seed: fresh.player1Seed ?? old.player1Seed,
+                player2Seed: fresh.player2Seed ?? old.player2Seed,
+            };
+        }),
+    }));
+    for (const round of next?.rounds || []) {
+        if (rounds.some(item => Number(item.roundId) === Number(round.roundId))) continue;
+        rounds.push(round);
+    }
+    rounds.sort((a, b) => (a.order || 0) - (b.order || 0));
+    return {
+        ...previous,
+        rounds,
+        totalMatches: rounds.reduce(
+            (sum, round) => sum + (round.matches || []).filter(match => match?.winner && !match?.synthetic).length,
+            0,
+        ),
+        slotOrderVerified: true,
+        slotOrderVerification: previous.slotOrderVerification,
+        name: previous.name || next?.name,
+    };
+}
+
 export async function storeBuiltDraw(env, tour, tournamentKey, payload) {
     const saved = await readDraw(env, tour, tournamentKey);
-    if (saved?.payload?.slotOrderVerified) return saved.payload;
-    if (!shouldReplaceDraw(saved?.payload, payload)) return saved.payload;
+    const merged = keepOfficialOrder(saved?.payload, mergeStoredResults(saved?.payload, payload));
+    if (!shouldReplaceDraw(saved?.payload, merged)) return saved.payload;
     const cacheKey = [DRAWS_CACHE_RESOURCE, tournamentKey, tour];
-    try { await rememberDraw(env, tour, tournamentKey, payload); } catch { /* last-good is best-effort */ }
-    try { await cache.set(env, drawCacheTtl(payload.rounds), payload, ...cacheKey); } catch { /* cache is fail-soft */ }
-    return payload;
+    try { await rememberDraw(env, tour, tournamentKey, merged); } catch { /* last-good is best-effort */ }
+    try { await cache.set(env, drawCacheTtl(merged.rounds), merged, ...cacheKey); } catch { /* cache is fail-soft */ }
+    return merged;
 }
