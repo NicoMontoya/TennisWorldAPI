@@ -12,6 +12,7 @@ import { cache }            from '../cache.js';
 import { predict, MODEL_CONFIG } from '../predict/model.js';
 import { parseTour, rateLimit } from '../security.js';
 import { readStoredH2H }    from './h2h.js';
+import { isWalkoverScore }  from '../matchupStats.js';
 import {
     parsePlayerKey,
     parseRoundParam,
@@ -75,8 +76,10 @@ async function readStoredTournamentMap(env, tour) {
 
 // Surface stats from already-cached past matches. A miss is null, not a fetch.
 async function readStoredPlayerStats(env, tour, playerKey) {
-    const matches = await readCachedPastMatches(env, tour, playerKey);
-    if (!matches) return null;
+    const stored = await readCachedPastMatches(env, tour, playerKey);
+    if (!stored) return null;
+    // A walkover was not played, so it is not form on any surface.
+    const matches = stored.filter(m => !isWalkoverScore(m?.result));
     const pid = Number(playerKey);
     const tMap = await readStoredTournamentMap(env, tour);
     const currentYear = new Date().getFullYear();
@@ -116,10 +119,10 @@ function surfaceFraction(stats, surface) {
     return null;
 }
 
-function canonicalCacheParts(keyA, keyB, surface, round) {
+function canonicalCacheParts(tour, keyA, keyB, surface, round) {
     const [lo, hi] = [String(keyA), String(keyB)].sort();
     const flipped  = lo !== String(keyA);
-    return { parts: ['predict-v1', MODEL_CONFIG.version, lo, hi, surface || 'any', round || 'any'], flipped };
+    return { parts: ['predict-v3', MODEL_CONFIG.version, tour, lo, hi, surface || 'any', round || 'any'], flipped };
 }
 
 function flipResult(r) {
@@ -150,7 +153,7 @@ export async function handlePredict(request, env) {
     const known = await requireKnownPlayers(env, tour, playerKeyA, playerKeyB);
     const surfaceForModel = surface || 'hard';
 
-    const { parts, flipped } = canonicalCacheParts(playerKeyA, playerKeyB, surface, round);
+    const { parts, flipped } = canonicalCacheParts(tour, playerKeyA, playerKeyB, surface, round);
     const cached = await cache.getEdge(...parts);
     if (cached) {
         return flipped ? flipResult(cached.data) : cached.data;

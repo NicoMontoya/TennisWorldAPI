@@ -147,21 +147,139 @@ export function sprint1ShellPath(pathname) {
     return SPRINT1_PATHS.has(bare) ? bare : null;
 }
 
-// Direct /matchup/{idA}-{idB}. 'shell' serves the same app shell as the tab
-// routes. 'invalid' is a matchup-shaped path whose segment is not two player
-// ids; the response must not echo that segment. null is some other path.
-export function matchupShellPath(pathname) {
-    if (typeof pathname !== 'string' || !pathname.startsWith('/matchup/')) return null;
-    if (pathname.includes('//')) return 'invalid';
+// Player and tournament pages. New links are /p/{tour}/{id} and /t/{tour}/{id}
+// with tour atp or wta, compared in lowercase, and a digits-only id. Legacy
+// /p/{digits} and /t/{digits} still serve the shell so already-shared links
+// keep working.
+// 'invalid' is a /p or /t path that failed the check; the 404 must not echo
+// the request. null is some other path. Check this before any storage read.
+const ENTITY_TOURS = new Set(['atp', 'wta']);
+const PLAYER_PAGE_ID_RE = /^\d{1,10}$/;
+const TOURNAMENT_PAGE_ID_RE = /^\d{1,20}$/;
+
+function entityIdOk(kind, id) {
+    if (typeof id !== 'string') return false;
+    return kind === 'p' ? PLAYER_PAGE_ID_RE.test(id) : TOURNAMENT_PAGE_ID_RE.test(id);
+}
+
+function entityPathUnsafe(pathname) {
+    if (pathname.includes('//') || pathname.includes('\\') || pathname.includes('..')) return true;
+    if (pathname.includes('%')) return true;
+    for (let i = 0; i < pathname.length; i += 1) {
+        const code = pathname.charCodeAt(i);
+        if (code < 32 || code === 127) return true;
+    }
+    return false;
+}
+
+export function entityShellPath(pathname) {
+    if (typeof pathname !== 'string') return null;
+    if (pathname !== '/p' && pathname !== '/t'
+        && !pathname.startsWith('/p/') && !pathname.startsWith('/t/')) {
+        return null;
+    }
+    if (entityPathUnsafe(pathname)) return 'invalid';
     let bare = pathname;
     if (bare.length > 1 && bare.endsWith('/')) bare = bare.slice(0, -1);
-    const segment = bare.slice('/matchup/'.length);
-    if (!segment || segment.includes('/')) return 'invalid';
-    const parts = segment.split('-');
-    if (parts.length !== 2 || !PLAYER_ID_RE.test(parts[0]) || !PLAYER_ID_RE.test(parts[1])) {
-        return 'invalid';
+    const parts = bare.split('/');
+    if (parts.length === 3 && (parts[1] === 'p' || parts[1] === 't') && entityIdOk(parts[1], parts[2])) {
+        return 'shell';
     }
-    return 'shell';
+    if (parts.length === 4
+        && (parts[1] === 'p' || parts[1] === 't')
+        && ENTITY_TOURS.has(String(parts[2] || '').toLowerCase())
+        && entityIdOk(parts[1], parts[3])) {
+        return 'shell';
+    }
+    return 'invalid';
+}
+
+const ENTITY_NOT_FOUND_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not found</title></head><body><p>This page is not available.</p><p><a href="/today">Today</a></p></body></html>';
+
+function entityNotFoundResponse() {
+    return new Response(ENTITY_NOT_FOUND_HTML, {
+        status: 404,
+        headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+        },
+    });
+}
+
+const MATCHUP_NUMERIC_ID_RE = /^\d{1,10}$/;
+const MATCHUP_PAGE_TOURS = new Set(['atp', 'wta']);
+
+export function matchupPagePath(tour, idA, idB) {
+    const left = String(idA);
+    const right = String(idB);
+    const leftFirst = Number(left) < Number(right) || (Number(left) === Number(right) && left <= right);
+    const [lo, hi] = leftFirst ? [left, right] : [right, left];
+    return `/matchup/${String(tour).toLowerCase()}/${lo}-${hi}`;
+}
+
+// Direct /matchup/{idA}-{idB} and /matchup/{atp|wta}/{idA}-{idB}.
+// Old links keep serving the shell. New links accept only atp or wta plus
+// numeric ids, lower id first. A swapped or uppercase new link redirects to
+// that canonical path. Invalid segments are not echoed.
+export function matchupShellPath(pathname) {
+    if (typeof pathname !== 'string' || !pathname.startsWith('/matchup/')) return null;
+    if (pathname.includes('//')) return { kind: 'invalid' };
+    let bare = pathname;
+    const trailing = bare.length > 1 && bare.endsWith('/');
+    if (trailing) bare = bare.slice(0, -1);
+    const rest = bare.slice('/matchup/'.length);
+    if (!rest) return { kind: 'invalid' };
+    const parts = rest.split('/');
+    if (parts.length === 2) {
+        const tourRaw = parts[0];
+        const tour = tourRaw.toLowerCase();
+        if (!MATCHUP_PAGE_TOURS.has(tour)) return { kind: 'invalid' };
+        const ids = parts[1].split('-');
+        if (ids.length !== 2 || !MATCHUP_NUMERIC_ID_RE.test(ids[0]) || !MATCHUP_NUMERIC_ID_RE.test(ids[1])
+            || ids[0] === ids[1]) {
+            return { kind: 'invalid' };
+        }
+        const location = matchupPagePath(tour, ids[0], ids[1]);
+        if (trailing || tourRaw !== tour || pathname.replace(/\/$/, '') !== location) {
+            return { kind: 'redirect', location };
+        }
+        return { kind: 'shell' };
+    }
+    if (parts.length !== 1) return { kind: 'invalid' };
+    const ids = parts[0].split('-');
+    if (ids.length !== 2 || !PLAYER_ID_RE.test(ids[0]) || !PLAYER_ID_RE.test(ids[1])) {
+        return { kind: 'invalid' };
+    }
+    return { kind: 'shell' };
+}
+
+function matchupNotFoundPage() {
+    const html = '<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><title>Matchup</title></head><body><p>We couldn\'t find this matchup.</p><p><a href="/rankings">See rankings</a></p></body></html>';
+    return new Response(html, {
+        status: 404,
+        headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+        },
+    });
+}
+
+function matchupRedirectResponse(location) {
+    if (typeof location !== 'string' || !/^\/matchup\/(?:atp|wta)\/\d{1,10}-\d{1,10}$/.test(location)) {
+        return matchupNotFoundPage();
+    }
+    return new Response(null, {
+        status: 302,
+        headers: {
+            Location: location,
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+        },
+    });
 }
 
 // Session, invite, and per-user payloads. Browsers, shared proxies, and the
@@ -305,12 +423,20 @@ export default {
             return headIfNeeded(request, robotsTxtResponse());
         }
 
+        const entityShell = entityShellPath(pathname);
+        if (entityShell === 'invalid'
+            || (entityShell === 'shell' && request.method !== 'GET' && request.method !== 'HEAD')) {
+            return headIfNeeded(request, entityNotFoundResponse());
+        }
         const matchupShell = matchupShellPath(pathname);
-        if (matchupShell === 'invalid') {
-            return jsonResponse({ error: 'Not found' }, 404, env, request);
+        if (matchupShell?.kind === 'invalid') {
+            return headIfNeeded(request, matchupNotFoundPage());
+        }
+        if ((request.method === 'GET' || request.method === 'HEAD') && matchupShell?.kind === 'redirect') {
+            return headIfNeeded(request, matchupRedirectResponse(matchupShell.location));
         }
         if ((request.method === 'GET' || request.method === 'HEAD')
-            && (sprint1ShellPath(pathname) || matchupShell === 'shell')) {
+            && (sprint1ShellPath(pathname) || matchupShell?.kind === 'shell' || entityShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
         }
 
@@ -379,7 +505,16 @@ function errorResponse(err, request, env, pathname) {
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
         extra['Retry-After'] = String(Math.ceil(retryAfter));
     }
-    return jsonResponse({ ok: false, error: message }, status, env, request, extra);
+    const body = { ok: false, error: message };
+    if (err?.rankings === '/rankings' && err?.rankingsLabel === 'See rankings') {
+        body.rankings = '/rankings';
+        body.rankingsLabel = 'See rankings';
+    }
+    if (err?.heading === 'Which matchup?' && Array.isArray(err.tours)) {
+        body.heading = 'Which matchup?';
+        body.tours = err.tours;
+    }
+    return jsonResponse(body, status, env, request, extra);
 }
 
 function thrownLivescoreFetchedAt(request) {
