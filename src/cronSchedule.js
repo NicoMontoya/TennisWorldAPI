@@ -53,7 +53,7 @@ async function pullCalendarPages(env, tour, year, budget, day) {
     }
     const all = [];
     for (let pageNo = 1; pageNo <= 8; pageNo++) {
-        if (!budget.canSpend(1)) break;
+        if (!budget.canSpend(1)) throw new Error('pull incomplete: out of calls');
         budget.spend(1);
         let json;
         try {
@@ -81,7 +81,7 @@ async function storeCalendarPull(env, tour, year, rows) {
 async function pullRankingsPages(env, tour, budget) {
     const byPos = new Map();
     for (let pageNo = 1; pageNo <= 10; pageNo++) {
-        if (!budget.canSpend(1)) break;
+        if (!budget.canSpend(1)) throw new Error('pull incomplete: out of calls');
         budget.spend(1);
         let json;
         try {
@@ -139,7 +139,9 @@ export async function runScheduledRefresh(env, when) {
     if (planned && state.planDone !== planKey) queue.push(planned);
 
     const work = queue;
-    const stillPending = [];
+    // Items already tried today wait for tomorrow. Keep them, or they are lost.
+    const sameItem = (a, b) => a && b && a.kind === b.kind && a.tour === b.tour && a.which === b.which;
+    const stillPending = pending.filter(item => !work.some(queued => sameItem(queued, item)));
     for (const item of work) {
         if (item.kind === 'rankings') {
             if (!rankBudget.canSpend(1)) {
