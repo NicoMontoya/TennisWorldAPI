@@ -95,7 +95,9 @@ function emptyData(path) {
                 hard:  { wins: 0, losses: 0 },
                 clay:  { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
             },
+            surfaceScope: 'feed',
             birthday: null,
         };
     }
@@ -324,6 +326,40 @@ describe('player-stats and player-history guards', () => {
         expect((await res.json()).data).toEqual(emptyData('/api/player-stats'));
 
         expect(fetchCalls).toEqual([]);
+    });
+
+    it('records surface splits for a real player with matches, including titles = 0', async () => {
+        const res = await worker.fetch(get(`/api/player-stats?tour=ATP&playerKey=${SINNER}`), env);
+        expect(res.status).toBe(200);
+        expect((await res.json()).data).toEqual({
+            titles: 0,
+            form: ['W'],
+            wins: 1,
+            losses: 0,
+            winPct: 100,
+            surface: {
+                hard:  { wins: 1, losses: 0 },
+                clay:  { wins: 0, losses: 0 },
+                grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
+            },
+            surfaceScope: 'feed',
+            birthday: '2001-08-16T00:00:00.000Z',
+        });
+
+        const ttl = (key) => env.TENNIS_CACHE._puts.find(p => p.key === key)?.opts?.expirationTtl;
+        expect(TTL.playerPastMatches).toBe(24 * 60 * 60);
+        expect(ttl(`tw:player-past-matches-200:ATP:${SINNER}`)).toBe(TTL.playerPastMatches);
+        expect(ttl(`tw:player-titles:ATP:${SINNER}`)).toBe(72 * 60 * 60);
+        expect(ttl(`tw:player-profile:ATP:${SINNER}`)).toBe(30 * 24 * 60 * 60);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === 'tw:tournament-map-v6:ATP')).toBe(false);
+        expect(JSON.parse(env.TENNIS_CACHE._store.get(`tw:player-titles:ATP:${SINNER}`)).data).toBe(0);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === `tw:player-titles:ATP:${SINNER}:stale`)).toBe(true);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === `tw:player-past-matches-200:ATP:${SINNER}:stale`)).toBe(true);
+        expect(edgeSpy).not.toHaveBeenCalled();
+
+        const callsAfterWarm = fetchCalls.length;
+        expect(callsAfterWarm).toBeGreaterThan(0);
         const again = await worker.fetch(get(`/api/player-stats?tour=ATP&playerKey=${SINNER}`), env);
         expect((await again.json()).data.titles).toBe(0);
         expect(fetchCalls).toEqual([]);
@@ -335,6 +371,42 @@ describe('player-stats and player-history guards', () => {
         expect((await res.json()).data).toEqual(emptyData('/api/player-history'));
 
         expect(fetchCalls).toEqual([]);
+    });
+
+    it('records player history surface splits and skips an empty season list', async () => {
+        const res = await worker.fetch(get(`/api/player-history?tour=ATP&playerKey=${SINNER}`), env);
+        expect(res.status).toBe(200);
+        expect((await res.json()).data).toEqual({
+            careerTitles: 0,
+            seasons: [{
+                year: YEAR,
+                wins: 1,
+                losses: 0,
+                titles: 0,
+                winPct: 100,
+                hard:  { wins: 1, losses: 0 },
+                clay:  { wins: 0, losses: 0 },
+                grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
+                surfaceScope: 'feed',
+                unknownMatches: [],
+            }],
+        });
+
+        const historyKey = `tw:player-history-v5:ATP:${SINNER}`;
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === historyKey)).toBe(false);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === `${historyKey}:stale`)).toBe(false);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === 'tw:tournament-map-v6:ATP')).toBe(false);
+        expect(edgeSpy).toHaveBeenCalledWith(
+            12 * 60 * 60,
+            expect.objectContaining({ careerTitles: 0 }),
+            'player-history-v5',
+            'ATP',
+            SINNER,
+        );
+
+        const callsAfterWarm = fetchCalls.length;
+        expect(callsAfterWarm).toBeGreaterThan(0);
         const again = await worker.fetch(get(`/api/player-history?tour=ATP&playerKey=${SINNER}`), env);
         expect((await again.json()).data).toEqual(emptyData('/api/player-history'));
         expect(fetchCalls).toEqual([]);

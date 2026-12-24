@@ -185,6 +185,7 @@ describe('RapidAPI quota hard stop', () => {
         expect(logs.join('\n')).toMatch(/standings:ATP:(ok|err:Upstream request failed)/);
         expect(logs.join('\n')).toMatch(/standings:ATP:err:Upstream request failed/);
         expect(env.TENNIS_CACHE._store.has('tw:tournament-map-v6:ATP')).toBe(false);
+        expect(env.TENNIS_CACHE._store.has('tw:player-history-v5:ATP:47275')).toBe(false);
         const dumped = JSON.stringify({ live, hub, draws, stats, history });
         expect(dumped).not.toMatch(LEAK);
         assertLogsClean();
