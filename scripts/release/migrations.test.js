@@ -18,16 +18,19 @@ describe('applied migrations list', () => {
         assert.deepEqual(parseAppliedList('# note\n\n0001_last_good.sql\n'), ['0001_last_good.sql']);
     });
 
-    it('accepts the committed 0001-0004 list', () => {
+    it('lists 0001 and 0002 and stops while 0003 and 0004 are unconfirmed', () => {
         const apiDir = join(new URL('../..', import.meta.url).pathname);
-        const result = assertMigrationsListed(apiDir);
-        assert.deepEqual(result.files, [
+        const found = findUnlistedMigrations(apiDir);
+        assert.deepEqual(found.listed, [
             '0001_last_good.sql',
             '0002_invites.sql',
+        ]);
+        assert.deepEqual(found.unlisted, [
             '0003_picks.sql',
             '0004_matchup.sql',
         ]);
-        assert.equal(result.unlisted.length, 0);
+        assert.throws(() => assertMigrationsListed(apiDir), /0003_picks\.sql/);
+        assert.throws(() => assertMigrationsListed(apiDir), /0004_matchup\.sql/);
     });
 
     it('stops when a migration file is not on the list', () => {

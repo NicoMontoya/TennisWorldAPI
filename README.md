@@ -56,7 +56,7 @@ npm test                                # vitest, prediction model, and release-
 cd ../TennisWorldUI && npx vitest run && node --test components/BracketPicks.test.js
 ```
 
-Pull requests run `npm test`. A merge to `master` releases the Worker. Owner setup is in [docs/github-actions-setup.md](docs/github-actions-setup.md).
+Pull requests run `npm test`. A merge to `master` releases the Worker. Owner setup is in [docs/github-actions-setup.md](docs/github-actions-setup.md). Later changes to `.github/workflows/` or `wrangler.toml` need a Security pass.
 
 ## Deploy runbook
 

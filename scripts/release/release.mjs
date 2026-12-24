@@ -47,10 +47,12 @@ function remoteMasterSha(repoUrl) {
 }
 
 function readHeads() {
-    return {
+    const heads = {
         api: remoteMasterSha(API_REPO),
         ui: remoteMasterSha(UI_REPO),
     };
+    console.log(`Master heads api=${heads.api} ui=${heads.ui}`);
+    return heads;
 }
 
 function checkoutSha(dir, sha) {
@@ -69,18 +71,22 @@ function withoutDeploySecrets(env = process.env) {
     return next;
 }
 
+function wranglerBin(apiDir) {
+    return join(apiDir, 'node_modules/.bin/wrangler');
+}
+
 function runTests(apiDir, uiDir) {
     const env = withoutDeploySecrets();
     run('npm', ['ci'], { cwd: apiDir, env });
     run('npm', ['test'], { cwd: apiDir, env });
     run('npm', ['ci'], { cwd: uiDir, env });
-    run('npx', ['vitest', 'run'], { cwd: uiDir, env });
+    run(join(uiDir, 'node_modules/.bin/vitest'), ['run'], { cwd: uiDir, env });
     run('node', ['--test', 'components/BracketPicks.test.js'], { cwd: uiDir, env });
 }
 
 function dryRunBundle(apiDir) {
     const env = withoutDeploySecrets();
-    const result = run('npx', ['wrangler', 'deploy', '--dry-run'], { cwd: apiDir, env });
+    const result = run(wranglerBin(apiDir), ['deploy', '--dry-run'], { cwd: apiDir, env });
     if (!/dry-run: exiting now/.test(result.output)) {
         throw new Error('wrangler deploy --dry-run did not complete');
     }
@@ -90,9 +96,7 @@ function deploy(apiDir, heads) {
     assertDeploySecrets();
     const message = deploymentMessage(heads);
     console.log(`Deploying ${message}`);
-    // Wrangler 3 `deploy` has no --message flag. The SHA pair is the deployment
-    // identity in this log, and the live service worker version is checked next.
-    run('npx', ['wrangler', 'deploy'], {
+    run(wranglerBin(apiDir), ['deploy'], {
         cwd: apiDir,
         env: process.env,
     });
@@ -102,29 +106,31 @@ function expectedSwVersion(uiDir) {
     return parseCacheVersion(readFileSync(join(uiDir, 'sw.js'), 'utf8'));
 }
 
-export async function release({
-    apiDir = process.env.API_DIR || defaultApiDir,
-    uiDir = process.env.UI_DIR || resolve(apiDir, '../TennisWorldUI'),
-    skipDeploy = argFlag('--skip-deploy') || process.env.SKIP_DEPLOY === '1',
-    skipSmoke = argFlag('--skip-smoke') || process.env.SKIP_SMOKE === '1',
-} = {}) {
-    assertMigrationsListed(apiDir);
+function dirs() {
+    const apiDir = process.env.API_DIR || defaultApiDir;
+    const uiDir = process.env.UI_DIR || resolve(apiDir, '../TennisWorldUI');
+    return { apiDir, uiDir };
+}
 
-    const firstHeads = readHeads();
-    checkoutSha(apiDir, firstHeads.api);
-    checkoutSha(uiDir, firstHeads.ui);
+export async function preflight() {
+    const { apiDir, uiDir } = dirs();
+    assertMigrationsListed(apiDir);
+    const heads = readHeads();
+    checkoutSha(apiDir, heads.api);
+    checkoutSha(uiDir, heads.ui);
     assertMigrationsListed(apiDir);
     runTests(apiDir, uiDir);
     dryRunBundle(apiDir);
     const published = assertPublicAssetsSafe(uiDir);
     console.log(`Dry-run asset list: ${published.length} files; .git and .github are absent.`);
+    console.log('Preflight finished. Nothing was deployed.');
+    return { heads, deployed: false };
+}
 
-    if (skipDeploy) {
-        console.log('Skip deploy: preflight finished. Nothing was deployed.');
-        return { heads: firstHeads, deployed: false };
-    }
-
+export async function deployRelease() {
+    const { apiDir, uiDir } = dirs();
     assertDeploySecrets();
+    assertMigrationsListed(apiDir);
 
     const result = await convergeRelease({
         readHeads,
@@ -137,15 +143,15 @@ export async function release({
             dryRunBundle(apiDir);
             assertPublicAssetsSafe(uiDir);
             deploy(apiDir, heads);
+            const after = readHeads();
+            console.log(`After deploy master heads api=${after.api} ui=${after.ui}`);
         },
-        smoke: skipSmoke
-            ? undefined
-            : async () => {
-                const version = expectedSwVersion(uiDir);
-                console.log(`Smoke-checking live site for service worker ${version}`);
-                await runSmokeChecks({ expectedVersion: version });
-                console.log('Smoke check passed.');
-            },
+        smoke: async () => {
+            const version = expectedSwVersion(uiDir);
+            console.log(`Smoke-checking live site for service worker ${version}`);
+            await runSmokeChecks({ expectedVersion: version });
+            console.log('Smoke check passed.');
+        },
     });
 
     console.log(`Release finished: ${result.message}`);
@@ -154,7 +160,8 @@ export async function release({
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
-    release().catch((err) => {
+    const task = argFlag('--deploy') ? deployRelease : preflight;
+    task().catch((err) => {
         console.error(redact(err?.stack || err?.message || String(err)));
         process.exit(1);
     });

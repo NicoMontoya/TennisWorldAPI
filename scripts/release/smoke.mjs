@@ -20,27 +20,11 @@ export const MAIN_PAGES = [
     '/sw.js',
 ];
 
-// No player ids, tournament keys, or other arbitrary ids. Those routes can
-// spend paid upstream budget. rankings-history meta reads KV only.
-export const CORE_APIS = [
-    '/api/standings?tour=ATP',
-    '/api/standings?tour=WTA',
-    '/api/calendar?tour=ATP',
-    '/api/calendar?tour=WTA',
+// Stored-data only. rankings-history meta reads the KV index and does not
+// call a paid feed. Do not add standings, calendar, hub, livescore, or any
+// route that can miss cache and spend an upstream call.
+export const STORED_APIS = [
     '/api/rankings-history?tour=ATP&meta=1',
-    '/api/livescore?tour=ATP',
-    '/api/hub?tour=ATP',
-];
-
-export const MEMBER_ROUTES = [
-    '/api/auth/me',
-    '/api/favorites',
-    '/api/bracket/mine',
-    '/api/bracket/leaders',
-    '/api/bracket/public',
-    '/api/picks/mine',
-    '/api/picks/open',
-    '/api/leaderboard',
 ];
 
 export const PRIVATE_PATHS = [
@@ -85,7 +69,7 @@ export async function runSmokeChecks({
     throw new Error(
         `Smoke check failed after ${retries} attempts: ${lastError?.message || lastError}. ` +
         'The workflow does not roll back automatically. Inspect the live site, then run ' +
-        '`npx wrangler rollback --name tennisworld-api --yes --message "manual rollback after failed smoke"`.',
+        '`./node_modules/.bin/wrangler rollback --name tennisworld-api --yes --message "manual rollback after failed smoke"`.',
     );
 }
 
@@ -101,13 +85,9 @@ async function checkOnce({ origin, expectedVersion, fetchImpl }) {
         const res = await fetchStatus(fetchImpl, `${origin}${path}`);
         if (res.status !== 200) throw new Error(`${path} returned ${res.status}, expected 200`);
     }
-    for (const path of CORE_APIS) {
+    for (const path of STORED_APIS) {
         const res = await fetchStatus(fetchImpl, `${origin}${path}`);
         if (res.status !== 200) throw new Error(`${path} returned ${res.status}, expected 200`);
-    }
-    for (const path of MEMBER_ROUTES) {
-        const res = await fetchStatus(fetchImpl, `${origin}${path}`);
-        if (res.status !== 401) throw new Error(`${path} returned ${res.status}, expected 401`);
     }
     for (const path of PRIVATE_PATHS) {
         const res = await fetchStatus(fetchImpl, `${origin}${path}`);

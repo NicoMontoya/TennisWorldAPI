@@ -3,7 +3,13 @@ name: Release
 on:
   push:
     branches: [master]
+  workflow_dispatch:
   workflow_call:
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
 
 permissions:
   contents: read
@@ -13,7 +19,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  test:
+    name: test
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out TennisWorldAPI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldAPI
+          ref: master
+          path: TennisWorldAPI
+          persist-credentials: false
+
+      - name: Check out TennisWorldUI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldUI
+          ref: master
+          path: TennisWorldUI
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install, test, and dry-run without deploy secrets
+        working-directory: TennisWorldAPI
+        env:
+          API_DIR: ${{ github.workspace }}/TennisWorldAPI
+          UI_DIR: ${{ github.workspace }}/TennisWorldUI
+        run: node scripts/release/release.mjs --preflight
+
+  deploy:
+    name: deploy
+    needs: test
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -38,28 +80,31 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install from the lockfile
+        working-directory: TennisWorldAPI
+        run: npm ci
+
+      - name: Install UI dependencies from the lockfile
+        working-directory: TennisWorldUI
+        run: npm ci
+
       - name: Stop unless every migration file is on the applied list
         working-directory: TennisWorldAPI
         run: node --input-type=module -e "import { assertMigrationsListed } from './scripts/release/migrations.mjs'; assertMigrationsListed(process.cwd());"
 
-      - name: Install, test, and dry-run without deploy secrets
+      - name: Dry-run the Worker with lockfile Wrangler
         working-directory: TennisWorldAPI
-        env:
-          API_DIR: ${{ github.workspace }}/TennisWorldAPI
-          UI_DIR: ${{ github.workspace }}/TennisWorldUI
-        run: node scripts/release/release.mjs --skip-deploy
+        run: ./node_modules/.bin/wrangler deploy --dry-run
 
-      - name: Require production secrets before deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: node TennisWorldAPI/scripts/release/secrets-check.mjs
+      - name: Fail if the dry-run asset list contains .git or .github
+        working-directory: TennisWorldAPI
+        run: node --input-type=module -e "import { assertPublicAssetsSafe } from './scripts/release/assets.mjs'; assertPublicAssetsSafe('../TennisWorldUI');"
 
-      - name: Deploy until live heads match both masters
+      - name: wrangler deploy
         working-directory: TennisWorldAPI
         env:
           API_DIR: ${{ github.workspace }}/TennisWorldAPI
           UI_DIR: ${{ github.workspace }}/TennisWorldUI
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: node scripts/release/release.mjs
+        run: node scripts/release/release.mjs --deploy

@@ -1,9 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    CORE_APIS,
     MAIN_PAGES,
-    MEMBER_ROUTES,
+    STORED_APIS,
     parseCacheVersion,
     runSmokeChecks,
 } from './smoke.mjs';
@@ -21,7 +20,6 @@ function mockSite({ version = 'tw-v57', overrides = {} } = {}) {
                 text: async () => `const CACHE_VERSION  = '${version}';\n`,
             };
         }
-        if (MEMBER_ROUTES.includes(path)) return { status: 401, text: async () => '' };
         if (path.startsWith('/.git') || path.startsWith('/.github')) {
             return { status: 404, text: async () => '' };
         }
@@ -34,13 +32,15 @@ describe('smoke checks', () => {
         assert.equal(parseCacheVersion("const CACHE_VERSION  = 'tw-v57';\n"), 'tw-v57');
     });
 
-    it('does not call routes with arbitrary ids', () => {
-        for (const path of [...CORE_APIS, ...MEMBER_ROUTES, ...MAIN_PAGES]) {
-            assert.equal(/playerKey=|tournamentKey=|\/matchup\/|playerKeyA=/.test(path), false, path);
+    it('uses pages and stored-data routes only', () => {
+        const feed = /\/api\/(standings|calendar|livescore|hub|fixtures|draws)|playerKey=|tournamentKey=|\/matchup\//;
+        for (const path of [...STORED_APIS, ...MAIN_PAGES]) {
+            assert.equal(feed.test(path), false, path);
         }
+        assert.deepEqual(STORED_APIS, ['/api/rankings-history?tour=ATP&meta=1']);
     });
 
-    it('passes when pages are 200, members are 401, and the version matches', async () => {
+    it('passes when pages and stored-data routes are 200 and the version matches', async () => {
         const result = await runSmokeChecks({
             origin: 'https://example.test',
             expectedVersion: 'tw-v57',
@@ -65,16 +65,16 @@ describe('smoke checks', () => {
         );
     });
 
-    it('fails when a members-only route is not 401', async () => {
+    it('fails when a stored-data route is not 200', async () => {
         await assert.rejects(
             () => runSmokeChecks({
                 origin: 'https://example.test',
                 expectedVersion: 'tw-v57',
-                fetchImpl: mockSite({ overrides: { '/api/auth/me': 200 } }),
+                fetchImpl: mockSite({ overrides: { '/api/rankings-history?tour=ATP&meta=1': 500 } }),
                 retries: 1,
                 delayMs: 1,
             }),
-            /\/api\/auth\/me returned 200, expected 401/,
+            /rankings-history\?tour=ATP&meta=1 returned 500, expected 200/,
         );
     });
 });

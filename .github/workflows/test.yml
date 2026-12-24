@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   test:
+    name: test
     runs-on: ubuntu-latest
     steps:
       - name: Check out the pull request
@@ -21,7 +22,7 @@ jobs:
           node-version: '22'
           cache: npm
 
-      - name: Install dependencies
+      - name: Install dependencies from the lockfile
         run: npm ci
 
       - name: Run the full suite
