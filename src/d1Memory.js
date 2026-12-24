@@ -163,6 +163,14 @@ export function createMemoryD1() {
             tables[table] = tables[table].filter(row => !(row.tour === tour && row.fetched_at < fetchedAt));
             return { meta: { changes: before - tables[table].length } };
         }
+        const delKey = sql.match(/^DELETE FROM (\w+) WHERE tour = \? AND tournament_key = \?/i);
+        if (delKey) {
+            const table = delKey[1];
+            const [tour, tournamentKey] = args;
+            const before = tables[table].length;
+            tables[table] = tables[table].filter(row => !(row.tour === tour && row.tournament_key === tournamentKey));
+            return { meta: { changes: before - tables[table].length } };
+        }
         const insert = sql.match(/^INSERT INTO (\w+) \(([^)]+)\) VALUES/i);
         if (insert) {
             const table = insert[1];

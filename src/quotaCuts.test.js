@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { cache } from './cache.js';
 import { TTL } from './config.js';
-import { getCalendarYear, calendarYearFor } from './calendarYear.js';
+import { getCalendarYear, calendarYearFor, calendarYearsAround, refreshCalendarYear } from './calendarYear.js';
 import { handleLivescore, livescoreTtlFor } from './routes/livescore.js';
 import { handleHub } from './routes/hub.js';
 import { handleCalendar } from './routes/calendar.js';
@@ -13,6 +13,8 @@ import { seedRankSnapshots } from './routes/playerRankHistory.js';
 import worker from './index.js';
 
 const calendar = vi.fn();
+const calendarPage = vi.fn();
+const rankingsPage = vi.fn();
 const liveEvents = vi.fn();
 const tournamentFixtures = vi.fn();
 const tournamentResults = vi.fn();
@@ -30,6 +32,8 @@ vi.mock('./apiClient.js', async (importOriginal) => {
         rapidAPI: {
             ...orig.rapidAPI,
             calendar: (...args) => calendar(...args),
+            calendarPage: (...args) => calendarPage(...args),
+            rankingsPage: (...args) => rankingsPage(...args),
             liveEvents: (...args) => liveEvents(...args),
             tournamentFixtures: (...args) => tournamentFixtures(...args),
             tournamentResults: (...args) => tournamentResults(...args),
@@ -119,6 +123,16 @@ describe('yearly calendar cache', () => {
         });
         calendar.mockReset();
         calendar.mockResolvedValue({ data: [] });
+        calendarPage.mockReset();
+        calendarPage.mockImplementation(async (env, tour, year, pageNo) => {
+            if (Number(pageNo) > 1) return { data: [] };
+            return calendar(env, tour, year);
+        });
+        rankingsPage.mockReset();
+        rankingsPage.mockImplementation(async (env, tour, pageNo) => {
+            if (Number(pageNo) > 1) return { data: [] };
+            return rankingsPaged(env, tour);
+        });
         liveEvents.mockReset();
         liveEvents.mockResolvedValue([]);
         tournamentFixtures.mockReset();
@@ -329,6 +343,9 @@ describe('livescore TTL stays edge-only', () => {
             data: [{ id: 20340, name: 'US Open', tier: 'Grand Slam', date: `${today}T00:00:00.000Z` }],
         });
         await getCalendarYear(env, 'ATP', year);
+        for (const y of calendarYearsAround(new Date())) {
+            await refreshCalendarYear(env, 'ATP', y);
+        }
         env.puts.length = 0;
 
         liveEvents.mockResolvedValue([]);
@@ -370,6 +387,16 @@ describe('cron rank snapshots', () => {
         globalThis.fetch = vi.fn(async () => { throw new Error('real fetch is not allowed'); });
         calendar.mockReset();
         calendar.mockResolvedValue({ data: [{ id: 1, name: 'Warm Open', tier: 'ATP 250', date: '2026-07-15' }] });
+        calendarPage.mockReset();
+        calendarPage.mockImplementation(async (env, tour, year, pageNo) => {
+            if (Number(pageNo) > 1) return { data: [] };
+            return calendar(env, tour, year);
+        });
+        rankingsPage.mockReset();
+        rankingsPage.mockImplementation(async (env, tour, pageNo) => {
+            if (Number(pageNo) > 1) return { data: [] };
+            return rankingsPaged(env, tour);
+        });
         rankingsPaged.mockReset();
         rankingsPaged.mockImplementation(async (_env, tour) => ({
             data: [{
@@ -398,14 +425,16 @@ describe('cron rank snapshots', () => {
         await handleScheduled(env, { scheduledTime: at(6) });
         const keys = () => [...env.store.keys()];
         expect(keys().some(k => k.startsWith('tw:rank-history:'))).toBe(false);
-        expect(keys()).toContain('tw:standings2:ATP');
-        expect(keys()).toContain('tw:standings2:WTA');
         expect(keys()).toContain(`tw:calendar-year:ATP:${y}`);
-        expect(keys()).toContain(`tw:calendar-year:WTA:${y}`);
+
+        await handleScheduled(env, { scheduledTime: Date.UTC(y, 6, 20, 6, 0, 0) });
+        expect(keys()).toContain('tw:standings2:ATP');
+        await handleScheduled(env, { scheduledTime: Date.UTC(y, 6, 21, 6, 0, 0) });
+        expect(keys()).toContain('tw:standings2:WTA');
         const rankingCalls = rankingsPaged.mock.calls.length;
         expect(rankingCalls).toBeGreaterThan(0);
 
-        await handleScheduled(env, { scheduledTime: at(12) });
+        await handleScheduled(env, { scheduledTime: Date.UTC(y, 6, 21, 12, 0, 0) });
         expect(keys()).toContain('tw:rank-history:v1:ATP:47275');
         expect(keys()).toContain('tw:rank-history:v1:WTA:12345');
         expect(JSON.parse(env.store.get('tw:rank-history:v1:ATP:47275'))).toEqual([
@@ -417,7 +446,7 @@ describe('cron rank snapshots', () => {
         const later = mockEnv();
         await handleScheduled(later, { scheduledTime: at(18) });
         expect([...later.store.keys()].some(k => k.startsWith('tw:rank-history:'))).toBe(false);
-        expect([...later.store.keys()]).toContain('tw:standings2:ATP');
+        expect([...later.store.keys()]).toContain(`tw:calendar-year:ATP:${y}`);
         expect(globalThis.fetch).not.toHaveBeenCalled();
     });
 
@@ -438,6 +467,7 @@ describe('cron rank snapshots', () => {
             }],
         }));
 
+        await handleScheduled(env, { scheduledTime: Date.UTC(2026, 8, 21, 6, 0, 0) });
         await handleScheduled(env, { scheduledTime: tuesdayNoon });
 
         const atp = JSON.parse(env.store.get('tw:rank-history:v1:ATP:47275'));

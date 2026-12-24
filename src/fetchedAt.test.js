@@ -253,7 +253,7 @@ describe('X-Fetched-At', () => {
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const body = await res.json();
         expect(res.status).toBe(200);
-        assertFetchedAt(res, LIVESCORE_FETCHED_AT_UNKNOWN);
+        expect(res.headers.get('X-Fetched-At')).toBeNull();
         expect(body.data).toEqual([]);
         expect(puts).toEqual([]);
         expect(calls.length).toBe(0);
@@ -388,7 +388,7 @@ describe('X-Fetched-At', () => {
         const body = await res.json();
         expect(res.status).toBe(200);
         expect(body.data).toEqual([]);
-        assertFetchedAt(res, LIVESCORE_FETCHED_AT_UNKNOWN);
+        expect(res.headers.get('X-Fetched-At')).toBeNull();
         expect(puts).toEqual([]);
         expect(globalThis.caches.default._store.has(EDGE_BOARD)).toBe(false);
         expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -501,7 +501,7 @@ describe('X-Fetched-At', () => {
         const stopped = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const stoppedBody = await stopped.json();
         expect(stopped.status).toBe(200);
-        assertFetchedAt(stopped, LIVESCORE_FETCHED_AT_UNKNOWN);
+        expect(stopped.headers.get('X-Fetched-At')).toBeNull();
         expect(stoppedBody.data).toEqual([]);
         expect(globalThis.fetch).not.toHaveBeenCalled();
 
@@ -511,7 +511,7 @@ describe('X-Fetched-At', () => {
         const errored = await worker.fetch(get('/api/livescore?tour=ATP'), failed);
         const erroredBody = await errored.json();
         expect(errored.status).toBe(200);
-        assertFetchedAt(errored, LIVESCORE_FETCHED_AT_UNKNOWN);
+        expect(errored.headers.get('X-Fetched-At')).toBeNull();
         expect(erroredBody.data).toEqual([]);
     });
 
@@ -519,7 +519,7 @@ describe('X-Fetched-At', () => {
         const env = mockEnv();
         const res = await worker.fetch(get('/api/livescore?tour=ITF'), env);
         expect(res.status).toBe(400);
-        assertFetchedAt(res, LIVESCORE_FETCHED_AT_UNKNOWN);
+        expect(res.headers.get('X-Fetched-At')).toBeNull();
     });
 
     it('exposes X-Fetched-At only when the request is cross-origin', async () => {
@@ -532,11 +532,10 @@ describe('X-Fetched-At', () => {
         expect(res.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:3000');
     });
 
-    it('does not put X-Fetched-At on the hub response', async () => {
+    it('omits X-Fetched-At on hub when live scores have never been updated', async () => {
         globalThis.fetch = vi.fn(() => { throw new Error('fetch must not be called'); });
         const env = mockEnv();
         const res = await worker.fetch(get('/api/hub?tour=ATP', 'http://localhost:3000'), env);
         expect(res.headers.get('X-Fetched-At')).toBeNull();
-        expect(res.headers.get('Access-Control-Expose-Headers')).toBeNull();
     });
 });

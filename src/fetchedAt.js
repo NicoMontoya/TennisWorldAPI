@@ -19,11 +19,23 @@ export function normalizeFetchedAt(value) {
 
 export function stampFetchedAt(data, fetchedAt) {
     if (!data || typeof data !== 'object') return data;
+    const value = typeof fetchedAt === 'string' && FETCHED_AT_ISO.test(fetchedAt) && fetchedAt !== LIVESCORE_FETCHED_AT_UNKNOWN
+        ? fetchedAt
+        : undefined;
+    if (!value) return data;
     Object.defineProperty(data, FETCHED_AT, {
-        value: normalizeFetchedAt(fetchedAt),
+        value,
         enumerable: false,
+        configurable: true,
     });
     return data;
+}
+
+export function oldestFetchedAt(values) {
+    const times = (values || [])
+        .filter(value => typeof value === 'string' && FETCHED_AT_ISO.test(value) && value !== LIVESCORE_FETCHED_AT_UNKNOWN)
+        .sort();
+    return times[0];
 }
 
 export function takeFetchedAt(data) {

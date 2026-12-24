@@ -1,7 +1,7 @@
 import { cache }    from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { getCalendarYear } from '../calendarYear.js';
+import { getCalendarYear, calendarYearsAround } from '../calendarYear.js';
 import { parseTour, rateLimit } from '../security.js';
 import {
     filterLiveEvents,
@@ -18,6 +18,7 @@ import {
 } from '../transforms/matchstatLive.js';
 import { assignEventType } from '../transforms/eventType.js';
 import { loadSeenLive } from './livescore.js';
+import { stampFetchedAt } from '../fetchedAt.js';
 
 // roundId → display name
 const ROUND_NAME = {
@@ -73,15 +74,14 @@ export async function handleHub(request, env) {
 
     const cacheKey = ['hub3', tour];
     const cached = await cache.get(env, ...cacheKey);
-    if (cached) return overlayHubFromLivescoreCache(env, tour, cached.data);
+    if (cached) return stampHubFetchedAt(env, tour, await overlayHubFromLivescoreCache(env, tour, cached.data));
 
-    // 1. This year's calendar (and previous if we're in Jan), from the shared
-    // 24h yearly cache. Filter to the active window in memory.
+    // 1. This year's calendar (previous in January, next in December), from
+    // the shared 24h yearly cache. Filter to the active window in memory.
     const now  = new Date();
-    const year = now.getFullYear();
     let calendarItems = [];
     try {
-        const years = now.getMonth() === 0 ? [year - 1, year] : [year];
+        const years = calendarYearsAround(now);
         const pages = await Promise.all(years.map(y => getCalendarYear(env, tour, y, now)));
         for (const p of pages) {
             const items = p?.data || (Array.isArray(p) ? p : []);
@@ -116,13 +116,13 @@ export async function handleHub(request, env) {
         const live = await cache.get(env, 'livescore3', tour, 'all');
         const rows = Array.isArray(live?.data) ? live.data.filter(row => String(row?.tournamentKey || '') === tournamentId || !row?.tournamentKey) : [];
         const featuredMatch = rows.find(row => row?.isLive) || rows.find(row => row?.status === 'Not Started') || null;
-        return overlayHubFromLivescoreCache(env, tour, {
+        return stampHubFetchedAt(env, tour, await overlayHubFromLivescoreCache(env, tour, {
             tournament: { key: tournamentId, name: best.name || '', tier: best.tier || '' },
             featuredMatch,
             recentResults: rows.filter(row => row?.status === 'Finished').slice(0, 8),
             todaysMatches: rows.filter(row => row?.status !== 'Finished').slice(0, 12),
             h2h: null,
-        });
+        }));
     }
 
     // 2. Fetch draws data (results + fixtures) for this tournament
@@ -292,7 +292,16 @@ export async function handleHub(request, env) {
     try {
         await cache.setEdge(TTL.hub, result, ...cacheKey);
     } catch { /* edge put is already fail-soft */ }
-    return result;
+    return stampHubFetchedAt(env, tour, result);
+}
+
+async function stampHubFetchedAt(env, tour, hubData) {
+    try {
+        const liveCached = await cache.get(env, 'livescore3', tour, 'all');
+        return stampFetchedAt(hubData, liveCached?.fetchedAt);
+    } catch {
+        return hubData;
+    }
 }
 
 async function overlayHubFromLivescoreCache(env, tour, hubData) {

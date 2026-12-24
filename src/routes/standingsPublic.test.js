@@ -17,6 +17,7 @@ vi.mock('../apiClient.js', async (importOriginal) => {
             ...orig.rapidAPI,
             calendar: (...args) => calendar(...args),
             rankingsPaged: (...args) => rankingsPaged(...args),
+            rankingsPage: async (env, tour) => rankingsPaged(env, tour),
         },
     };
 });

@@ -229,9 +229,10 @@ export async function refreshActiveEvents(env, now = new Date(), { live = false 
         const { fixtures, board } = boardFromPull(event.tour, event, resultsData, fixturesData, now);
         try { await rememberDraw(env, event.tour, event.id, draw); } catch { /* last-good is best-effort */ }
         try { await rememberFixtures(env, event.tour, fixtures); } catch { /* last-good is best-effort */ }
-        try { await cache.set(env, TTL.fixtures, draw, DRAWS_CACHE_RESOURCE, event.id, event.tour); } catch { /* cache is fail-soft */ }
-        try { await cache.set(env, TTL.fixtures, fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
-        try { await cache.set(env, TTL.fixtures, fixtures, 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
+        const pulledAt = now.toISOString();
+        try { await cache.set(env, TTL.fixtures, draw, DRAWS_CACHE_RESOURCE, event.id, event.tour, { fetchedAt: pulledAt }); } catch { /* cache is fail-soft */ }
+        try { await cache.set(env, TTL.fixtures, fixtures, 'fixtures5', event.tour, event.id, '', '', { fetchedAt: pulledAt }); } catch { /* cache is fail-soft */ }
+        try { await cache.set(env, TTL.fixtures, fixtures, 'fixtures5', event.tour, 'all', '', '', { fetchedAt: pulledAt }); } catch { /* cache is fail-soft */ }
         let fetchedAt = null;
         try {
             const previous = await cache.get(env, 'livescore3', event.tour, 'all');

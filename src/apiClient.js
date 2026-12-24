@@ -326,6 +326,12 @@ export const rapidAPI = {
     rankings: (env, tour, pageSize = 100) =>
         rapidFetch(env, `/${tour.toLowerCase()}/ranking/singles?pageSize=${pageSize}`),
 
+    rankingsPage: (env, tour, pageNo = 1, pageSize = 200) => {
+        const size = Math.max(1, Math.min(200, Math.floor(Number(pageSize) || 200)));
+        const page = Math.max(1, Math.floor(Number(pageNo) || 1));
+        return rapidFetch(env, `/${String(tour || 'ATP').toLowerCase()}/ranking/singles?pageSize=${size}&pageNo=${page}`);
+    },
+
     // Full rankings via pageNo pagination. The endpoint caps a single page at ~201
     // rows regardless of pageSize, so `rankings(…, 2000)` only ever returns the top
     // ~201 — leaving live players ranked deeper (e.g. draw qualifiers) with no rank

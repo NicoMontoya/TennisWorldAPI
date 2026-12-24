@@ -23,7 +23,8 @@ import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankH
 import { getCalendarYear } from './calendarYear.js';
 import { refreshActiveEvents } from './eventRefresh.js';
 import { refreshLiveScores } from './liveRefresh.js';
-import { GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
+import { runScheduledRefresh, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
+import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -245,8 +246,13 @@ function corsHeaders(env, request) {
 // scheduled UTC hour is 12, and only for a feed ranking date that is not
 // already stored (no rewrite of the same week).
 // The calendar warm used to call /api/calendar with a date window nobody
-// else requests; it now fills getCalendarYear for the current year.
-export const RANK_SEED_UTC_HOUR = 12;
+// else requests; it now fills getCalendarYear for the current year and the
+// next year, so a December rollover does not wait on a visitor request.
+// A full calendar refresh and a full rankings refresh never share a UTC day.
+// Scheduled calendar, rankings, and draws stay within 25 feed calls a day.
+export const RANK_SEED_UTC_HOUR = SCHEDULED_RANK_SEED_UTC_HOUR;
+export const SCHEDULED_CALL_BUDGET = FEED_LIMITS.scheduledTotal;
+export { FEED_LIMITS };
 
 function scheduledInstant(event) {
     const raw = event && typeof event === 'object' && 'scheduledTime' in event
@@ -268,44 +274,15 @@ export async function handleScheduled(env, event) {
         return;
     }
 
-    // Draws and results before rankings, so a short day keeps the higher share.
     env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when };
-    const results = [];
     try {
-        const refreshed = await refreshActiveEvents(env, when, { live: false });
-        results.push(`events:${refreshed.length}`);
+        await refreshActiveEvents(env, when, { live: false });
     } catch (e) {
-        results.push(`events:err:${e.message}`);
+        console.log('[cron] event refresh failed:', e.message);
     }
 
     env = { ...env, UPSTREAM_GROUP: GROUP_RANKINGS };
-    const TOURS = ['ATP', 'WTA'];
-    const seedRanks = when.getUTCHours() === RANK_SEED_UTC_HOUR;
-
-    for (const tour of TOURS) {
-        // Standings every run. Rank snapshots only at RANK_SEED_UTC_HOUR.
-        try {
-            const data = await refreshStandings(env, tour);
-            results.push(`standings:${tour}:ok`);
-            if (seedRanks && Array.isArray(data)) {
-                await seedRankSnapshots(env, tour, data.slice(0, 50));
-                results.push(`rank-seed:${tour}:ok`);
-            } else if (Array.isArray(data)) {
-                results.push(`rank-seed:${tour}:skip`);
-            }
-        } catch (e) {
-            results.push(`standings:${tour}:err:${e.message}`);
-        }
-
-        try {
-            await getCalendarYear(env, tour, when.getFullYear(), when);
-            results.push(`calendar:${tour}:ok`);
-        } catch (e) {
-            results.push(`calendar:${tour}:err:${e.message}`);
-        }
-    }
-
-    console.log('[cron] KV refresh complete:', results.join(' | '));
+    await runScheduledRefresh(env, when);
 }
 
 // ── Main fetch handler ────────────────────────────────────────────────────────
@@ -383,7 +360,7 @@ export default {
             // The header is always set so a missing header cannot signal a stop.
             // Last-good calendar/draws/fixtures/standings keep that same data
             // shape and add a top-level asOf only when the copy is stored.
-            const extra = livescoreFetchedAtHeaders(pathname, request, takeFetchedAt(data));
+            const extra = scoreFetchedAtHeaders(pathname, request, takeFetchedAt(data));
             const body = { ok: true, data };
             const asOf = readAsOf(data);
             if (asOf) body.asOf = asOf;
@@ -402,7 +379,7 @@ function errorResponse(err, request, env, pathname) {
     // QuotaStopError's message is already generic. Force it anyway so a
     // remaining count or stop flag can never reach the client.
     const extra = {
-        ...(livescoreFetchedAtHeaders(
+        ...(scoreFetchedAtHeaders(
             pathname,
             request,
             thrownLivescoreFetchedAt(request),
@@ -421,15 +398,21 @@ function thrownLivescoreFetchedAt(request) {
         return recallLivescoreFetchedAt(
             searchParams.get('tour'),
             searchParams.get('tournamentKey'),
-        ) || LIVESCORE_FETCHED_AT_UNKNOWN;
+        ) || undefined;
     } catch {
         return LIVESCORE_FETCHED_AT_UNKNOWN;
     }
 }
 
-function livescoreFetchedAtHeaders(pathname, request, fetchedAt) {
-    if (pathname !== '/api/livescore') return undefined;
-    const headers = { 'X-Fetched-At': normalizeFetchedAt(fetchedAt) };
+const SCORE_FETCHED_AT_ROUTES = new Set(['/api/livescore', '/api/fixtures', '/api/hub', '/api/draws']);
+
+function scoreFetchedAtHeaders(pathname, request, fetchedAt) {
+    if (!SCORE_FETCHED_AT_ROUTES.has(pathname)) return undefined;
+    if (typeof fetchedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(fetchedAt)) {
+        return undefined;
+    }
+    if (fetchedAt === LIVESCORE_FETCHED_AT_UNKNOWN) return undefined;
+    const headers = { 'X-Fetched-At': fetchedAt };
     // Cross-origin readers (localhost dev, or a CORS_ORIGIN host) cannot see
     // this header unless it is exposed. Same-origin GETs omit Origin.
     if (request && request.headers.get('Origin')) {
