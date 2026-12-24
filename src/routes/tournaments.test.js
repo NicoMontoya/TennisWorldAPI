@@ -88,6 +88,75 @@ function resetKvOps(env) {
     env.TENNIS_CACHE._kvOps.deletes.length = 0;
 }
 
+function expiringKv(nowFn) {
+    const store = new Map();
+    const puts = [];
+    const deletes = [];
+    return {
+        store,
+        puts,
+        deletes,
+        _store: store,
+        _kvOps: { puts, deletes },
+        async get(key, type) {
+            const entry = store.get(key);
+            if (!entry) return null;
+            if (entry.expiresAt != null && nowFn() >= entry.expiresAt) {
+                store.delete(key);
+                return null;
+            }
+            const raw = entry.value;
+            if (type === 'json' || type?.type === 'json') {
+                try { return JSON.parse(raw); } catch { return raw; }
+            }
+            return raw;
+        },
+        async put(key, value, opts) {
+            puts.push(key);
+            const ttl = opts?.expirationTtl;
+            store.set(key, {
+                value,
+                opts: opts || null,
+                expiresAt: Number.isFinite(ttl) ? nowFn() + ttl * 1000 : null,
+            });
+        },
+        async delete(key) {
+            deletes.push(key);
+            store.delete(key);
+        },
+    };
+}
+
+function installExpiringCaches(nowFn) {
+    const store = new Map();
+    globalThis.caches = {
+        default: {
+            async match(req) {
+                const key = urlOf(req);
+                const entry = store.get(key);
+                if (!entry) return undefined;
+                if (entry.expiresAt != null && nowFn() >= entry.expiresAt) {
+                    store.delete(key);
+                    return undefined;
+                }
+                return new Response(entry.body, { status: 200, headers: entry.headers });
+            },
+            async put(req, response) {
+                const headers = {};
+                response.headers.forEach((v, k) => { headers[k] = v; });
+                const maxAge = Number((headers['cache-control'] || headers['Cache-Control'] || '').match(/max-age=(\d+)/)?.[1]);
+                store.set(urlOf(req), {
+                    body: await response.clone().text(),
+                    headers,
+                    expiresAt: Number.isFinite(maxAge) ? nowFn() + maxAge * 1000 : null,
+                });
+            },
+            async delete(req) { store.delete(urlOf(req)); },
+            _store: store,
+        },
+    };
+}
+
 function installFetch(handler) {
     const calls = [];
     globalThis.fetch = vi.fn(async (url, init) => {
@@ -392,8 +461,10 @@ describe('/api/tournaments call cost and tour allowlist', () => {
         await getTournaments(env, 'ATP');
         await getTournaments(env, 'ATP');
         expect(tennisCalls(calls)).toHaveLength(afterFirst);
-        expect(holdEntry(env, 'ATP')?.data).toEqual({ hold: 'error' });
-        expect(env.TENNIS_CACHE._store.get('tw:tournaments-hold:ATP')?.opts?.expirationTtl).toBe(TTL.tournamentsError);
+        expect(holdEntry(env, 'ATP')).toBeNull();
+        const edge = await caches.default.match('https://tennisworld-cache.internal/tw:tournaments-hold:ATP');
+        expect(edge).toBeTruthy();
+        expect((await edge.json()).data).toEqual({ hold: 'error' });
         expect(TTL.tournamentsError).toBeLessThan(TTL.tournaments);
     });
 
@@ -408,7 +479,12 @@ describe('/api/tournaments call cost and tour allowlist', () => {
 
         const first = await getTournaments(env, 'ATP');
         assertUsable(first.data);
-        expect(holdEntry(env, 'ATP')?.data).toEqual({ hold: kind });
+        if (kind === 'blank') expect(holdEntry(env, 'ATP')?.data).toEqual({ hold: 'blank' });
+        else {
+            expect(holdEntry(env, 'ATP')).toBeNull();
+            const edge = await caches.default.match('https://tennisworld-cache.internal/tw:tournaments-hold:ATP');
+            expect((await edge.json()).data).toEqual({ hold: 'error' });
+        }
 
         resetKvOps(env);
         for (let i = 0; i < 4; i++) {
@@ -418,6 +494,76 @@ describe('/api/tournaments call cost and tour allowlist', () => {
         }
         expect(env.TENNIS_CACHE._kvOps.puts).toEqual([]);
         expect(env.TENNIS_CACHE._kvOps.deletes).toEqual([]);
+    });
+
+    it.each(['down', 'blank', 'good', 'stopped'])('one day of visits with feed %s stays within the daily call cap', async (state) => {
+        const start = Date.parse('2026-12-24T00:00:00.000Z');
+        let now = start;
+        const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const realTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (fn, _ms, ...args) => realTimeout(fn, 0, ...args);
+
+        const kv = expiringKv(() => now);
+        const env = cacheEnv({
+            TENNIS_CACHE: kv,
+            API_TENNIS_DAILY_CAP: '100',
+            API_TENNIS_HARD_STOP: state === 'stopped' ? 'force' : 'on',
+        });
+        installExpiringCaches(() => now);
+        await seedCalendar(env, 'ATP', [calendarRow(22333, 'Next Gen ATP Finals - Reggio Calabria', 'Hard')]);
+        await seedCalendar(env, 'WTA', [calendarRow(16755, 'Chennai Open - Chennai', 'Hard')]);
+        if (state === 'stopped') {
+            await rememberApiTennisList(env, 'tournaments', 'ATP', [{
+                tournamentKey: '2004', name: 'Madrid', eventTypeKey: '1', eventType: 'ATP', surface: 'Clay',
+            }]);
+            await rememberApiTennisList(env, 'tournaments', 'WTA', [{
+                tournamentKey: '2005', name: 'Rome', eventTypeKey: '2', eventType: 'WTA', surface: 'Clay',
+            }]);
+        }
+
+        const calls = installFetch(() => {
+            if (state === 'down' || state === 'stopped') throw new TypeError('Failed to fetch');
+            if (state === 'blank') return jsonRes(blankUpstream);
+            return jsonRes({
+                success: 1,
+                result: [{
+                    tournament_key: '9001',
+                    tournament_name: 'Open',
+                    event_type_key: '1',
+                    event_type_type: 'ATP',
+                    tournament_sourface: 'Hard',
+                }],
+            });
+        });
+
+        try {
+            for (let minute = 0; minute < 24 * 60; minute += 10) {
+                now = start + minute * 60_000;
+                for (const tour of ['ATP', 'WTA']) {
+                    const body = await getTournaments(env, tour);
+                    if (state === 'good') {
+                        expect(body.data[0]).toEqual(expect.objectContaining({
+                            tournamentKey: '9001',
+                            name: 'Open',
+                        }));
+                    } else {
+                        assertUsable(body.data);
+                    }
+                }
+            }
+
+            const markerPuts = kv.puts.filter(key => String(key).includes('tournaments-hold') && String(kv.store.get(key)?.value || '').includes('"error"'));
+            expect(markerPuts).toEqual([]);
+            expect(tennisCalls(calls).length).toBeLessThanOrEqual(100);
+            if (state === 'good') {
+                expect(cachedTournamentRows(env, 'ATP')?.[0]?.name).toBe('Open');
+                expect(cachedTournamentRows(env, 'WTA')?.[0]?.name).toBe('Open');
+            }
+            if (state === 'stopped') expect(tennisCalls(calls)).toHaveLength(0);
+        } finally {
+            dateNow.mockRestore();
+            globalThis.setTimeout = realTimeout;
+        }
     });
 
     it.each(['ITF', 'CHALLENGER', 'foo', 'ATP WTA', '../ATP'])('rejects tour=%s with no upstream call or cache write', async (tour) => {

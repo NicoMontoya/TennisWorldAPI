@@ -93,21 +93,29 @@ async function cachedTournaments(env, tour) {
 
 async function fillHoldActive(env, tour) {
     try {
+        const edge = await cache.getEdge(HOLD_RESOURCE, tour);
+        if (edge?.data?.hold === 'error') return true;
+    } catch { /* fall through to the blank hold */ }
+    try {
         const held = await cache.get(env, HOLD_RESOURCE, tour);
-        return held?.data?.hold === 'blank' || held?.data?.hold === 'error';
+        return held?.data?.hold === 'blank';
     } catch {
         return false;
     }
 }
 
 async function writeFillHold(env, tour, kind) {
-    const ttl = kind === 'blank' ? TTL.tournaments : TTL.tournamentsError;
     try {
-        await cache.set(env, ttl, { hold: kind }, HOLD_RESOURCE, tour, { skipStale: true });
+        if (kind === 'error') {
+            await cache.setEdge(TTL.tournamentsError, { hold: 'error' }, HOLD_RESOURCE, tour);
+            return;
+        }
+        await cache.set(env, TTL.tournaments, { hold: 'blank' }, HOLD_RESOURCE, tour, { skipStale: true });
     } catch { /* stored copies still serve */ }
 }
 
 async function clearFillHold(env, tour) {
+    try { await cache.deleteEdge(HOLD_RESOURCE, tour); } catch { /* next good cache hit is enough */ }
     try { await cache.invalidate(env, HOLD_RESOURCE, tour); } catch { /* next good cache hit is enough */ }
 }
 
@@ -118,8 +126,7 @@ export async function handleTournaments(request, env) {
 
     const cached = await cachedTournaments(env, tour);
     if (cached) return cached;
-    // Unusable cache rows are ignored. Deleting them on every miss would
-    // spend a KV delete on each visit while a hold is active.
+    // Unusable cache rows are ignored on later visits.
 
     if (await fillHoldActive(env, tour)) {
         return serveStoredTournaments(env, tour);
