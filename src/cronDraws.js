@@ -7,23 +7,27 @@ import { FEED_LIMITS, markFetched } from './feedBudget.js';
 
 const DAY_MS = 86_400_000;
 export const DRAW_REFRESH_CALLS = 3;
+const INFO_TTL = 21 * 24 * 60 * 60;
 
 function utcDay(now) {
     return now.toISOString().slice(0, 10);
 }
 
-function weekWindow(now) {
-    const day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const mondayOffset = (now.getUTCDay() + 6) % 7;
-    const start = day - mondayOffset * DAY_MS;
-    return { start, end: start + 7 * DAY_MS - 1 };
+function isSlam(item) {
+    return /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
 }
 
 function eventBounds(item) {
     const start = Date.parse(item?.date || item?.startDate || '');
     if (!Number.isFinite(start)) return null;
-    const slam = /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
-    return { start, end: start + (slam ? 14 : 8) * DAY_MS };
+    const days = isSlam(item) ? 14 : 12;
+    const lastDay = start + (days - 1) * DAY_MS;
+    return {
+        start,
+        lastDay,
+        monitorFrom: start - DAY_MS,
+        monitorUntil: lastDay + 4 * DAY_MS + DAY_MS - 1,
+    };
 }
 
 function isTourEvent(item) {
@@ -60,24 +64,33 @@ async function storedCalendar(env, tour, now) {
 }
 
 export function weekTourEvents(items, now = new Date()) {
-    const week = weekWindow(now);
     const seen = new Set();
     const out = [];
+    const nowMs = now.getTime();
     for (const item of items || []) {
         const id = item?.id ?? item?.tournamentKey;
         if (id == null || id === '' || seen.has(String(id))) continue;
         if (!isTourEvent(item)) continue;
         const bounds = eventBounds(item);
         if (!bounds) continue;
-        if (bounds.start > week.end || bounds.end < week.start) continue;
+        if (nowMs < bounds.monitorFrom || nowMs > bounds.monitorUntil) continue;
         seen.add(String(id));
-        out.push({ id: String(id), name: item.name || item.tournamentName || '' });
+        out.push({
+            id: String(id),
+            name: item.name || item.tournamentName || '',
+            lastDay: bounds.lastDay,
+            finalDue: nowMs >= bounds.lastDay - 3 * DAY_MS,
+        });
     }
     return out;
 }
 
 function drawRefreshKey(tour, tournamentKey) {
     return ['draw-refresh', tour, tournamentKey];
+}
+
+function drawInfoKey(tour, tournamentKey) {
+    return ['draw-info', tour, tournamentKey];
 }
 
 async function lastRefreshAt(env, tour, tournamentKey) {
@@ -110,6 +123,21 @@ async function markRefreshed(env, tour, tournamentKey, now) {
     } catch { /* cron marker is best-effort */ }
 }
 
+async function cachedInfo(env, tour, tournamentKey) {
+    try {
+        const hit = await cache.get(env, ...drawInfoKey(tour, tournamentKey));
+        if (hit?.data?.name) return hit.data;
+    } catch { /* miss */ }
+    return null;
+}
+
+async function rememberInfo(env, tour, tournamentKey, info) {
+    if (!info?.name) return;
+    try {
+        await cache.set(env, INFO_TTL, info, ...drawInfoKey(tour, tournamentKey), { skipStale: true });
+    } catch { /* info cache is best-effort */ }
+}
+
 async function cachedRankMap(env, tour) {
     const cached = await cache.get(env, 'standings2', tour);
     let rows = Array.isArray(cached?.data) ? cached.data : [];
@@ -127,25 +155,36 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     for (const tour of ['ATP', 'WTA']) {
         const events = weekTourEvents(await storedCalendar(env, tour, now), now);
         for (const event of events) {
+            const saved = await readDraw(env, tour, event.id);
+            const finalStored = !!(saved?.payload && drawFinalDone(saved.payload.rounds));
+            if (finalStored) continue;
             queue.push({
                 tour,
                 ...event,
                 last: await lastRefreshAt(env, tour, event.id),
+                info: await cachedInfo(env, tour, event.id),
             });
         }
     }
-    queue.sort((a, b) => String(a.last).localeCompare(String(b.last)) || a.tour.localeCompare(b.tour));
+    queue.sort((a, b) => Number(b.finalDue) - Number(a.finalDue)
+        || String(a.last).localeCompare(String(b.last))
+        || a.tour.localeCompare(b.tour));
+
+    const finalsPending = queue.some(event => event.finalDue);
+    const hour = now.getUTCHours();
+    const reserve = finalsPending && hour < 18 ? 2 : 0;
 
     for (const event of queue) {
-        if (left < DRAW_REFRESH_CALLS) break;
-        const saved = await readDraw(env, event.tour, event.id);
-        if (saved?.payload && drawFinalDone(saved.payload.rounds)) continue;
-        if (saved?.payload?.slotOrderVerified) continue;
-        if (await refreshedToday(env, event.tour, event.id, now)) continue;
+        const cost = event.info ? 2 : 3;
+        if (left < cost) break;
+        const againToday = await refreshedToday(env, event.tour, event.id, now);
+        const repeatFinal = event.finalDue && againToday && hour >= 18;
+        if (!event.finalDue && left - cost < reserve) continue;
+        if (againToday && !repeatFinal) continue;
 
         let resultsData;
         let fixturesData;
-        let infoData;
+        let infoData = event.info ? { data: event.info } : null;
         try {
             resultsData = await rapidAPI.tournamentResults(env, event.tour, event.id);
             used += 1;
@@ -153,9 +192,14 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             fixturesData = await rapidAPI.tournamentFixtures(env, event.tour, event.id);
             used += 1;
             left -= 1;
-            infoData = await Promise.resolve(rapidAPI.tournamentInfo(env, event.tour, event.id)).catch(() => null);
-            used += 1;
-            left -= 1;
+            if (!event.info) {
+                const fetched = await Promise.resolve(rapidAPI.tournamentInfo(env, event.tour, event.id)).catch(() => null);
+                used += 1;
+                left -= 1;
+                const name = fetched?.data?.name || event.name;
+                infoData = { data: { name } };
+                if (fetched?.data?.name) await rememberInfo(env, event.tour, event.id, { name: fetched.data.name });
+            }
         } catch {
             used += 1;
             left -= 1;
