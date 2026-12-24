@@ -118,7 +118,8 @@ export async function handleTournaments(request, env) {
 
     const cached = await cachedTournaments(env, tour);
     if (cached) return cached;
-    try { await cache.invalidate(env, 'tournaments', tour); } catch { /* miss is enough */ }
+    // Unusable cache rows are ignored. Deleting them on every miss would
+    // spend a KV delete on each visit while a hold is active.
 
     if (await fillHoldActive(env, tour)) {
         return serveStoredTournaments(env, tour);
