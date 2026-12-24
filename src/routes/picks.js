@@ -241,17 +241,18 @@ function accuracyOrder(a, b) {
     return (b.points * ag) - (a.points * bg);
 }
 
-// PICKS_COUNT_PAUSED_FROM is a Worker variable, not a route. Unset or empty
-// keeps today's counting. A valid ISO UTC instant stops picks whose match
-// locks at or after that time from adding points, accuracy, or a tie-break.
-// An invalid value pauses every pick and logs, so a typo cannot count them.
+// PICKS_COUNT_PAUSED_FROM is a Worker variable, not a route. Counting is on
+// only for the explicit value off. Missing, empty, or unreadable pauses every
+// pick. A valid ISO UTC instant stops picks whose match locks at or after
+// that time from adding points, accuracy, or a tie-break.
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 export function readPicksCountPause(env) {
     const raw = env?.PICKS_COUNT_PAUSED_FROM;
-    if (raw == null) return { countingPaused: false, pauseAll: false, fromMs: null };
+    if (raw == null) return { countingPaused: true, pauseAll: true, fromMs: null };
     const text = String(raw).trim();
-    if (text === '') return { countingPaused: false, pauseAll: false, fromMs: null };
+    if (text === '') return { countingPaused: true, pauseAll: true, fromMs: null };
+    if (text.toLowerCase() === 'off') return { countingPaused: false, pauseAll: false, fromMs: null };
     const fromMs = Date.parse(text);
     if (!ISO_UTC_RE.test(text) || !Number.isFinite(fromMs)) {
         console.error('[picks] PICKS_COUNT_PAUSED_FROM is invalid; leaderboard counting is paused');

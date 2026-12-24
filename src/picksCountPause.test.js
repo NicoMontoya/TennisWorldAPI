@@ -230,18 +230,26 @@ describe('picks leaderboard counting pause', () => {
         expect((await readPick(env, 'pause-ada@example.test', 'exact')).result).toBe('correct');
     });
 
-    it('unset or empty keeps counting every graded pick', async () => {
+    it('missing or empty pauses every pick', async () => {
         const ada = await seedGradedPair();
         const unset = await board(ada);
-        expect(unset.countingPaused).toBe(false);
-        expect(unset.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 2, graded: 2, isMe: true },
-        ]);
+        expect(unset.countingPaused).toBe(true);
+        expect(unset.data).toEqual([]);
 
         env.PICKS_COUNT_PAUSED_FROM = '   ';
         const empty = await board(ada);
-        expect(empty.countingPaused).toBe(false);
-        expect(empty.data).toEqual(unset.data);
+        expect(empty.countingPaused).toBe(true);
+        expect(empty.data).toEqual([]);
+    });
+
+    it('off turns counting on', async () => {
+        const ada = await seedGradedPair();
+        env.PICKS_COUNT_PAUSED_FROM = ' OFF ';
+        const on = await board(ada);
+        expect(on.countingPaused).toBe(false);
+        expect(on.data).toEqual([
+            { rank: 1, displayName: 'Ada P', points: 2, graded: 2, isMe: true },
+        ]);
     });
 
     it('a set pause keeps save, lock and grade, and drops picks that lock at or after that time', async () => {
@@ -289,17 +297,15 @@ describe('picks leaderboard counting pause', () => {
         expect((await readPick(env, 'pause-ada@example.test', 'exact')).result).toBe('correct');
     });
 
-    it('clearing the variable counts the stored grades again', async () => {
+    it('clearing the variable leaves counting paused', async () => {
         const ada = await seedGradedPair();
         env.PICKS_COUNT_PAUSED_FROM = PAUSE_AT;
         expect((await board(ada)).data[0].graded).toBe(1);
 
         delete env.PICKS_COUNT_PAUSED_FROM;
         const cleared = await board(ada);
-        expect(cleared.countingPaused).toBe(false);
-        expect(cleared.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 2, graded: 2, isMe: true },
-        ]);
+        expect(cleared.countingPaused).toBe(true);
+        expect(cleared.data).toEqual([]);
         expect((await readPick(env, 'pause-ada@example.test', 'exact')).result).toBe('correct');
     });
 
