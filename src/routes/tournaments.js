@@ -3,7 +3,10 @@ import { apiTennis }            from '../apiClient.js';
 import { transformTournaments, usableTournaments } from '../transforms/index.js';
 import { TTL, EVENT_TYPES }     from '../config.js';
 import { tagAsOf } from '../asOf.js';
+import { parseTour } from '../security.js';
 import { readApiTennisList, readTournaments, rememberApiTennisList } from '../d1Store.js';
+
+const HOLD_RESOURCE = 'tournaments-hold';
 
 function parseSurface(courtName) {
     if (!courtName) return '';
@@ -88,30 +91,36 @@ async function cachedTournaments(env, tour) {
     return rows.length ? rows : null;
 }
 
-async function recentUnusableFill(env, tour) {
+async function fillHoldActive(env, tour) {
     try {
-        return !!(await cache.getEdge('tournaments-miss', tour));
+        const held = await cache.get(env, HOLD_RESOURCE, tour);
+        return held?.data?.hold === 'blank' || held?.data?.hold === 'error';
     } catch {
         return false;
     }
 }
 
-async function markUnusableFill(env, tour) {
+async function writeFillHold(env, tour, kind) {
+    const ttl = kind === 'blank' ? TTL.tournaments : TTL.tournamentsError;
     try {
-        await cache.setEdge(TTL.edgeMiss, { skip: true }, 'tournaments-miss', tour);
-    } catch { /* next request may retry upstream */ }
+        await cache.set(env, ttl, { hold: kind }, HOLD_RESOURCE, tour, { skipStale: true });
+    } catch { /* stored copies still serve */ }
+}
+
+async function clearFillHold(env, tour) {
+    try { await cache.invalidate(env, HOLD_RESOURCE, tour); } catch { /* next good cache hit is enough */ }
 }
 
 // GET /api/tournaments?tour=ATP|WTA
 export async function handleTournaments(request, env) {
     const { searchParams } = new URL(request.url);
-    const tour = (searchParams.get('tour') || 'ATP').toUpperCase();
+    const tour = parseTour(searchParams.get('tour'));
 
     const cached = await cachedTournaments(env, tour);
     if (cached) return cached;
     try { await cache.invalidate(env, 'tournaments', tour); } catch { /* miss is enough */ }
 
-    if (await recentUnusableFill(env, tour)) {
+    if (await fillHoldActive(env, tour)) {
         return serveStoredTournaments(env, tour);
     }
 
@@ -121,10 +130,13 @@ export async function handleTournaments(request, env) {
         if (data.length) {
             try { await rememberApiTennisList(env, 'tournaments', tour, data); } catch { /* last-good is best-effort */ }
             await cache.set(env, TTL.tournaments, data, 'tournaments', tour);
+            await clearFillHold(env, tour);
             return data;
         }
-    } catch { /* stored copies below */ }
+        await writeFillHold(env, tour, 'blank');
+    } catch {
+        await writeFillHold(env, tour, 'error');
+    }
 
-    await markUnusableFill(env, tour);
     return serveStoredTournaments(env, tour);
 }
