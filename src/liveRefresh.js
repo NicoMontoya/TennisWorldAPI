@@ -6,7 +6,7 @@ import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
 import { TTL } from './config.js';
 import { readDraw, readFixtures } from './d1Store.js';
-import { LIVE_SCORES_CAP, GROUP_LIVE } from './feedBudget.js';
+import { GROUP_LIVE, activeGroupCap } from './feedBudget.js';
 import {
     applyStickyCompletions,
     dedupeBoardByPair,
@@ -188,7 +188,8 @@ async function liveCallsToday(env, now) {
     }
 }
 
-export async function liveRefreshDue(env, now = new Date(), cap = LIVE_SCORES_CAP) {
+export async function liveRefreshDue(env, now = new Date(), cap = null) {
+    if (cap == null) cap = await activeGroupCap(env, GROUP_LIVE, now);
     const sessions = await playingSessions(env, now);
     const slices = daySlices(sessions, now);
     if (!slices.length) return false;

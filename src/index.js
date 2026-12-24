@@ -21,7 +21,7 @@ import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/v
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
 import { getCalendarYear } from './calendarYear.js';
 import { warmWeekDraws } from './cronDraws.js';
-import { EVENT_RESULTS_CAP } from './feedBudget.js';
+import { activeGroupCap, GROUP_EVENTS as EVENTS_GROUP } from './feedBudget.js';
 import { cache } from './cache.js';
 import { refreshLiveScores } from './liveRefresh.js';
 import { runScheduledRefresh, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
@@ -283,7 +283,8 @@ export async function handleScheduled(env, event) {
             if (cached?.data && typeof cached.data === 'object') state = cached.data;
         } catch { /* first run */ }
         if (state.callDay !== day) state = { ...state, callDay: day, drawCalls: 0 };
-        const left = Math.max(0, EVENT_RESULTS_CAP - (Number(state.drawCalls) || 0));
+        const eventCap = await activeGroupCap(env, EVENTS_GROUP, when);
+        const left = Math.max(0, eventCap - (Number(state.drawCalls) || 0));
         const draws = await warmWeekDraws(env, when, left);
         state.drawCalls = (Number(state.drawCalls) || 0) + draws.used;
         try { await cache.set(env, 21 * 24 * 60 * 60, state, 'cron-schedule', { skipStale: true }); } catch { /* marker is best-effort */ }

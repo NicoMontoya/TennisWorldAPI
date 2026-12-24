@@ -4,7 +4,7 @@
 
 import { claimCallSlot } from './callTally.js';
 import { QuotaStopError, rapidDailyCallCap } from './quotaStop.js';
-import { groupCap, groupProvider, higherPriorityGroups } from './feedBudget.js';
+import { activeGroupCap, groupProvider, higherPriorityGroups } from './feedBudget.js';
 
 export const UPSTREAM_PUBLIC = 'public';
 export const UPSTREAM_RESULTS = 'results';
@@ -77,7 +77,7 @@ async function assertHigherPriorityReserve(env, group, cap, when) {
     let reserved = 0;
     for (const higher of higherPriorityGroups(group)) {
         const used = await tallyCount(env, groupProvider(higher), when);
-        reserved += Math.max(0, groupCap(higher) - used);
+        reserved += Math.max(0, (await activeGroupCap(env, higher, when)) - used);
     }
     const globalUsed = await tallyCount(env, 'rapidapi', when);
     if (globalUsed + 1 > cap - reserved) throw new QuotaStopError();
@@ -90,7 +90,7 @@ export async function claimRapidSlot(env) {
     const group = env?.UPSTREAM_GROUP;
     const when = env?.UPSTREAM_NOW instanceof Date ? env.UPSTREAM_NOW : new Date();
     if (cls === UPSTREAM_SCHEDULED) {
-        const limit = groupCap(group);
+        const limit = await activeGroupCap(env, group, when);
         if (limit <= 0) throw new QuotaStopError();
         await assertHigherPriorityReserve(env, group, cap, when);
         await claimCallSlot(env, groupProvider(group), limit, when);

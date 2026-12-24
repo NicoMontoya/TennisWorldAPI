@@ -22,12 +22,79 @@ export const GROUP_EVENTS = 'events';
 export const GROUP_LIVE = 'live';
 export const GROUP_SCHEDULE = 'schedule';
 
-export function groupCap(group) {
-    if (group === GROUP_RANKINGS) return RANKINGS_CALENDAR_CAP;
-    if (group === GROUP_EVENTS) return EVENT_RESULTS_CAP;
-    if (group === GROUP_LIVE) return LIVE_SCORES_CAP;
-    if (group === GROUP_SCHEDULE) return MATCH_SCHEDULE_CAP;
+export const BUSY_LIMITS = Object.freeze({
+    matchSchedule: 24,
+    rankingsAndCalendars: 8,
+    drawsAndResults: 9,
+    liveScores: 7,
+    spare: 2,
+});
+
+export function groupCap(group, busy = false) {
+    const limits = busy ? BUSY_LIMITS : FEED_LIMITS;
+    if (group === GROUP_RANKINGS) return limits.rankingsAndCalendars;
+    if (group === GROUP_EVENTS) return limits.drawsAndResults;
+    if (group === GROUP_LIVE) return limits.liveScores;
+    if (group === GROUP_SCHEDULE) return limits.matchSchedule;
     return 0;
+}
+
+const DAY_MS = 86_400_000;
+
+function calendarRows(cached) {
+    const data = cached?.data;
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.data)) return data.data;
+    return [];
+}
+
+function eventInPlay(item, now) {
+    const start = Date.parse(item?.date || item?.startDate || '');
+    if (!Number.isFinite(start)) return false;
+    const slam = /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
+    const end = start + (slam ? 14 : 12) * DAY_MS;
+    return now.getTime() >= start && now.getTime() <= end;
+}
+
+export async function tourEventsInPlay(env, now = new Date()) {
+    const { readTournaments } = await import('./d1Store.js');
+    const { cache } = await import('./cache.js');
+    const { fixtureTier } = await import('./transforms/fixtureTier.js');
+    let count = 0;
+    for (const tour of ['ATP', 'WTA']) {
+        const seen = new Set();
+        const rows = [];
+        try {
+            const saved = await readTournaments(env, tour);
+            if (saved?.rows) rows.push(...saved.rows);
+        } catch { /* stored calendar only */ }
+        const year = now.getUTCFullYear();
+        for (const y of [year - 1, year, year + 1]) {
+            try { rows.push(...calendarRows(await cache.get(env, 'calendar-year', tour, String(y)))); } catch { /* stored calendar only */ }
+        }
+        for (const item of rows) {
+            const id = item?.id ?? item?.tournamentKey;
+            if (id == null || id === '' || seen.has(String(id))) continue;
+            const tier = fixtureTier({
+                tournamentName: item?.name || item?.tournamentName,
+                rankName: item?.tier || item?.rank?.name,
+                rankId: item?.rankId ?? item?.rank?.id,
+            });
+            if (tier !== 'tour') continue;
+            if (!eventInPlay(item, now)) continue;
+            seen.add(String(id));
+            count += 1;
+        }
+    }
+    return count;
+}
+
+export async function busyWeek(env, now = new Date()) {
+    return (await tourEventsInPlay(env, now)) > 4;
+}
+
+export async function activeGroupCap(env, group, now = new Date()) {
+    return groupCap(group, await busyWeek(env, now));
 }
 
 export function groupProvider(group) {

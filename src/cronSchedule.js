@@ -6,6 +6,8 @@ import { seedRankSnapshots } from './routes/playerRankHistory.js';
 import { calendarYearsToWarm, refreshCalendarYear } from './calendarYear.js';
 import {
     FEED_LIMITS,
+    GROUP_RANKINGS,
+    activeGroupCap,
     createCallBudget,
     markFetched,
     alreadyFetched,
@@ -127,7 +129,7 @@ export async function runScheduledRefresh(env, when) {
         state.rankCalls = 0;
         state.drawCalls = 0;
     }
-    const rankBudget = createCallBudget(FEED_LIMITS.rankingsAndCalendars);
+    const rankBudget = createCallBudget(await activeGroupCap(env, GROUP_RANKINGS, when));
     rankBudget.spend(Number(state.rankCalls) || 0);
     const years = calendarYearsToWarm(when);
     const pending = Array.isArray(state.pending) ? state.pending.slice() : [];
