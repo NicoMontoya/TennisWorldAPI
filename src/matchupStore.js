@@ -64,10 +64,16 @@ export async function readRosterProfiles(env, idA, idB) {
     if (!hasDb(env)) return new Map();
     const rows = await all(env, SELECT_ROSTER, idA, idB);
     const profiles = new Map();
+    const tours = new Map();
     for (const row of rows) {
         const payload = parsePayload(row.payload);
         const id = String(row.player_key || payload?.playerKey || '');
         if (!id) continue;
+        const tour = String(row.tour || '').toUpperCase();
+        if (tour === 'ATP' || tour === 'WTA') {
+            if (!tours.has(id)) tours.set(id, new Set());
+            tours.get(id).add(tour);
+        }
         const rank = Number(payload?.rank);
         const next = {
             id,
@@ -79,6 +85,7 @@ export async function readRosterProfiles(env, idA, idB) {
             profiles.set(id, next);
         }
     }
+    profiles.tours = tours;
     return profiles;
 }
 
@@ -86,15 +93,23 @@ export async function readIdMapProfiles(env, idA, idB) {
     if (!hasDb(env)) return new Map();
     const rows = await all(env, SELECT_MAP, idA, idB);
     const profiles = new Map();
+    const tours = new Map();
     for (const row of rows) {
         const id = String(row.player_id || '');
-        if (!id || profiles.has(id)) continue;
+        if (!id) continue;
+        const tour = String(row.tour || '').toUpperCase();
+        if (tour === 'ATP' || tour === 'WTA') {
+            if (!tours.has(id)) tours.set(id, new Set());
+            tours.get(id).add(tour);
+        }
+        if (profiles.has(id)) continue;
         profiles.set(id, {
             id,
             name: typeof row.name === 'string' ? row.name : '',
             rank: null,
         });
     }
+    profiles.tours = tours;
     return profiles;
 }
 

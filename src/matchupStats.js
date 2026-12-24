@@ -398,6 +398,34 @@ export function scoreWinnerFirst(match, p1Won) {
     return cleanText(match?.finalResult, 80);
 }
 
+// Sackmann match-log dates are the tournament start, not the day played.
+// The score stays the stored winner-first string, including RET and W/O.
+// Qualifying rounds are not meetings.
+export function meetingFromLog(rec, ownerId, opponentId) {
+    if (!rec || typeof rec !== 'object') return null;
+    if (String(rec.opponentKey || '') !== String(opponentId)) return null;
+    const round = shortenRound(rec.round);
+    if (/^Q\d/i.test(round)) return null;
+    const date = String(rec.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const winnerId = rec.won ? String(ownerId) : String(opponentId);
+    if (winnerId !== String(ownerId) && winnerId !== String(opponentId)) return null;
+    const matchKey = cleanText(rec.matchKey, 120);
+    return {
+        date,
+        dateKind: 'eventStart',
+        event: cleanText(rec.tournamentName, 200),
+        surface: normMatchupSurface(rec.surface),
+        round,
+        score: cleanText(rec.score, 80),
+        winnerId,
+        hasStats: false,
+        level: 'tour',
+        matchKey: matchKey || '',
+        fromLog: true,
+    };
+}
+
 export function meetingFromH2H(match) {
     const p1 = String(match?.player1Key || '');
     const p2 = String(match?.player2Key || '');
@@ -417,7 +445,51 @@ export function meetingFromH2H(match) {
         // Live-feed and stored H2H rows are tour results. Challenger level
         // comes only from imported Sackmann challenger rows.
         level: 'tour',
+        matchKey: cleanText(match?.matchKey, 120),
     };
+}
+
+function normScore(score) {
+    return String(score || '')
+        .toLowerCase()
+        .replace(/[–—]/g, '-')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+// Log and D1 dates are the tournament start. The H2H feed date is the day
+// played, and the keys differ, so date and key cannot be the only match.
+// Same event, round, and winner is one meeting. A different event stays a
+// separate meeting even when the dates are close.
+function sameMeeting(left, right) {
+    if (!left || !right) return false;
+    if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
+    const sameWinner = left.winnerId && left.winnerId === right.winnerId;
+    const sameEvent = normPlayerName(left.event)
+        && normPlayerName(left.event) === normPlayerName(right.event);
+    const sameRound = normPlayerName(left.round) === normPlayerName(right.round);
+    const sameScore = normScore(left.score) && normScore(left.score) === normScore(right.score);
+    // Same event in another year is a different meeting. The start date and
+    // the day played for one edition fall inside a three-week window.
+    const close = left.date && right.date
+        && Math.abs(Date.parse(left.date) - Date.parse(right.date)) <= 21 * 86400000;
+    if (close && sameEvent && sameRound && sameWinner) return true;
+    if (close && sameEvent && sameScore && sameWinner) return true;
+    if (!left.date || left.date !== right.date) return false;
+    if (sameWinner && sameScore) return true;
+    return Boolean(sameEvent && sameRound);
+}
+
+// D1 rows win a collision so a stored stat line is not replaced by a log
+// row for the same match. Log rows only fill meetings D1 does not have.
+export function mergeLogMeetings(stored, logMeetings) {
+    const out = [...(stored || [])];
+    for (const meeting of logMeetings || []) {
+        if (!meeting) continue;
+        if (out.some(existing => sameMeeting(existing, meeting))) continue;
+        out.push(meeting);
+    }
+    return out;
 }
 
 export function mergeMeetings(primary, extra) {
@@ -426,6 +498,7 @@ export function mergeMeetings(primary, extra) {
     const out = [];
     const add = (meeting) => {
         if (!meeting?.date || !meeting.winnerId) return;
+        if (out.some(existing => sameMeeting(existing, meeting))) return;
         const key = `${meeting.date}|${normPlayerName(meeting.event)}|${normPlayerName(meeting.round)}`;
         const looseKey = `${meeting.date}|${meeting.winnerId}|${meeting.score}`;
         if (keys.has(key) || loose.has(looseKey)) return;
