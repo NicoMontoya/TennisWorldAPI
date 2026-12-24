@@ -161,7 +161,7 @@ async function seedRoster(env, players) {
 }
 
 function seedH2H(env, idA, idB, matches) {
-    const key = `tw:h2h-v11:ATP:${idA}:${idB}`;
+    const key = `tw:h2h-v12:ATP:${idA}:${idB}`;
     return env.TENNIS_CACHE.put(key, JSON.stringify({
         data: { h2hMatches: matches, surfaceSplits: {} },
         cachedAt: '2026-05-01T00:00:00.000Z',

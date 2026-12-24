@@ -119,7 +119,7 @@ function surfaceFraction(stats, surface) {
 function canonicalCacheParts(keyA, keyB, surface, round) {
     const [lo, hi] = [String(keyA), String(keyB)].sort();
     const flipped  = lo !== String(keyA);
-    return { parts: ['predict-v1', MODEL_CONFIG.version, lo, hi, surface || 'any', round || 'any'], flipped };
+    return { parts: ['predict-v2', MODEL_CONFIG.version, lo, hi, surface || 'any', round || 'any'], flipped };
 }
 
 function flipResult(r) {

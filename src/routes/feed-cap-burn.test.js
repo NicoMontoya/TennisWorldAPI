@@ -184,7 +184,7 @@ describe('public h2h and predict stored reads', () => {
             expect(body.ok).toBe(false);
         }
         expect(fetchCalls).toEqual([]);
-        expect([...env.TENNIS_CACHE._store.keys()].filter(k => k.includes('h2h-v11') || k.includes('predict-v1'))).toEqual([]);
+        expect([...env.TENNIS_CACHE._store.keys()].filter(k => k.includes('h2h-v12') || k.includes('predict-v2'))).toEqual([]);
     });
 
     it('returns 404 for unknown digit ids on both tours and both routes', async () => {
@@ -476,7 +476,7 @@ describe('public h2h and predict stored reads', () => {
         }
 
         expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterSeed);
-        expect([...env.TENNIS_CACHE._store.keys()].filter(k => k.includes('h2h-v11') || k.includes('predict-v1'))).toEqual([]);
+        expect([...env.TENNIS_CACHE._store.keys()].filter(k => k.includes('h2h-v12') || k.includes('predict-v2'))).toEqual([]);
         expect(fetchCalls).toEqual([]);
 
         await writeMatchLog(env, 'ATP', atp[0].id, [
@@ -487,7 +487,7 @@ describe('public h2h and predict stored reads', () => {
         const first = await worker.fetch(get(pairPath, '192.0.2.10'), env);
         const firstBody = await first.json();
         expect(firstBody.data.h2hMatches).toHaveLength(1);
-        const edgeH2H = [...caches.default._store.entries()].find(([url]) => String(url).includes(`h2h-v11:ATP:${atp[0].id}:${atp[1].id}`));
+        const edgeH2H = [...caches.default._store.entries()].find(([url]) => String(url).includes(`h2h-v12:ATP:${atp[0].id}:${atp[1].id}`));
         expect(edgeH2H?.[1].headers['cache-control']).toBe(`public, max-age=${48 * 60 * 60}`);
 
         await writeMatchLog(env, 'ATP', atp[0].id, [
@@ -503,7 +503,7 @@ describe('public h2h and predict stored reads', () => {
         const predictPath = `/api/predict?tour=ATP&playerKeyA=${atp[0].id}&playerKeyB=${atp[1].id}&surface=hard&round=Final`;
         const predicted = await worker.fetch(get(predictPath, '192.0.2.12'), env);
         const predictedBody = await predicted.json();
-        const edgePredict = [...caches.default._store.entries()].find(([url]) => String(url).includes('predict-v1:v0.1.1:'));
+        const edgePredict = [...caches.default._store.entries()].find(([url]) => String(url).includes('predict-v2:v0.1.1:'));
         expect(edgePredict?.[1].headers['cache-control']).toBe(`public, max-age=${6 * 60 * 60}`);
         await seedRoster(env, 'ATP', atp.map((player, i) => ({ ...player, rank: atp.length - i })));
         const writesAfterRankFlip = env.TENNIS_CACHE._puts.length;
@@ -558,7 +558,7 @@ describe('public h2h and predict stored reads', () => {
             modelVersion: 'v0.1',
             partial: false,
             noData: false,
-        }, 'predict-v1', lo, hi, 'hard', 'Round of 32');
+        }, 'predict-v2', lo, hi, 'hard', 'Round of 32');
 
         const res = await worker.fetch(get(`/api/predict?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}&surface=hard&round=R32`), env);
         expect(res.status).toBe(200);

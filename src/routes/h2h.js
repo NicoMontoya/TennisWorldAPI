@@ -2,6 +2,7 @@ import { cache }    from '../cache.js';
 import { TTL }      from '../config.js';
 import { parseTour, rateLimit } from '../security.js';
 import { readMatchLog, mergeMatches } from './playerMatches.js';
+import { isWalkoverScore, meetingFromH2H, sameMeeting } from '../matchupStats.js';
 import { readPairMatches } from '../matchupStore.js';
 import { sortPair } from '../matchupStats.js';
 import {
@@ -13,7 +14,7 @@ import {
 
 // Ordered-pair Cache API namespace. Bump when H2H computation or match-log
 // coverage changes so both A→B and B→A miss stale pre-import entries.
-export const H2H_CACHE_VERSION = 'h2h-v11';
+export const H2H_CACHE_VERSION = 'h2h-v12';
 
 // GET /api/h2h?playerKeyA=47275&playerKeyB=33648&tour=ATP
 //
@@ -235,11 +236,45 @@ function transformKVMatch(rec, playerKeyA, playerKeyB) {
     };
 }
 
+function meetingForCompare(match, eventStart) {
+    const meeting = meetingFromH2H(match);
+    if (meeting && eventStart) meeting.dateKind = 'eventStart';
+    return meeting;
+}
+
+// Log rows first, then stored matchup rows, then the cached feed.
+// A later row that is the same match is dropped.
+function mergeH2HMatches(groups) {
+    const kept = [];
+    for (const group of groups) {
+        for (const match of group.rows || []) {
+            const incoming = meetingForCompare(match, group.eventStart);
+            const hit = kept.find(existing => {
+                const left = meetingForCompare(existing.match, existing.eventStart);
+                return left && incoming && sameMeeting(left, incoming);
+            });
+            if (hit) {
+                if (isWalkoverScore(hit.match.finalResult) || isWalkoverScore(match.finalResult)) {
+                    hit.match.walkover = true;
+                    if (!isWalkoverScore(hit.match.finalResult)) {
+                        hit.match.finalResult = match.finalResult;
+                    }
+                }
+                continue;
+            }
+            if (isWalkoverScore(match.finalResult)) match.walkover = true;
+            kept.push({ match, eventStart: group.eventStart });
+        }
+    }
+    return kept.map(row => row.match);
+}
+
 // Surface splits over the final merged set, from player A's perspective. p1 = A.
 function computeSplits(matches, playerKeyA) {
     const keyA = String(playerKeyA);
     const out  = { all: { p1wins: 0, p2wins: 0 } };
     for (const m of matches) {
+        if (isWalkoverScore(m.finalResult) || m.walkover === true) continue;
         const raw = m.surface ? String(m.surface).toLowerCase() : '';
         const surf = (raw === 'hard' || raw === 'clay' || raw === 'grass') ? raw : null;
         const aIsP1 = m.player1Key === keyA;
@@ -318,7 +353,11 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
             .filter(m => !cutoff || m.date > cutoff)
             .filter(m => !m.matchKey || !seen.has(m.matchKey));
 
-        const h2hMatches = [...kvMatches, ...storedMeetings, ...liveMatches];
+        const h2hMatches = mergeH2HMatches([
+            { rows: kvMatches, eventStart: true },
+            { rows: storedMeetings, eventStart: true },
+            { rows: liveMatches, eventStart: false },
+        ]);
 
         if (!hadStoredSource) {
             return noDataH2H();
