@@ -4,7 +4,7 @@ const COLUMNS = `member_id, match_key, picked_player_key, created_at, updated_at
     result, rank_gap, player1_key, player2_key, scoreless_first_seen_at, scoreless_status_as_of, void_reason, tour`;
 
 export const UPSERT_PICK_SQL = `INSERT INTO picks (${COLUMNS})
-SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', ?
+SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?
 WHERE ? > ?
 ON CONFLICT(member_id, match_key) DO UPDATE SET
     picked_player_key = excluded.picked_player_key,
@@ -16,14 +16,14 @@ ON CONFLICT(member_id, match_key) DO UPDATE SET
     tour = excluded.tour
 WHERE picks.locked_at IS NULL AND excluded.lock_at > ? AND picks.lock_at > ?`;
 
-const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
+export const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
 WHERE member_id = ? AND match_key = ? AND locked_at IS NULL`;
 
-const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first_seen_at = ?, scoreless_status_as_of = ?
+export const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first_seen_at = ?, scoreless_status_as_of = ?
 WHERE member_id = ? AND match_key = ?
 AND (result != ? OR void_reason != ? OR IFNULL(scoreless_first_seen_at, -1) != IFNULL(?, -1) OR scoreless_status_as_of != ?)`;
 
-const SELECT_SQL = `SELECT ${COLUMNS} FROM picks`;
+export const SELECT_SQL = `SELECT ${COLUMNS} FROM picks`;
 
 function db(env) {
     if (!env?.DB || typeof env.DB.prepare !== 'function') {
