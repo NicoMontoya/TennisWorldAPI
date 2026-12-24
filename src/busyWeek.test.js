@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryD1 } from './d1Memory.js';
-import { rememberTournaments } from './d1Store.js';
+import { rememberDraw, rememberTournaments } from './d1Store.js';
 import {
     BUSY_LIMITS,
     FEED_LIMITS,
@@ -154,5 +154,51 @@ describe('busy week feed limits', () => {
         expect(total).toBeLessThanOrEqual(48);
         const hard = (env.DB._tables.call_tally || []).find(row => row.provider === 'rapidapi' && row.utc_day === day);
         expect(Number(hard?.count || 0)).toBeLessThanOrEqual(50);
+    });
+
+    it('counts the January 2027 calendar with real event lengths', async () => {
+        const env = mockEnv();
+        const T = (id, name, tier, d) => ({ id, name, tier, date: `${d}T00:00:00.000Z` });
+        const slate = {
+            ATP: [
+                T(1, 'United Cup', 'ATP 250', '2027-01-01'),
+                T(2, 'Brisbane International', 'ATP 250', '2027-01-03'),
+                T(3, 'Hong Kong Open', 'ATP 250', '2027-01-03'),
+                T(4, 'Adelaide International', 'ATP 250', '2027-01-10'),
+                T(5, 'ASB Classic Auckland', 'ATP 250', '2027-01-10'),
+                T(6, 'Australian Open', 'Grand Slam', '2027-01-17'),
+            ],
+            WTA: [
+                T(12, 'Brisbane International', 'WTA 500', '2027-01-03'),
+                T(13, 'ASB Classic Auckland', 'WTA 250', '2027-01-03'),
+                T(14, 'Adelaide International', 'WTA 500', '2027-01-10'),
+                T(15, 'Hobart International', 'WTA 250', '2027-01-10'),
+                T(16, 'Australian Open', 'Grand Slam', '2027-01-17'),
+            ],
+        };
+        await rememberTournaments(env, 'ATP', slate.ATP, { replace: true, year: '2027' });
+        await rememberTournaments(env, 'WTA', slate.WTA, { replace: true, year: '2027' });
+
+        const counts = {};
+        for (let day = 1; day <= 31; day++) {
+            const now = new Date(Date.UTC(2027, 0, day, 12, 0, 0));
+            counts[day] = await tourEventsInPlay(env, now);
+        }
+        expect(counts[6]).toBe(5);
+        expect(counts[12]).toBe(4);
+        expect(counts[13]).toBe(4);
+        expect(counts[14]).toBe(4);
+        expect(counts[19]).toBe(2);
+        expect(counts[31]).toBe(2);
+        expect(await activeGroupCap(env, GROUP_LIVE, new Date('2027-01-06T12:00:00.000Z'))).toBe(7);
+        expect(await activeGroupCap(env, GROUP_LIVE, new Date('2027-01-12T12:00:00.000Z'))).toBe(13);
+
+        const final = {
+            rounds: [{ round: 'Final', roundId: 12, matches: [{ winner: 'player1' }] }],
+        };
+        for (const [tour, id] of [['ATP', '4'], ['ATP', '5'], ['WTA', '14'], ['WTA', '15']]) {
+            await rememberDraw(env, tour, id, final);
+        }
+        expect(await tourEventsInPlay(env, new Date('2027-01-17T12:00:00.000Z'))).toBe(2);
     });
 });

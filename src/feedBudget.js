@@ -39,8 +39,6 @@ export function groupCap(group, busy = false) {
     return 0;
 }
 
-const DAY_MS = 86_400_000;
-
 function calendarRows(cached) {
     const data = cached?.data;
     if (Array.isArray(data)) return data;
@@ -48,12 +46,23 @@ function calendarRows(cached) {
     return [];
 }
 
-function eventInPlay(item, now) {
-    const start = Date.parse(item?.date || item?.startDate || '');
-    if (!Number.isFinite(start)) return false;
-    const slam = /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
-    const end = start + (slam ? 14 : 12) * DAY_MS;
-    return now.getTime() >= start && now.getTime() <= end;
+function finalHasWinner(payload) {
+    return (payload?.rounds || []).some(round => {
+        const named = /^final$/i.test(String(round?.round || '')) || Number(round?.roundId) === 12;
+        return named && (round.matches || []).some(match => match?.winner && !match?.synthetic);
+    });
+}
+
+async function eventInPlay(env, tour, item, now) {
+    const { eventCoversDay } = await import('./eventLength.js');
+    if (!eventCoversDay(item, now)) return false;
+    const id = item?.id ?? item?.tournamentKey;
+    try {
+        const { readDraw } = await import('./d1Store.js');
+        const saved = await readDraw(env, tour, id);
+        if (finalHasWinner(saved?.payload)) return false;
+    } catch { /* a missing draw still counts while the dates cover today */ }
+    return true;
 }
 
 export async function tourEventsInPlay(env, now = new Date()) {
@@ -81,7 +90,7 @@ export async function tourEventsInPlay(env, now = new Date()) {
                 rankId: item?.rankId ?? item?.rank?.id,
             });
             if (tier !== 'tour') continue;
-            if (!eventInPlay(item, now)) continue;
+            if (!(await eventInPlay(env, tour, item, now))) continue;
             seen.add(String(id));
             count += 1;
         }
