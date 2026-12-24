@@ -38,6 +38,22 @@ jobs:
           path: TennisWorldUI
           persist-credentials: false
 
+      - name: Record the checked-out commits
+        id: heads
+        env:
+          API_DIR: ${{ github.workspace }}/TennisWorldAPI
+          UI_DIR: ${{ github.workspace }}/TennisWorldUI
+        run: |
+          api=$(git -C "$API_DIR" rev-parse HEAD)
+          ui=$(git -C "$UI_DIR" rev-parse HEAD)
+          if ! printf '%s\n' "$api" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s\n' "$ui" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Released commits must be 40 hex characters."
+            exit 1
+          fi
+          echo "Released api=$api ui=$ui"
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "ui=$ui" >> "$GITHUB_OUTPUT"
+
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -65,7 +81,10 @@ jobs:
 
       - name: Dry-run the Worker with lockfile Wrangler
         working-directory: TennisWorldAPI
-        run: ./node_modules/.bin/wrangler deploy --dry-run
+        env:
+          RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
+          RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
+        run: ./node_modules/.bin/wrangler deploy --dry-run --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
 
       - name: Fail if the dry-run asset list contains .git or .github
         working-directory: TennisWorldAPI
@@ -105,6 +124,10 @@ jobs:
         run: |
           api=$(git -C "$API_DIR" rev-parse HEAD)
           ui=$(git -C "$UI_DIR" rev-parse HEAD)
+          if ! printf '%s\n' "$api" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s\n' "$ui" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Released commits must be 40 hex characters."
+            exit 1
+          fi
           echo "Released api=$api ui=$ui"
           echo "api=$api" >> "$GITHUB_OUTPUT"
           echo "ui=$ui" >> "$GITHUB_OUTPUT"
@@ -136,7 +159,10 @@ jobs:
 
       - name: Dry-run the Worker with lockfile Wrangler
         working-directory: TennisWorldAPI
-        run: ./node_modules/.bin/wrangler deploy --dry-run
+        env:
+          RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
+          RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
+        run: ./node_modules/.bin/wrangler deploy --dry-run --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
 
       - name: Fail if the dry-run asset list contains .git or .github
         working-directory: TennisWorldAPI
@@ -150,11 +176,19 @@ jobs:
           RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
           RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "Release stopped before deploy: CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is empty. Add both values as secrets on the production environment. Nothing was deployed."
+          missing=0
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN"
+            missing=1
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "CLOUDFLARE_ACCOUNT_ID"
+            missing=1
+          fi
+          if [ "$missing" -eq 1 ]; then
             exit 1
           fi
-          ./node_modules/.bin/wrangler deploy --message "api=${RELEASED_API_SHA} ui=${RELEASED_UI_SHA}"
+          ./node_modules/.bin/wrangler deploy --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
 
       - name: Recheck both master heads
         working-directory: TennisWorldAPI

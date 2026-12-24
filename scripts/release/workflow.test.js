@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const TOKEN = 'CLOUDFLARE_API_TOKEN';
-const DEPLOY_COMMAND = './node_modules/.bin/wrangler deploy --message "api=${RELEASED_API_SHA} ui=${RELEASED_UI_SHA}"';
+const DEPLOY_COMMAND = './node_modules/.bin/wrangler deploy --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"';
+const DRY_RUN_COMMAND = './node_modules/.bin/wrangler deploy --dry-run --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"';
 
 function load(name) {
     return readFileSync(join(root, '.github/workflows', name), 'utf8');
@@ -78,6 +79,15 @@ describe('release workflow token placement', () => {
         assert.equal(script.includes('${{'), false);
         assert.match(tokenSteps[0].text, /RELEASED_API_SHA: \$\{\{ steps\.heads\.outputs\.api \}\}/);
         assert.match(tokenSteps[0].text, /RELEASED_UI_SHA: \$\{\{ steps\.heads\.outputs\.ui \}\}/);
+
+        const dryRuns = steps.filter((step) => step.name === 'Dry-run the Worker with lockfile Wrangler');
+        assert.equal(dryRuns.length, 2);
+        for (const step of dryRuns) {
+            assert.equal(runScript(step.text), DRY_RUN_COMMAND);
+            assert.match(step.text, /RELEASED_API_SHA: \$\{\{ steps\.heads\.outputs\.api \}\}/);
+            assert.match(step.text, /RELEASED_UI_SHA: \$\{\{ steps\.heads\.outputs\.ui \}\}/);
+            assert.equal(step.text.includes(TOKEN), false);
+        }
     });
 
     it('records the checked-out commits before installing and testing', () => {
