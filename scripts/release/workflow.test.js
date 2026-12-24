@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const TOKEN = 'CLOUDFLARE_API_TOKEN';
-const DEPLOY_COMMAND = './node_modules/.bin/wrangler deploy';
+const DEPLOY_COMMAND = './node_modules/.bin/wrangler deploy --message "api=${RELEASED_API_SHA} ui=${RELEASED_UI_SHA}"';
 
 function load(name) {
     return readFileSync(join(root, '.github/workflows', name), 'utf8');
@@ -38,7 +38,15 @@ function stepBlocks(yaml) {
     return steps.map((step) => ({ name: step.name, text: step.body.join('\n') }));
 }
 
-function runCommand(stepText) {
+function runScript(stepText) {
+    const block = stepText.match(/^\s+run:\s*\|\n((?:          .*\n?)*)/m);
+    if (block) {
+        return block[1]
+            .split('\n')
+            .map((line) => line.replace(/^          /, ''))
+            .join('\n')
+            .trim();
+    }
     const match = stepText.match(/^\s+run:\s*(.+)$/m);
     return match ? match[1].trim() : '';
 }
@@ -61,8 +69,15 @@ describe('release workflow token placement', () => {
         const steps = stepBlocks(release);
         const tokenSteps = steps.filter((step) => step.text.includes(TOKEN));
         assert.equal(tokenSteps.length, 1);
-        assert.equal(runCommand(tokenSteps[0].text), DEPLOY_COMMAND);
         assert.equal(tokenSteps[0].name, 'wrangler deploy');
+        const script = runScript(tokenSteps[0].text);
+        assert.match(script, /CLOUDFLARE_API_TOKEN/);
+        assert.match(script, /CLOUDFLARE_ACCOUNT_ID/);
+        assert.equal(script.includes('node '), false);
+        assert.equal(script.trim().endsWith(DEPLOY_COMMAND), true);
+        assert.equal(script.includes('${{'), false);
+        assert.match(tokenSteps[0].text, /RELEASED_API_SHA: \$\{\{ steps\.heads\.outputs\.api \}\}/);
+        assert.match(tokenSteps[0].text, /RELEASED_UI_SHA: \$\{\{ steps\.heads\.outputs\.ui \}\}/);
     });
 
     it('records the checked-out commits before installing and testing', () => {

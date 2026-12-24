@@ -2,6 +2,8 @@
 
 The owner does this setup. Merging either workflow pull request does not create environments, secrets, rulesets, or tokens. Later changes to `.github/workflows/` or `wrangler.toml` need a Security pass.
 
+Merge PR #46 first. It adds `scripts/db/check-db.mjs`, which this setup uses to confirm migrations.
+
 Do the steps in this order. The ruleset comes before the tokens.
 
 ## 1. Ruleset on master, both repos
