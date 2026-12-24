@@ -31,6 +31,15 @@ async function readCronState(env) {
     }
 }
 
+export function resetCronDay(state, day) {
+    const next = state && typeof state === 'object' ? { ...state } : {};
+    if (next.callDay === day) return next;
+    next.callDay = day;
+    next.rankCalls = 0;
+    next.drawCalls = 0;
+    return next;
+}
+
 async function writeCronState(env, state) {
     try {
         await cache.set(env, CRON_STATE_TTL, state, CRON_STATE_KEY, { skipStale: true });
@@ -123,12 +132,7 @@ async function cachedStandings(env, tour) {
 export async function runScheduledRefresh(env, when) {
     const results = [];
     const day = utcDay(when);
-    const state = await readCronState(env);
-    if (state.callDay !== day) {
-        state.callDay = day;
-        state.rankCalls = 0;
-        state.drawCalls = 0;
-    }
+    const state = resetCronDay(await readCronState(env), day);
     const rankBudget = createCallBudget(await activeGroupCap(env, GROUP_RANKINGS, when));
     rankBudget.spend(Number(state.rankCalls) || 0);
     const years = calendarYearsToWarm(when);

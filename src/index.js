@@ -24,7 +24,7 @@ import { warmWeekDraws } from './cronDraws.js';
 import { activeGroupCap, GROUP_EVENTS as EVENTS_GROUP } from './feedBudget.js';
 import { cache } from './cache.js';
 import { refreshLiveScores } from './liveRefresh.js';
-import { runScheduledRefresh, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
+import { runScheduledRefresh, resetCronDay, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
 import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
@@ -343,7 +343,7 @@ export async function handleScheduled(env, event) {
             const cached = await cache.get(env, 'cron-schedule');
             if (cached?.data && typeof cached.data === 'object') state = cached.data;
         } catch { /* first run */ }
-        if (state.callDay !== day) state = { ...state, callDay: day, drawCalls: 0 };
+        state = resetCronDay(state, day);
         const eventCap = await activeGroupCap(env, EVENTS_GROUP, when);
         const left = Math.max(0, eventCap - (Number(state.drawCalls) || 0));
         const draws = await warmWeekDraws(env, when, left);
