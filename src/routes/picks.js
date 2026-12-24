@@ -241,10 +241,37 @@ function accuracyOrder(a, b) {
     return (b.points * ag) - (a.points * bg);
 }
 
-function leaderboardOf(picks, names, me) {
+// PICKS_COUNT_PAUSED_FROM is a Worker variable, not a route. Counting is on
+// only when the raw value is exactly off. Every other value, including a
+// missing value, an empty value, or a UTC time, pauses the leaderboard:
+// data is [] and countingPaused is true.
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+export function readPicksCountPause(env) {
+    const raw = env?.PICKS_COUNT_PAUSED_FROM;
+    if (raw === 'off') return { countingPaused: false, pauseAll: false, fromMs: null };
+    if (raw == null || raw === '') return { countingPaused: true, pauseAll: true, fromMs: null };
+    const text = String(raw);
+    const fromMs = Date.parse(text);
+    if (!ISO_UTC_RE.test(text) || !Number.isFinite(fromMs)) {
+        console.error('[picks] PICKS_COUNT_PAUSED_FROM is not off; leaderboard counting is paused');
+        return { countingPaused: true, pauseAll: true, fromMs: null };
+    }
+    return { countingPaused: true, pauseAll: false, fromMs };
+}
+
+function pickCountsOnLeaderboard(pick, pause) {
+    if (!pause.countingPaused) return true;
+    if (pause.pauseAll) return false;
+    const lockAt = Number(pick.lock_at);
+    return Number.isFinite(lockAt) && lockAt < pause.fromMs;
+}
+
+function leaderboardOf(picks, names, me, pause = { countingPaused: false, pauseAll: false, fromMs: null }) {
     const sessionId = typeof me === 'string' ? me : '';
     const byMember = new Map();
     for (const pick of picks) {
+        if (!pickCountsOnLeaderboard(pick, pause)) continue;
         let row = byMember.get(pick.member_id);
         if (!row) {
             row = { points: 0, graded: 0, latestGraded: null };
@@ -428,5 +455,12 @@ export async function handleLeaderboard(request, env) {
         if (names.has(pick.member_id)) continue;
         names.set(pick.member_id, await displayNameFor(env, pick.member_id));
     }
-    return leaderboardOf(picks, names, user.email);
+    const pause = readPicksCountPause(env);
+    if (pause.countingPaused) {
+        return { rows: [], countingPaused: true };
+    }
+    return {
+        rows: leaderboardOf(picks, names, user.email, pause),
+        countingPaused: false,
+    };
 }
