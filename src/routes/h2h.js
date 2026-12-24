@@ -36,11 +36,12 @@ function roundLabel(id) {
 // ── Surface normalisation ──────────────────────────────────────────────────────
 
 function normSurface(court) {
-    if (!court) return 'hard';
-    const c = court.toLowerCase();
+    if (!court) return null;
+    const c = String(court).toLowerCase();
     if (c.includes('clay'))  return 'clay';
     if (c.includes('grass')) return 'grass';
-    return 'hard';
+    if (c.includes('hard'))  return 'hard';
+    return null;
 }
 
 // Tournament map is shared with player-stats. Public H2H only reads a copy
@@ -145,7 +146,10 @@ function transformMatch(m, tournamentMap) {
 
     // Prefer map lookup; fall back to inline tournament object from the match
     const tournamentName = t.name   || m.tournament?.name || '';
-    const surface        = t.surface || normSurface(m.tournament?.court?.name) || null;
+    const mapped         = typeof t.surface === 'string' ? t.surface.toLowerCase() : '';
+    const surface        = (mapped === 'hard' || mapped === 'clay' || mapped === 'grass')
+        ? mapped
+        : normSurface(m.tournament?.court?.name);
 
     return {
         matchKey:       String(m.id || ''),
@@ -175,6 +179,11 @@ function transformSurface(data) {
         const surf = normSurface(row.court);
         const p1   = Number(row.player1wins) || 0;
         const p2   = Number(row.player2wins) || 0;
+        if (!surf) {
+            out.all.p1wins += p1;
+            out.all.p2wins += p2;
+            continue;
+        }
         // Accumulate — multiple API rows can map to the same surface (e.g. Hard + I.hard → hard)
         if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
         out[surf].p1wins += p1;
@@ -231,11 +240,14 @@ function computeSplits(matches, playerKeyA) {
     const keyA = String(playerKeyA);
     const out  = { all: { p1wins: 0, p2wins: 0 } };
     for (const m of matches) {
-        const surf = m.surface || 'hard';
-        if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+        const raw = m.surface ? String(m.surface).toLowerCase() : '';
+        const surf = (raw === 'hard' || raw === 'clay' || raw === 'grass') ? raw : null;
         const aIsP1 = m.player1Key === keyA;
         const aWon  = aIsP1 ? m.winner === 'First Player' : m.winner === 'Second Player';
-        out[surf][aWon ? 'p1wins' : 'p2wins']++;
+        if (surf) {
+            if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+            out[surf][aWon ? 'p1wins' : 'p2wins']++;
+        }
         out.all[aWon ? 'p1wins' : 'p2wins']++;
     }
     return out;

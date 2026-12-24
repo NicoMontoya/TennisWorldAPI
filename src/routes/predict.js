@@ -41,11 +41,12 @@ function noDataPredict() {
 }
 
 function normSurface(court) {
-    if (!court) return 'hard';
+    if (!court) return null;
     const c = String(court).toLowerCase();
     if (c.includes('clay'))  return 'clay';
     if (c.includes('grass')) return 'grass';
-    return 'hard';
+    if (c.includes('hard'))  return 'hard';
+    return null;
 }
 
 async function readCachedPastMatches(env, tour, playerKey) {
@@ -93,10 +94,13 @@ async function readStoredPlayerStats(env, tour, playerKey) {
     for (const m of matches) {
         const tId = m.tournamentId ?? m.tournament?.id;
         const tInfo = tId != null ? tMap[tId] : null;
-        const surf = tInfo?.surface || normSurface(m.tournament?.court?.name);
-        const bucket = surface[surf] ?? surface.hard;
+        const mapped = typeof tInfo?.surface === 'string' ? tInfo.surface.toLowerCase() : '';
+        const surf = (mapped === 'hard' || mapped === 'clay' || mapped === 'grass')
+            ? mapped
+            : normSurface(m.tournament?.court?.name);
+        if (!surf || !surface[surf]) continue;
         const won = m.match_winner === pid || String(m.match_winner) === playerKey;
-        if (won) bucket.wins++; else bucket.losses++;
+        if (won) surface[surf].wins++; else surface[surf].losses++;
     }
     return { winPct, surface };
 }

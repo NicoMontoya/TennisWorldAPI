@@ -320,6 +320,74 @@ describe('public h2h and predict stored reads', () => {
         expect(fetchCalls).toEqual([]);
     });
 
+    it('does not count an unknown stored-match surface as hard, clay, or grass', async () => {
+        const env = mockEnv();
+        await seedRoster(env, 'ATP', [
+            { id: SINNER, name: 'Sinner', rank: 1 },
+            { id: ALCARAZ, name: 'Alcaraz', rank: 2 },
+        ]);
+        await cache.set(env, 300, [
+            {
+                id: 91,
+                date: '2026-06-01',
+                match_winner: Number(SINNER),
+                player1Id: Number(SINNER),
+                player2Id: Number(ALCARAZ),
+                result: '6-4 6-4',
+                tournament: { id: 9, name: 'Unknown Court Open', court: { name: 'Carpet' } },
+            },
+            {
+                id: 92,
+                date: '2026-06-08',
+                match_winner: Number(ALCARAZ),
+                player1Id: Number(SINNER),
+                player2Id: Number(ALCARAZ),
+                result: '6-3 6-3',
+                tournament: { id: 10, name: 'Clay Open', court: { name: 'Clay' } },
+            },
+        ], 'player-past-matches-200', 'ATP', SINNER);
+
+        const res = await worker.fetch(get(`/api/h2h?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}`), env);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.h2hMatches).toHaveLength(2);
+        expect(body.data.surfaceSplits.all).toEqual({ p1wins: 1, p2wins: 1 });
+        expect(body.data.surfaceSplits.hard).toBeUndefined();
+        expect(body.data.surfaceSplits.clay).toEqual({ p1wins: 0, p2wins: 1 });
+        expect(body.data.surfaceSplits.grass).toBeUndefined();
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('treats missing stats as unknown and does not report high confidence', async () => {
+        const env = mockEnv();
+        await seedRoster(env, 'ATP', [
+            { id: SINNER, name: 'Sinner', rank: 10 },
+            { id: ALCARAZ, name: 'Alcaraz', rank: 10 },
+        ]);
+        const year = new Date().getFullYear();
+        await cache.set(env, 300, [
+            { date: `${year}-06-01`, match_winner: Number(SINNER), tournamentId: 1, tournament: { court: { name: 'Hard' } } },
+            { date: `${year}-06-02`, match_winner: Number(SINNER), tournamentId: 1, tournament: { court: { name: 'Hard' } } },
+            { date: `${year}-06-03`, match_winner: 1, tournamentId: 1, tournament: { court: { name: 'Hard' } } },
+            { date: `${year}-06-04`, match_winner: 1, tournamentId: 1, tournament: { court: { name: 'Hard' } } },
+            { date: `${year}-06-05`, match_winner: Number(SINNER), tournamentId: 1, tournament: { court: { name: 'Hard' } } },
+        ], 'player-past-matches-200', 'ATP', SINNER);
+        await writeMatchLog(env, 'ATP', SINNER, [
+            meeting({ matchKey: 'm1', date: '2024-01-01', won: true, opponentKey: ALCARAZ, opponentName: 'Alcaraz' }),
+            meeting({ matchKey: 'm2', date: '2024-02-01', won: true, opponentKey: ALCARAZ, opponentName: 'Alcaraz' }),
+            meeting({ matchKey: 'm3', date: '2024-03-01', won: false, opponentKey: ALCARAZ, opponentName: 'Alcaraz' }),
+        ]);
+
+        const res = await worker.fetch(get(`/api/predict?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}&surface=hard`), env);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.confidence).not.toBe('high');
+        expect(body.data.partial).toBe(true);
+        expect(body.data.probA).toBeGreaterThan(0.5);
+        expect(body.data.probA).toBeLessThan(0.7);
+        expect(fetchCalls).toEqual([]);
+    });
+
     it('still spends zero upstream calls when the per-IP limiter is bypassed by rotating IPs', async () => {
         const env = mockEnv();
         await seedRoster(env, 'ATP', [

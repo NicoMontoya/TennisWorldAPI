@@ -94,6 +94,11 @@ test('confidence + partial: all signals → high, missing rank → low', () => {
     const noH2H = predict(evenInput({ h2hWinsA: null, h2hWinsB: null }));
     assert.notEqual(noH2H.confidence, 'high'); // missing H2H → not high
     assert.equal(noH2H.partial, true);
+
+    const oneSurface = predict(evenInput({ surfaceWinPctB: null }));
+    assert.notEqual(oneSurface.confidence, 'high');
+    assert.equal(oneSurface.partial, true);
+    assert.ok(Math.abs(oneSurface.probA - 0.5) < 0.2);
 });
 
 test('drivers: 1–3 human-readable signals, names attributed correctly', () => {

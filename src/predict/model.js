@@ -85,11 +85,19 @@ function normRank(rankA, rankB) {
 
 // Surface win% delta. winPctA / winPctB are fractions in [0, 1].
 // value = winPctA - winPctB ∈ [-1, 1]. Positive favors A.
+// null/undefined are missing. Number(null) is 0, so a null check has to
+// happen before Number() or a missing sample would look like a 0% record.
+function finiteFraction(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+}
+
 function normSurface(winPctA, winPctB) {
-    const a = Number(winPctA);
-    const b = Number(winPctB);
-    const aOk = Number.isFinite(a);
-    const bOk = Number.isFinite(b);
+    const a = finiteFraction(winPctA);
+    const b = finiteFraction(winPctB);
+    const aOk = a != null;
+    const bOk = b != null;
     if (!aOk && !bOk) return { value: 0, present: false };
     // If only one side present, treat the missing side as neutral 0.5.
     const av = aOk ? a : 0.5;
