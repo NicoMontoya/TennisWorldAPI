@@ -29,8 +29,8 @@ describe('applied migrations list', () => {
             '0003_picks.sql',
             '0004_matchup.sql',
         ]);
-        assert.throws(() => assertMigrationsListed(apiDir), /0003_picks\.sql/);
-        assert.throws(() => assertMigrationsListed(apiDir), /0004_matchup\.sql/);
+        assert.throws(() => assertMigrationsListed(apiDir), /migrations\/0003_picks\.sql/);
+        assert.throws(() => assertMigrationsListed(apiDir), /migrations\/0004_matchup\.sql/);
     });
 
     it('stops when a migration file is not on the list', () => {
@@ -40,7 +40,7 @@ describe('applied migrations list', () => {
         });
         const found = findUnlistedMigrations(dir);
         assert.deepEqual(found.unlisted, ['0005_new.sql']);
-        assert.throws(() => assertMigrationsListed(dir), /0005_new\.sql/);
-        assert.throws(() => assertMigrationsListed(dir), /never applies migrations/);
+        assert.throws(() => assertMigrationsListed(dir), /migrations\/0005_new\.sql/);
+        assert.throws(() => assertMigrationsListed(dir), /not on migrations\/applied\.txt/);
     });
 });

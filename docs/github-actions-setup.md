@@ -1,8 +1,8 @@
 # GitHub Actions setup
 
-The owner does this setup. Merging the workflow pull request does not create environments, secrets, rulesets, or tokens. Later changes to `.github/workflows/` or `wrangler.toml` need a Security pass.
+The owner does this setup. Merging either workflow pull request does not create environments, secrets, rulesets, or tokens. Later changes to `.github/workflows/` or `wrangler.toml` need a Security pass.
 
-Do the steps in this order. The ruleset comes before the token.
+Do the steps in this order. The ruleset comes before the tokens.
 
 ## 1. Ruleset on master, both repos
 
@@ -15,20 +15,30 @@ Create a ruleset on `master` in `NicoMontoya/TennisWorldAPI` and `NicoMontoya/Te
 - Allow no bypass
 - Do **not** require a GitHub approval. Every pull request is under the same account.
 
-## 2. Production environment, both repos
+## 2. Production environment in TennisWorldAPI
 
-Create a GitHub environment named `production` in both repositories. Limit deployment branches to `master`.
+Create a GitHub environment named `production` in `NicoMontoya/TennisWorldAPI`. Limit deployment branches to `master`.
 
-Store these as **environment** secrets on `production`, not as repository secrets:
+Store these as **environment** secrets on that `production` environment, not as repository secrets:
 
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 
-TennisWorldUI calls the reusable workflow in TennisWorldAPI. GitHub resolves `production` in the caller repository, so both repos need the environment.
+TennisWorldUI does not store the Cloudflare token.
 
 ## 3. Cloudflare token
 
-Create a new token for one account with **Workers Scripts Edit** and **no D1 Edit**. Bindings do not need D1 Edit to deploy. This workflow never runs `wrangler d1`, `wrangler secret`, or a migration.
+Create a new token for one account with **Workers Scripts Edit** and **no D1 Edit**. This workflow never runs `wrangler d1`, `wrangler secret`, or a migration.
+
+## 4. Production environment in TennisWorldUI
+
+Create a GitHub environment named `production` in `NicoMontoya/TennisWorldUI`. Limit deployment branches to `master`.
+
+Store one environment secret there:
+
+- `TENNISWORLD_API_RELEASE_TOKEN`
+
+That value is a fine-grained GitHub token for `NicoMontoya/TennisWorldAPI` only, with **Actions: Read and write**. It starts the API release workflow after a UI merge. It is not a Cloudflare token.
 
 ## Confirm migrations (read-only, outside CI)
 
@@ -36,41 +46,11 @@ Create a new token for one account with **Workers Scripts Edit** and **no D1 Edi
 npx wrangler d1 migrations list tennisworld --remote
 ```
 
-`migrations/applied.txt` starts with `0001_last_good.sql` and `0002_invites.sql`. Add `0003_picks.sql` and `0004_matchup.sql` only after that command shows they are applied. A release stops while any `.sql` file is missing from the list.
-
-## UI caller
-
-Shared release steps live in TennisWorldAPI. TennisWorldUI needs only:
-
-`.github/workflows/test.yml` — same pull_request test shape as the API repo, running the UI suite.
-
-`.github/workflows/release.yml`:
-
-```yaml
-name: Release
-
-on:
-  push:
-    branches: [master]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  release:
-    if: github.ref == 'refs/heads/master'
-    uses: NicoMontoya/TennisWorldAPI/.github/workflows/release.yml@master
-    permissions:
-      contents: read
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-```
+`migrations/applied.txt` starts with `0001_last_good.sql` and `0002_invites.sql`. Add a later filename only after that command shows it is applied. A release stops before deploy when a `.sql` file is missing from the list, and the message names that file.
 
 ## Rollback
 
-A failed smoke check fails the run and does not roll back. Overlapping API and UI releases can finish close together, and an automatic rollback could undo a newer deploy.
+A failed smoke check fails the run.
 
 ```bash
 cd TennisWorldAPI

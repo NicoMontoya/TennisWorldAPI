@@ -28,11 +28,9 @@ export function findUnlistedMigrations(apiDir) {
 export function assertMigrationsListed(apiDir) {
     const result = findUnlistedMigrations(apiDir);
     if (result.unlisted.length) {
-        const names = result.unlisted.join(', ');
+        const named = result.unlisted.map((name) => `migrations/${name}`).join(', ');
         throw new Error(
-            `Release stopped: migrations/${names} ${result.unlisted.length === 1 ? 'is' : 'are'} not on migrations/applied.txt. ` +
-            'A release never applies migrations. Apply them yourself, confirm with ' +
-            '`npx wrangler d1 migrations list tennisworld --remote`, then add the filename to migrations/applied.txt.',
+            `Release stopped before deploy: ${named} ${result.unlisted.length === 1 ? 'is' : 'are'} not on migrations/applied.txt.`,
         );
     }
     if (result.missingFiles.length) {
