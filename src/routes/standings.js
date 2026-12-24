@@ -15,6 +15,11 @@ export async function handleStandings(request, env) {
     const cached = await cache.get(env, 'standings2', tour);
     if (cached) return cached.data;
 
+    return refreshStandings(env, tour);
+}
+
+export async function refreshStandings(env, tourRaw) {
+    const tour = String(tourRaw || 'ATP').toUpperCase();
     try {
         // Page the full ranking list (the endpoint caps ~201/page, so a single
         // pageSize=2000 call silently returned only the top 201). rankingsPaged

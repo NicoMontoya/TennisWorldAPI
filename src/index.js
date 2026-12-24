@@ -4,7 +4,7 @@
 // Entry point. Handles routing, CORS, and error formatting.
 // All business logic lives in src/routes/*.
 
-import { handleStandings }        from './routes/standings.js';
+import { handleStandings } from './routes/standings.js';
 import { handlePlayerStats }      from './routes/playerStats.js';
 import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js';
 import { handleFixtures }         from './routes/fixtures.js';
@@ -19,8 +19,9 @@ import { handleCalendar }         from './routes/calendar.js';
 import { handlePlayerHistory }     from './routes/playerHistory.js';
 import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from './routes/vintage.js';
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
-import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
-import { getCalendarYear } from './calendarYear.js';
+import { handlePlayerRankHistory } from './routes/playerRankHistory.js';
+import { runScheduledRefresh, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
+import { FEED_LIMITS } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -301,8 +302,13 @@ function corsHeaders(env, request) {
 // scheduled UTC hour is 12, and only for a feed ranking date that is not
 // already stored (no rewrite of the same week).
 // The calendar warm used to call /api/calendar with a date window nobody
-// else requests; it now fills getCalendarYear for the current year.
-export const RANK_SEED_UTC_HOUR = 12;
+// else requests; it now fills getCalendarYear for the current year and the
+// next year, so a December rollover does not wait on a visitor request.
+// A full calendar refresh and a full rankings refresh never share a UTC day.
+// Scheduled calendar, rankings, and draws stay within 25 feed calls a day.
+export const RANK_SEED_UTC_HOUR = SCHEDULED_RANK_SEED_UTC_HOUR;
+export const SCHEDULED_CALL_BUDGET = FEED_LIMITS.scheduledTotal;
+export { FEED_LIMITS };
 
 function scheduledInstant(event) {
     const raw = event && typeof event === 'object' && 'scheduledTime' in event
@@ -314,36 +320,7 @@ function scheduledInstant(event) {
 }
 
 export async function handleScheduled(env, event) {
-    const TOURS = ['ATP', 'WTA'];
-    const results = [];
-    const when = scheduledInstant(event);
-    const seedRanks = when.getUTCHours() === RANK_SEED_UTC_HOUR;
-
-    for (const tour of TOURS) {
-        // Standings every run. Rank snapshots only at RANK_SEED_UTC_HOUR.
-        try {
-            const req  = new Request(`https://placeholder/api/standings?tour=${tour}`);
-            const data = await handleStandings(req, env);
-            results.push(`standings:${tour}:ok`);
-            if (seedRanks && Array.isArray(data)) {
-                await seedRankSnapshots(env, tour, data.slice(0, 50));
-                results.push(`rank-seed:${tour}:ok`);
-            } else if (Array.isArray(data)) {
-                results.push(`rank-seed:${tour}:skip`);
-            }
-        } catch (e) {
-            results.push(`standings:${tour}:err:${e.message}`);
-        }
-
-        try {
-            await getCalendarYear(env, tour, when.getFullYear(), when);
-            results.push(`calendar:${tour}:ok`);
-        } catch (e) {
-            results.push(`calendar:${tour}:err:${e.message}`);
-        }
-    }
-
-    console.log('[cron] KV refresh complete:', results.join(' | '));
+    await runScheduledRefresh(env, scheduledInstant(event));
 }
 
 // ── Main fetch handler ────────────────────────────────────────────────────────

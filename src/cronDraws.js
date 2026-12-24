@@ -1,0 +1,228 @@
+import { cache } from './cache.js';
+import { rapidAPI } from './apiClient.js';
+import { readDraw, readTournaments } from './d1Store.js';
+import { fixtureTier } from './transforms/fixtureTier.js';
+import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
+import { FEED_LIMITS, markFetched } from './feedBudget.js';
+
+const DAY_MS = 86_400_000;
+export const DRAW_REFRESH_CALLS = 3;
+const INFO_TTL = 21 * 24 * 60 * 60;
+
+function utcDay(now) {
+    return now.toISOString().slice(0, 10);
+}
+
+function isSlam(item) {
+    return /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
+}
+
+function eventBounds(item) {
+    const start = Date.parse(item?.date || item?.startDate || '');
+    if (!Number.isFinite(start)) return null;
+    const days = isSlam(item) ? 14 : 12;
+    const lastDay = start + (days - 1) * DAY_MS;
+    return {
+        start,
+        lastDay,
+        monitorFrom: start - DAY_MS,
+        monitorUntil: lastDay + 4 * DAY_MS + DAY_MS - 1,
+    };
+}
+
+function isTourEvent(item) {
+    return fixtureTier({
+        tournamentName: item?.name || item?.tournamentName,
+        rankName: item?.tier || item?.rank?.name,
+        rankId: item?.rankId ?? item?.rank?.id,
+    }) === 'tour';
+}
+
+function calendarRows(cached) {
+    const data = cached?.data;
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.data)) return data.data;
+    return [];
+}
+
+async function storedCalendar(env, tour, now) {
+    const rows = [];
+    try {
+        const saved = await readTournaments(env, tour);
+        if (saved?.rows) rows.push(...saved.rows);
+    } catch { /* D1 miss */ }
+    const year = now.getUTCFullYear();
+    for (const y of [year - 1, year, year + 1]) {
+        try {
+            rows.push(...calendarRows(await cache.get(env, 'calendar-year', tour, String(y))));
+        } catch { /* cache miss */ }
+        try {
+            rows.push(...calendarRows(await cache.getStale(env, 'calendar-year', tour, String(y))));
+        } catch { /* no stale */ }
+    }
+    return rows;
+}
+
+export function weekTourEvents(items, now = new Date()) {
+    const seen = new Set();
+    const out = [];
+    const nowMs = now.getTime();
+    for (const item of items || []) {
+        const id = item?.id ?? item?.tournamentKey;
+        if (id == null || id === '' || seen.has(String(id))) continue;
+        if (!isTourEvent(item)) continue;
+        const bounds = eventBounds(item);
+        if (!bounds) continue;
+        if (nowMs < bounds.monitorFrom || nowMs > bounds.monitorUntil) continue;
+        seen.add(String(id));
+        out.push({
+            id: String(id),
+            name: item.name || item.tournamentName || '',
+            lastDay: bounds.lastDay,
+            finalDue: nowMs >= bounds.lastDay - 3 * DAY_MS,
+        });
+    }
+    return out;
+}
+
+function drawRefreshKey(tour, tournamentKey) {
+    return ['draw-refresh', tour, tournamentKey];
+}
+
+function drawInfoKey(tour, tournamentKey) {
+    return ['draw-info', tour, tournamentKey];
+}
+
+async function lastRefreshAt(env, tour, tournamentKey) {
+    try {
+        const mark = await cache.get(env, ...drawRefreshKey(tour, tournamentKey));
+        return mark?.data?.at || '';
+    } catch {
+        return '';
+    }
+}
+
+async function refreshedToday(env, tour, tournamentKey, now) {
+    try {
+        const mark = await cache.get(env, ...drawRefreshKey(tour, tournamentKey));
+        return mark?.data?.day === utcDay(now);
+    } catch {
+        return false;
+    }
+}
+
+async function markRefreshed(env, tour, tournamentKey, now) {
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day: utcDay(now), at: now.toISOString() },
+            ...drawRefreshKey(tour, tournamentKey),
+            { skipStale: true },
+        );
+    } catch { /* cron marker is best-effort */ }
+}
+
+async function cachedInfo(env, tour, tournamentKey) {
+    try {
+        const hit = await cache.get(env, ...drawInfoKey(tour, tournamentKey));
+        if (hit?.data?.name) return hit.data;
+    } catch { /* miss */ }
+    return null;
+}
+
+async function rememberInfo(env, tour, tournamentKey, info) {
+    if (!info?.name) return;
+    try {
+        await cache.set(env, INFO_TTL, info, ...drawInfoKey(tour, tournamentKey), { skipStale: true });
+    } catch { /* info cache is best-effort */ }
+}
+
+async function cachedRankMap(env, tour) {
+    const cached = await cache.get(env, 'standings2', tour);
+    let rows = Array.isArray(cached?.data) ? cached.data : [];
+    if (!rows.length) {
+        const stale = await cache.getStale(env, 'standings2', tour);
+        if (Array.isArray(stale?.data)) rows = stale.data;
+    }
+    return new Map(rows.map(r => [Number(r.playerKey), r.rank]));
+}
+
+export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndResults) {
+    let left = Math.max(0, Math.floor(Number(budgetLeft) || 0));
+    let used = 0;
+    const queue = [];
+    for (const tour of ['ATP', 'WTA']) {
+        const events = weekTourEvents(await storedCalendar(env, tour, now), now);
+        for (const event of events) {
+            const saved = await readDraw(env, tour, event.id);
+            const finalStored = !!(saved?.payload && drawFinalDone(saved.payload.rounds));
+            if (finalStored) continue;
+            queue.push({
+                tour,
+                ...event,
+                last: await lastRefreshAt(env, tour, event.id),
+                info: await cachedInfo(env, tour, event.id),
+            });
+        }
+    }
+    queue.sort((a, b) => Number(b.finalDue) - Number(a.finalDue)
+        || String(a.last).localeCompare(String(b.last))
+        || a.tour.localeCompare(b.tour));
+
+    const finalsPending = queue.some(event => event.finalDue);
+    const hour = now.getUTCHours();
+    const reserve = finalsPending && hour < 18 ? 2 : 0;
+
+    for (const event of queue) {
+        const cost = event.info ? 2 : 3;
+        if (left < cost) break;
+        const againToday = await refreshedToday(env, event.tour, event.id, now);
+        const repeatFinal = event.finalDue && againToday && hour >= 18;
+        if (!event.finalDue && left - cost < reserve) continue;
+        if (againToday && !repeatFinal) continue;
+
+        let resultsData;
+        let fixturesData;
+        let infoData = event.info ? { data: event.info } : null;
+        try {
+            resultsData = await rapidAPI.tournamentResults(env, event.tour, event.id);
+            used += 1;
+            left -= 1;
+            fixturesData = await rapidAPI.tournamentFixtures(env, event.tour, event.id);
+            used += 1;
+            left -= 1;
+            if (!event.info) {
+                const fetched = await Promise.resolve(rapidAPI.tournamentInfo(env, event.tour, event.id)).catch(() => null);
+                used += 1;
+                left -= 1;
+                const name = fetched?.data?.name || event.name;
+                infoData = { data: { name } };
+                if (fetched?.data?.name) await rememberInfo(env, event.tour, event.id, { name: fetched.data.name });
+            }
+        } catch {
+            used += 1;
+            left -= 1;
+            continue;
+        }
+
+        const completed = resultsData?.data?.singles || [];
+        const upcoming = fixturesData?.data || [];
+        if (!completed.length && !upcoming.length) {
+            await markRefreshed(env, event.tour, event.id, now);
+            continue;
+        }
+        const rankMap = await cachedRankMap(env, event.tour);
+        const payload = await buildDrawPayload(env, event.tour, event.id, {
+            resultsData,
+            fixturesData,
+            infoData: infoData || { data: { name: event.name } },
+            rankMap,
+        });
+        await storeBuiltDraw(env, event.tour, event.id, payload);
+        await markRefreshed(env, event.tour, event.id, now);
+        await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
+        await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
+    }
+    return { used, left };
+}
