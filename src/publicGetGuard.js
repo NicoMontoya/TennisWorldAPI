@@ -118,6 +118,14 @@ async function knownPlayer(env, tour, playerKey) {
         if (Array.isArray(log)) return true;
     } catch { /* stored copy only */ }
     try {
+        const past = await cache.get(env, 'player-past-matches-200', tour, playerKey);
+        if (Array.isArray(past?.data) && past.data.length) return true;
+    } catch { /* stored copy only */ }
+    try {
+        const stale = await cache.getStale(env, 'player-history-v1', tour, playerKey);
+        if (stale?.data?.seasons?.length) return true;
+    } catch { /* stored copy only */ }
+    try {
         const history = await env?.TENNIS_CACHE?.get(`tw:rank-history:v1:${tour}:${playerKey}`, { type: 'json' });
         if (Array.isArray(history) && history.length) return true;
     } catch { /* stored copy only */ }

@@ -1,5 +1,6 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
+import { matchesFromLog, readMatchLog } from './playerMatches.js';
 import { parseTour, rateLimit } from '../security.js';
 import {
     addSurfaceResult,
@@ -106,7 +107,17 @@ export async function handlePlayerHistory(request, env) {
     // write, and stored calendars are not read for that miss.
     let matches = [];
     let upstreamEmpty = false;
-    try {
+    if (env?.PUBLIC_READ) {
+        const cachedMatches = await cache.get(env, 'player-past-matches-200', tour, playerKey);
+        matches = Array.isArray(cachedMatches?.data)
+            ? cachedMatches.data
+            : matchesFromLog(playerKey, await readMatchLog(env, tour, playerKey));
+        if (!matches.length) {
+            const fallback = await staleHistoryFallback(env, tour, playerKey);
+            if (fallback) return fallback;
+            return { seasons: [], careerTitles: 0 };
+        }
+    } else try {
         const raw = await rapidAPI.playerPastMatches(env, tour, playerKey, 500);
         matches = raw?.data || [];
         if (!matches.length) upstreamEmpty = true;
@@ -127,7 +138,7 @@ export async function handlePlayerHistory(request, env) {
 
     const [surfaceCtx, titlesResult] = await Promise.allSettled([
         loadSurfaceContext(env, tour, playerKey),
-        rapidAPI.playerTitles(env, tour, playerKey),
+        env?.PUBLIC_READ ? Promise.resolve({ data: [] }) : rapidAPI.playerTitles(env, tour, playerKey),
     ]);
 
     const context   = surfaceCtx.status === 'fulfilled' ? surfaceCtx.value : { playerKey };
