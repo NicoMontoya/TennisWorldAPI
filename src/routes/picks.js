@@ -463,6 +463,7 @@ export async function handlePicksOpen(request, env) {
         return matches.filter(r => String(r.matchKey) === k && isTourSingles(r)).length === 1 ? loose : undefined;
     };
     const open = [];
+    const hiddenTours = new Set();
     for (const match of matches) {
         if (!isTourSingles(match)) continue;
         const [p1, p2] = playerKeys(match);
@@ -470,7 +471,10 @@ export async function handlePicksOpen(request, env) {
         const decision = plannedLock(match, nowMs);
         if (decision.kind === 'unknown' || decision.locked) continue;
         if (rowLocked(locks.get(matchId(tourOf(match), String(match.matchKey))), nowMs)) continue;
-        if (matchScheduleOld(match, nowMs)) continue;
+        if (matchScheduleOld(match, nowMs)) {
+            hiddenTours.add(tourOf(match));
+            continue;
+        }
         const pick = mineFor(match);
         open.push({
             matchKey: String(match.matchKey),
@@ -495,7 +499,12 @@ export async function handlePicksOpen(request, env) {
     open.sort((a, b) => (a.locksAtUtc || '').localeCompare(b.locksAtUtc || '')
         || a.tournamentName.localeCompare(b.tournamentName)
         || a.matchKey.localeCompare(b.matchKey));
-    return { matches: open, pausedTours: pausedToursOf(board, nowMs) };
+    const pausedTours = pausedToursOf(board, nowMs);
+    return {
+        matches: open,
+        pausedTours,
+        someHidden: [...hiddenTours].some(tour => !pausedTours.includes(tour)),
+    };
 }
 
 export async function handlePicksSave(request, env) {
@@ -529,15 +538,17 @@ export async function handlePicksSave(request, env) {
         }
         throw httpError("That match isn't open for picks.", 400);
     }
-    if (matchScheduleOld(match, nowMs)) {
-        throw httpError('Picks are paused until the schedule updates.', 503, 'schedule_old');
-    }
     const [p1, p2] = playerKeys(match);
     if (!p1 || !p2 || p1 === p2) throw httpError("That match isn't open for picks.", 400);
     if (playerKey !== p1 && playerKey !== p2) throw httpError('Pick one of the two players.', 400);
     const decision = plannedLock(match, nowMs);
     if (decision.kind === 'unknown') throw httpError("That match isn't open for picks.", 400);
     const tour = tourOf(match);
+    const earlyLocks = await readLockRowsForMatch(env, matchKey, tour);
+    const alreadyLocked = decision.locked || rowLocked(earlyLocks.get(matchId(tour, matchKey)), nowMs);
+    if (!alreadyLocked && matchScheduleOld(match, nowMs)) {
+        throw httpError('This match is paused while we update the schedule.', 503, 'schedule_old');
+    }
     const held = await readPick(env, user.email, matchKey);
     const heldTour = held ? (held.pick_tour || held.tour || '') : '';
     if (held && heldTour && heldTour !== tour) {

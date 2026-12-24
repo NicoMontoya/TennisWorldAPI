@@ -176,7 +176,7 @@ describe('permanent match lock', () => {
             .run(new Date(now - (7 * HOUR + 1 * MIN)).toISOString());
         const [status, body] = await post(cookie, { matchKey: 'm1', playerKey: '11' });
         expect(status).toBe(503);
-        expect(body).toMatchObject({ error: 'Picks are paused until the schedule updates.', code: 'schedule_old' });
+        expect(body).toMatchObject({ error: 'This match is paused while we update the schedule.', code: 'schedule_old' });
         expect(SCHEDULE_MAX_AGE_MS).toBe(7 * HOUR);
     });
 
@@ -387,28 +387,21 @@ describe('permanent match lock', () => {
         expect((await post(cookie, { matchKey: '1', playerKey: '10', tour: 'ATP' }))[0]).toBe(200);
     });
 
-    it('a full fixtures page requests the next page', async () => {
+    it('the schedule refresh asks for a stored tour event by id', async () => {
         at('2026-11-20T12:00:00Z');
+        await rememberFixtures(env, 'ATP', [fixture({
+            matchKey: '1010', tournamentKey: '101', tournamentName: 'Hong Kong Open',
+            startsAtUtc: '2026-11-21T18:00:00.000Z', date: '2026-11-21',
+        })]);
         const calls = [];
         globalThis.fetch = vi.fn(async (url) => {
-            const href = String(url);
-            calls.push(href);
-            const pageNo = Number(new URL(href).searchParams.get('pageNo') || '1');
-            const size = href.includes('/atp/') && pageNo === 1 ? 200 : 1;
-            const data = Array.from({ length: size }, (_, i) => ({
-                id: (href.includes('/wta/') ? 8000 : 1000) + pageNo * 300 + i,
-                date: '2026-11-25T18:00:00.000Z',
-                roundId: 4,
-                tournament: { id: 900, name: 'Nitto ATP Finals' },
-                player1: { id: 10, name: 'A' },
-                player2: { id: 11, name: 'B' },
-            }));
-            return new Response(JSON.stringify({ data, hasNextPage: size === 200 }), {
+            calls.push(String(url));
+            return new Response(JSON.stringify({ data: [], hasNextPage: false }), {
                 status: 200, headers: { 'Content-Type': 'application/json' },
             });
         });
         await refreshFixturesSchedule(env, ['ATP']);
-        expect(calls.some(url => url.includes('pageNo=2'))).toBe(true);
+        expect(calls.some(url => url.includes('/fixtures/tournament/101'))).toBe(true);
     });
 
     it('interleaved saves name a stored player and a reload shows the last stored pick', async () => {

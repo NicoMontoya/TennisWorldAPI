@@ -10,7 +10,7 @@ import {
     walkoverKindOf,
     withTrustedStart,
 } from '../transforms/fixturesFeed.js';
-import { dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } from '../transforms/fixtureTier.js';
+import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } from '../transforms/fixtureTier.js';
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
@@ -429,46 +429,71 @@ async function deliverFixtures(env, query, rows) {
     return next;
 }
 
-const REFRESH_PAGE_SIZE = 200;
-const REFRESH_DAYS = 14;
-const REFRESH_CALLS_PER_RUN = 4;
+export const REFRESH_CALLS = 4;
+export const REFRESH_CALLS_BUSY = 6;
+const REFRESH_AHEAD_DAYS = 2;
 
-function dayStamp(ms) {
-    return new Date(ms).toISOString().slice(0, 10);
-}
-
-async function pullOpenSchedule(env, tour, nowMs, budget) {
-    const dateStart = dayStamp(nowMs);
-    const dateStop = dayStamp(nowMs + REFRESH_DAYS * 24 * 60 * 60 * 1000);
-    const parts = [];
-    for (let pageNo = 1; budget.left > 0; pageNo++) {
-        budget.left -= 1;
-        budget.used += 1;
-        const json = await rapidAPI.fixturesFeed(env, tour, {
-            dateStart, dateStop, pageNo, pageSize: REFRESH_PAGE_SIZE,
-        });
-        const page = Array.isArray(json?.data) ? json.data : [];
-        parts.push(...normalizeFixturesFeed({ data: page }, { tour }));
-        if (!page.length || page.length < REFRESH_PAGE_SIZE || json?.hasNextPage === false) break;
+async function eventsToRefresh(env, tour, now) {
+    const nowMs = now.getTime();
+    const items = await storedCalendarItems(env, tour, now);
+    const events = new Map(activeTourEvents(items, now, REFRESH_AHEAD_DAYS)
+        .map(event => [event.id, { ...event, tour, nextMs: Infinity }]));
+    let saved = null;
+    try { saved = await readFixtures(env, { tour }); } catch { saved = null; }
+    for (const row of saved?.rows || []) {
+        const id = String(row?.tournamentKey || '');
+        const at = Date.parse(row?.startsAtUtc || '');
+        if (!/^\d{1,20}$/.test(id) || !isTourRow(row) || !Number.isFinite(at)) continue;
+        if (at < nowMs || at > nowMs + (REFRESH_AHEAD_DAYS + 1) * 86_400_000) continue;
+        const event = events.get(id) || { id, name: row.tournamentName || '', tour, startMs: at, nextMs: Infinity };
+        event.nextMs = Math.min(event.nextMs, at);
+        events.set(id, event);
     }
-    return orderFixturesByTier(dedupeFixtures(parts));
+    return { events: [...events.values()], hasCalendar: items.length > 0 };
 }
 
-export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA']) {
+export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now = new Date(picksNow())) {
+    const found = {};
+    for (const tour of tours) found[tour] = await eventsToRefresh(env, tour, now);
+    const nowMs = now.getTime();
+    const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
+        : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
+    const live = tours.flatMap(tour => found[tour].events).sort((a, b) => order(a) - order(b));
+    const blind = tours.filter(tour => !found[tour].hasCalendar && !found[tour].events.length);
+    const running = live.filter(event => event.startMs <= nowMs
+        && (Number.isFinite(event.nextMs) || nowMs - event.startMs < 7 * 86_400_000));
+    const max = running.length + blind.length > REFRESH_CALLS ? REFRESH_CALLS_BUSY : REFRESH_CALLS;
+    const jobs = [
+        ...blind.map(tour => ({ tour, general: true })),
+        ...live,
+        ...tours.filter(tour => !blind.includes(tour)).map(tour => ({ tour, general: true })),
+    ].slice(0, max);
+
     const results = [];
-    const budget = { left: REFRESH_CALLS_PER_RUN, used: 0 };
-    const nowMs = picksNow();
-    for (const tour of tours) {
-        const cacheKey = ['fixtures5', tour, 'all', '', ''];
+    const rows = Object.fromEntries(tours.map(tour => [tour, []]));
+    const general = new Set();
+    for (const job of jobs) {
+        const label = `fixtures:${job.tour}:${job.general ? 'page' : job.id}`;
         try {
-            const data = await pullOpenSchedule(env, tour, nowMs, budget);
-            const live = data.filter(row => row?.matchKey);
-            if (!live.length) { results.push(`fixtures:${tour}:empty`); continue; }
-            try { await rememberFixtures(env, tour, live); } catch { /* last-good is best-effort */ }
-            try { await cache.set(env, TTL.fixtures, live, ...cacheKey); } catch { /* cache is fail-soft */ }
-            results.push(`fixtures:${tour}:ok:${live.length}`);
+            const part = job.general
+                ? normalizeFixturesFeed({ data: (await rapidAPI.fixturesFeed(env, job.tour, { pageNo: 1, pageSize: PAGE_SIZE }))?.data || [] }, { tour: job.tour })
+                : normalizeFixturesFeed(await rapidAPI.tournamentFixtures(env, job.tour, job.id), {
+                    tour: job.tour, tournamentKey: job.id, tournamentName: job.name,
+                });
+            const good = orderFixturesByTier(part).filter(row => row?.matchKey);
+            if (job.general) general.add(job.tour);
+            rows[job.tour].push(...good);
+            results.push(`${label}:ok:${good.length}`);
         } catch (e) {
-            results.push(`fixtures:${tour}:err:${e.message}`);
+            results.push(`${label}:err:${e.message}`);
+        }
+    }
+    for (const tour of tours) {
+        const fresh = orderFixturesByTier(dedupeFixtures(rows[tour]));
+        if (!fresh.length) continue;
+        try { await rememberFixtures(env, tour, fresh); } catch { /* last-good is best-effort */ }
+        if (general.has(tour)) {
+            try { await cache.set(env, TTL.fixtures, fresh, 'fixtures5', tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
         }
     }
     return results;
