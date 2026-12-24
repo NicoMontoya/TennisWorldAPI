@@ -349,7 +349,7 @@ describe('GET /api/matchup', () => {
         expect(miss.ok).toBe(true);
         expect(miss.data.players.map(player => player.id)).toEqual(['100', '200']);
         expect(seen.sql.length).toBeLessThanOrEqual(5);
-        expect(seen.kv.length).toBeLessThanOrEqual(4);
+        expect(seen.kv.length).toBeLessThanOrEqual(8);
         expect(fetchCalls).toEqual([]);
         expect(pastSpy).not.toHaveBeenCalled();
 
@@ -367,8 +367,8 @@ describe('GET /api/matchup', () => {
         expect(second.headers.get('Cache-Control')).toBe('public, max-age=300, s-maxage=172800');
         const edgeUrls = [...caches.default._store.keys()].map(String);
         expect(edgeUrls.some(url => url.includes(MATCHUP_CACHE_VERSION))).toBe(true);
-        expect(edgeUrls.some(url => url.includes('matchup-v1') || url.includes('matchup-v2'))).toBe(false);
-        expect(MATCHUP_CACHE_VERSION).toBe('matchup-v3');
+        expect(edgeUrls.some(url => url.includes('matchup-v1') || url.includes('matchup-v2') || url.includes('matchup-v3'))).toBe(false);
+        expect(MATCHUP_CACHE_VERSION).toBe('matchup-v5');
     });
 
     it('does not store an empty 0-0 pair', async () => {
@@ -382,6 +382,7 @@ describe('GET /api/matchup', () => {
         expect(res.status).toBe(200);
         expect(body.data.meetings).toEqual([]);
         expect(body.data.record).toMatchObject({ a: 0, b: 0 });
+        expect(body.data.history).toEqual({ stored: false });
         expect(res.headers.get('Cache-Control')).toBe('no-store');
         const edgeUrls = [...caches.default._store.keys()].map(String);
         expect(edgeUrls.some(url => url.includes('matchup-v'))).toBe(false);
@@ -749,6 +750,555 @@ describe('GET /api/matchup', () => {
         expect(text).not.toContain('200');
         expect(fetchCalls).toEqual([]);
         expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('fills Sinner–Alcaraz from one match log, either player order, with no upstream calls', async () => {
+        const log = JSON.parse(readFileSync(
+            new URL('../fixtures/matchup/sinner-alcaraz-log.json', import.meta.url),
+            'utf8',
+        ));
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify(log));
+        // Same numeric ids on the other tour must not enter this ATP pair.
+        await env.TENNIS_CACHE.put('tw:matches:v1:WTA:47275', JSON.stringify([{
+            matchKey: 'wta-should-not-mix',
+            date: '2024-01-01',
+            tournamentName: 'Other Tour',
+            surface: 'hard',
+            round: 'F',
+            opponentKey: '68074',
+            opponentName: 'Someone Else',
+            won: true,
+            score: '6-0 6-0',
+        }]));
+
+        for (const path of ['/api/matchup?a=47275&b=68074', '/api/matchup?a=68074&b=47275']) {
+            const res = await worker.fetch(get(path), env);
+            const data = (await res.json()).data;
+            expect(res.status, path).toBe(200);
+            expect(data.players.map(player => player.id), path).toEqual(['47275', '68074']);
+            expect(data.record, path).toMatchObject({
+                a: 7,
+                b: 10,
+                bySurface: {
+                    hard: { a: 3, b: 7 },
+                    grass: { a: 2, b: 0 },
+                    clay: { a: 2, b: 3 },
+                },
+            });
+            expect(data.meetings, path).toHaveLength(17);
+            expect(data.meetings.some(meeting => meeting.event === 'Other Tour'), path).toBe(false);
+            expect(data.meetings.every(meeting => meeting.dateKind === 'eventStart'), path).toBe(true);
+            expect(data.meetings.every(meeting => meeting.hasStats === false), path).toBe(true);
+            const wimbledon = data.meetings.find(meeting => meeting.date === '2022-06-27');
+            expect(wimbledon.score, path).toBe('6-1 6-4 6-7(8) 6-3');
+            const retirement = data.meetings.find(meeting => meeting.event === 'Cincinnati Masters');
+            expect(retirement.score, path).toBe('5-0 RET');
+            expect(data.lastMeeting, path).toMatchObject({
+                event: 'Monte Carlo Masters',
+                date: '2026-04-05',
+                dateKind: 'eventStart',
+            });
+            expect(data.recordThrough, path).toEqual({
+                event: 'Monte Carlo Masters',
+                year: 2026,
+                dateKind: 'eventStart',
+            });
+            expect(data.history, path).toEqual({ stored: true });
+            expect(data.source, path).toMatchObject({
+                matchLog: true,
+                name: 'Jeff Sackmann / Tennis Abstract',
+                license: 'CC BY-NC-SA 4.0',
+                licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
+            });
+            for (const block of Object.values(data.stats)) {
+                expect(block.n, path).toBe(0);
+                expect(block.a.pointsWonPct, path).toBeNull();
+                expect(block.b.pointsWonPct, path).toBeNull();
+            }
+            expect(res.headers.get('Cache-Control'), path).toBe(MATCHUP_HTTP_CACHE);
+        }
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('reads the other player log when only one log is stored, and does not double-count a D1 row', async () => {
+        const log = JSON.parse(readFileSync(
+            new URL('../fixtures/matchup/sinner-alcaraz-log.json', import.meta.url),
+            'utf8',
+        ));
+        const flipped = log.map(row => ({
+            ...row,
+            opponentKey: '47275',
+            opponentName: 'Jannik Sinner',
+            won: !row.won,
+        }));
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:68074', JSON.stringify(flipped));
+        const onlyB = await worker.fetch(get('/api/matchup?a=47275&b=68074'), env);
+        const fromB = (await onlyB.json()).data;
+        expect(fromB.record).toMatchObject({ a: 7, b: 10 });
+        expect(fromB.meetings).toHaveLength(17);
+
+        const imported = await worker.fetch(post('/api/admin/import-matchup', {
+            kind: 'matches',
+            matches: [matchBody({
+                matchKey: '2026-0410-373',
+                playerA: '47275',
+                playerB: '68074',
+                winnerId: '47275',
+                date: '2026-04-05',
+                event: 'Monte Carlo Masters',
+                surface: 'Clay',
+                round: 'F',
+                score: '7-6(5) 6-3',
+            })],
+        }), env);
+        expect(imported.status).toBe(200);
+        const overlap = await worker.fetch(get('/api/matchup?a=68074&b=47275'), env);
+        const data = (await overlap.json()).data;
+        expect(data.meetings).toHaveLength(17);
+        expect(data.record).toMatchObject({ a: 7, b: 10 });
+        expect(data.meetings.filter(meeting => meeting.event === 'Monte Carlo Masters')).toHaveLength(1);
+        expect(data.stats['career-all'].n).toBe(1);
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('keeps a walkover and a retirement, and reports no stored history when both sources are empty', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Listed One', rank: 5 },
+            { id: '200', name: 'Listed Two', rank: 8 },
+            { id: '300', name: 'Listed Three', rank: 9 },
+            { id: '400', name: 'Listed Four', rank: 10 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:100', JSON.stringify([
+            {
+                matchKey: 'wo-1',
+                date: '2024-05-01',
+                tournamentName: 'Madrid',
+                surface: 'clay',
+                round: 'QF',
+                opponentKey: '200',
+                won: true,
+                score: 'W/O',
+            },
+            {
+                matchKey: 'ret-1',
+                date: '2024-06-01',
+                tournamentName: 'Halle',
+                surface: 'grass',
+                round: 'F',
+                opponentKey: '200',
+                won: false,
+                score: '5-0 RET',
+            },
+            {
+                matchKey: 'qual-1',
+                date: '2024-06-20',
+                tournamentName: 'Wimbledon',
+                surface: 'grass',
+                round: 'Q2',
+                opponentKey: '200',
+                won: true,
+                score: '6-4 6-2',
+            },
+        ]));
+        const played = await worker.fetch(get('/api/matchup?a=200&b=100'), env);
+        const data = (await played.json()).data;
+        expect(data.meetings).toHaveLength(2);
+        expect(data.record).toMatchObject({ a: 0, b: 1 });
+        expect(data.meetings.map(meeting => meeting.score).sort()).toEqual(['5-0 RET', 'W/O']);
+        expect(data.meetings.find(meeting => meeting.score === 'W/O')).toMatchObject({ walkover: true, counted: false });
+        expect(data.lastMeeting.score).toBe('5-0 RET');
+        expect(data.meetings.some(meeting => meeting.round === 'Q2')).toBe(false);
+
+        const empty = await worker.fetch(get('/api/matchup?a=300&b=400'), env);
+        const none = (await empty.json()).data;
+        expect(none.record).toMatchObject({ a: 0, b: 0 });
+        expect(none.meetings).toEqual([]);
+        expect(none.history).toEqual({ stored: false });
+        expect(none.source.matchLog).toBe(false);
+        expect(empty.headers.get('Cache-Control')).toBe('no-store');
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('counts a log row and a feed row once when the dates and keys differ', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([{
+            matchKey: '2026-0410-373',
+            date: '2026-04-05',
+            tournamentName: 'Monte Carlo Masters',
+            surface: 'clay',
+            round: 'Final',
+            opponentKey: '68074',
+            opponentName: 'Carlos Alcaraz',
+            won: true,
+            score: '7-6(5) 6-3',
+        }]));
+        await seedH2H(env, '47275', '68074', [{
+            matchKey: 'feed-monte-carlo-final',
+            date: '2026-04-11',
+            tournamentName: 'Monte Carlo Masters',
+            surface: 'Clay',
+            round: 'Final',
+            winner: 'First Player',
+            player1Key: '47275',
+            player2Key: '68074',
+            finalResult: '7-6(5) 6-3',
+            setScores: [{ p1: 7, p2: 6, tiebreak: { p1: 7, p2: 5 } }, { p1: 6, p2: 3 }],
+        }]);
+        const res = await worker.fetch(get('/api/matchup?a=68074&b=47275'), env);
+        const data = (await res.json()).data;
+        expect(res.status).toBe(200);
+        expect(data.meetings).toHaveLength(1);
+        expect(data.record).toMatchObject({ a: 1, b: 0 });
+        expect(data.meetings[0]).toMatchObject({
+            event: 'Monte Carlo Masters',
+            date: '2026-04-05',
+            dateKind: 'eventStart',
+            score: '7-6(5) 6-3',
+        });
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('keeps two close meetings in different events as two, including a walkover', async () => {
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([
+            {
+                matchKey: '2026-0410-373',
+                date: '2026-04-05',
+                tournamentName: 'Monte Carlo Masters',
+                surface: 'clay',
+                round: 'Final',
+                opponentKey: '68074',
+                won: true,
+                score: '7-6(5) 6-3',
+            },
+            {
+                matchKey: '2026-0420-100',
+                date: '2026-04-13',
+                tournamentName: 'Barcelona',
+                surface: 'clay',
+                round: 'Final',
+                opponentKey: '68074',
+                won: false,
+                score: 'W/O',
+            },
+        ]));
+        await seedH2H(env, '68074', '47275', [
+            {
+                matchKey: 'feed-monte-carlo-final',
+                date: '2026-04-11',
+                tournamentName: 'Monte Carlo Masters',
+                surface: 'Clay',
+                round: 'Final',
+                winner: 'Second Player',
+                player1Key: '68074',
+                player2Key: '47275',
+                finalResult: '7-6(5) 6-3',
+                setScores: [{ p1: 6, p2: 7, tiebreak: { p1: 5, p2: 7 } }, { p1: 3, p2: 6 }],
+            },
+            {
+                matchKey: 'feed-barcelona-final',
+                date: '2026-04-19',
+                tournamentName: 'Barcelona',
+                surface: 'Clay',
+                round: 'Final',
+                winner: 'First Player',
+                player1Key: '68074',
+                player2Key: '47275',
+                finalResult: 'W/O',
+                setScores: [],
+            },
+        ]);
+        const res = await worker.fetch(get('/api/matchup?a=47275&b=68074'), env);
+        const data = (await res.json()).data;
+        expect(data.meetings).toHaveLength(2);
+        expect(data.meetings.map(meeting => meeting.event).sort()).toEqual(['Barcelona', 'Monte Carlo Masters']);
+        const barcelona = data.meetings.find(meeting => meeting.event === 'Barcelona');
+        expect(barcelona).toMatchObject({ score: 'W/O', walkover: true, counted: false });
+        expect(data.record).toMatchObject({ a: 1, b: 0 });
+        expect(data.record.bySurface.clay).toEqual({ a: 1, b: 0 });
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('counts renamed events once, and keeps back-to-back weeks and a round robin plus final as two', async () => {
+        const pairs = [
+            ['Roland Garros', 'Roland Garros - Paris'],
+            ['Roland Garros', 'French Open'],
+            ['Rome Masters', "Internazionali BNL d'Italia - Rome"],
+        ];
+        for (const [index, [logName, feedName]] of pairs.entries()) {
+            const env = mockEnv();
+            const left = String(51001 + index * 2);
+            const right = String(51002 + index * 2);
+            await seedRoster(env, [
+                { id: left, name: 'Jannik Sinner', rank: 2 },
+                { id: right, name: 'Carlos Alcaraz', rank: 3 },
+            ]);
+            await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${left}`, JSON.stringify([{
+                matchKey: `log-${index}`,
+                date: '2025-05-26',
+                tournamentName: logName,
+                surface: 'clay',
+                round: 'F',
+                opponentKey: right,
+                won: false,
+                score: '4-6 6-7(4) 6-4 7-6(3) 7-6(2)',
+            }]));
+            await seedH2H(env, right, left, [{
+                matchKey: `feed-${index}`,
+                date: '2025-06-08',
+                tournamentName: feedName,
+                surface: 'Clay',
+                round: 'Final',
+                winner: 'First Player',
+                player1Key: right,
+                player2Key: left,
+                finalResult: '6-4 7-6 4-6 6-7 6-7',
+                setScores: [
+                    { p1: 6, p2: 4 },
+                    { p1: 7, p2: 6, tiebreak: { p1: 7, p2: 4 } },
+                    { p1: 4, p2: 6 },
+                    { p1: 6, p2: 7, tiebreak: { p1: 3, p2: 7 } },
+                    { p1: 6, p2: 7, tiebreak: { p1: 2, p2: 7 } },
+                ],
+            }]);
+            const data = (await (await worker.fetch(get(`/api/matchup?a=${left}&b=${right}`), env)).json()).data;
+            expect(data.meetings, `${logName} / ${feedName}`).toHaveLength(1);
+            expect(data.meetings[0].event, `${logName} / ${feedName}`).toBe(logName);
+        }
+
+        const weeks = mockEnv();
+        await seedRoster(weeks, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await weeks.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([
+            {
+                matchKey: 'week-1',
+                date: '2026-04-06',
+                tournamentName: 'Estoril',
+                surface: 'clay',
+                round: 'F',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'week-2',
+                date: '2026-04-13',
+                tournamentName: 'Munich',
+                surface: 'clay',
+                round: 'F',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+        ]));
+        const weekData = (await (await worker.fetch(get('/api/matchup?a=47275&b=68074'), weeks)).json()).data;
+        expect(weekData.meetings).toHaveLength(2);
+
+        const finals = mockEnv();
+        await seedRoster(finals, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await finals.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([
+            {
+                matchKey: 'rr-1',
+                date: '2025-11-09',
+                tournamentName: 'Tour Finals',
+                surface: 'hard',
+                round: 'RR',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'final-1',
+                date: '2025-11-09',
+                tournamentName: 'Tour Finals',
+                surface: 'hard',
+                round: 'F',
+                opponentKey: '68074',
+                won: false,
+                score: '6-3 6-3',
+            },
+        ]));
+        const finalData = (await (await worker.fetch(get('/api/matchup?a=47275&b=68074'), finals)).json()).data;
+        expect(finalData.meetings).toHaveLength(2);
+        expect(finalData.record.a + finalData.record.b).toBe(2);
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('joins Sunday-start finals seven days later, and the other listed event dates', async () => {
+        const cases = [
+            ['Tour Finals', '2025-11-09', '2025-11-16', 'hard', 'F'],
+            ['Monte Carlo Masters', '2026-04-05', '2026-04-12', 'clay', 'F'],
+            ['Beijing', '2024-09-26', '2024-10-02', 'hard', 'F'],
+            ['Beijing', '2023-09-27', '2023-10-03', 'hard', 'SF'],
+            ['Rome Masters', '2025-05-07', '2025-05-18', 'clay', 'F'],
+            ['Cincinnati Masters', '2025-08-07', '2025-08-18', 'hard', 'F'],
+            ['Us Open', '2025-08-25', '2025-09-07', 'hard', 'F'],
+        ];
+        for (const [index, [event, start, played, surface, round]] of cases.entries()) {
+            const env = mockEnv();
+            const left = String(52001 + index * 2);
+            const right = String(52002 + index * 2);
+            await seedRoster(env, [
+                { id: left, name: 'Jannik Sinner', rank: 2 },
+                { id: right, name: 'Carlos Alcaraz', rank: 3 },
+            ]);
+            await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${left}`, JSON.stringify([{
+                matchKey: `log-${index}`,
+                date: start,
+                tournamentName: event,
+                surface,
+                round,
+                opponentKey: right,
+                won: true,
+                score: '6-4 6-3',
+            }]));
+            await seedH2H(env, left, right, [{
+                matchKey: `feed-${index}`,
+                date: played,
+                tournamentName: event,
+                surface,
+                round,
+                winner: 'First Player',
+                player1Key: left,
+                player2Key: right,
+                finalResult: '6-4 6-3',
+                setScores: [{ p1: 6, p2: 4 }, { p1: 6, p2: 3 }],
+            }]);
+            const data = (await (await worker.fetch(get(`/api/matchup?a=${left}&b=${right}`), env)).json()).data;
+            expect(data.meetings, event).toHaveLength(1);
+            expect(data.record, event).toMatchObject({ a: 1, b: 0 });
+        }
+    });
+
+    it('leaves walkovers out of the record and keeps retirements', async () => {
+        const pairs = [
+            { a: '5992', b: '6001', aWins: 27, bWins: 23, walkoverWinner: 'a' },
+            { a: '6002', b: '6001', aWins: 24, bWins: 16, walkoverWinner: 'b' },
+            { a: '6101', b: '6102', aWins: 19, bWins: 12, walkoverWinner: 'a' },
+            { a: '47275', b: '68074', aWins: 7, bWins: 10, walkoverWinner: null },
+        ];
+        for (const pair of pairs) {
+            const env = mockEnv();
+            await seedRoster(env, [
+                { id: pair.a, name: 'Player A', rank: 1 },
+                { id: pair.b, name: 'Player B', rank: 2 },
+            ]);
+            const rows = [];
+            for (let i = 0; i < pair.aWins; i++) {
+                rows.push({
+                    matchKey: `${pair.a}-w-${i}`,
+                    date: new Date(Date.UTC(2005, 0, 1 + i * 10)).toISOString().slice(0, 10),
+                    tournamentName: `Event A ${i}`,
+                    surface: 'hard',
+                    round: 'F',
+                    opponentKey: pair.b,
+                    won: true,
+                    score: '6-4 6-4',
+                });
+            }
+            for (let i = 0; i < pair.bWins; i++) {
+                rows.push({
+                    matchKey: `${pair.b}-w-${i}`,
+                    date: new Date(Date.UTC(2010, 0, 1 + i * 10)).toISOString().slice(0, 10),
+                    tournamentName: `Event B ${i}`,
+                    surface: 'clay',
+                    round: 'SF',
+                    opponentKey: pair.b,
+                    won: false,
+                    score: i === 0 && pair.a === '47275' ? '5-0 RET' : '6-3 6-3',
+                });
+            }
+            if (pair.walkoverWinner) {
+                rows.push({
+                    matchKey: `${pair.a}-wo`,
+                    date: '2020-03-01',
+                    tournamentName: 'Walkover Event',
+                    surface: 'hard',
+                    round: 'F',
+                    opponentKey: pair.b,
+                    won: pair.walkoverWinner === 'a',
+                    score: pair.a === '6002' ? ' W/O' : (pair.a === '6101' ? 'Walkover' : 'W/O'),
+                });
+            }
+            await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${pair.a}`, JSON.stringify(rows));
+            const data = (await (await worker.fetch(get(`/api/matchup?a=${pair.a}&b=${pair.b}`), env)).json()).data;
+            const [lo] = [pair.a, pair.b].sort((x, y) => Number(x) - Number(y));
+            const aIsLo = lo === pair.a;
+            expect(data.record.a, pair.a).toBe(aIsLo ? pair.aWins : pair.bWins);
+            expect(data.record.b, pair.a).toBe(aIsLo ? pair.bWins : pair.aWins);
+            if (pair.walkoverWinner) {
+                const walkover = data.meetings.find(meeting => meeting.walkover);
+                expect(walkover.counted).toBe(false);
+                expect(data.meetings).toHaveLength(pair.aWins + pair.bWins + 1);
+            }
+            if (pair.a === '47275') {
+                expect(data.meetings.some(meeting => meeting.score === '5-0 RET')).toBe(true);
+                expect(data.record.a + data.record.b).toBe(17);
+            }
+        }
+
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: '100', name: 'Listed One', rank: 5 },
+            { id: '200', name: 'Listed Two', rank: 8 },
+        ]);
+        await env.TENNIS_CACHE.put('tw:matches:v1:ATP:100', JSON.stringify([{
+            matchKey: 'wo-log',
+            date: '2024-05-01',
+            tournamentName: 'Madrid',
+            surface: 'clay',
+            round: 'QF',
+            opponentKey: '200',
+            won: true,
+            score: 'W/O',
+        }]));
+        await seedH2H(env, '100', '200', [{
+            matchKey: 'wo-feed',
+            date: '2024-05-04',
+            tournamentName: 'Madrid',
+            surface: 'Clay',
+            round: 'Quarterfinal',
+            winner: 'First Player',
+            player1Key: '100',
+            player2Key: '200',
+            finalResult: '6-4 6-4',
+            setScores: [{ p1: 6, p2: 4 }, { p1: 6, p2: 4 }],
+        }]);
+        const merged = (await (await worker.fetch(get('/api/matchup?a=100&b=200'), env)).json()).data;
+        expect(merged.meetings).toHaveLength(1);
+        expect(merged.meetings[0]).toMatchObject({ walkover: true, counted: false });
+        expect(merged.record).toMatchObject({ a: 0, b: 0 });
+        expect(fetchCalls).toEqual([]);
     });
 });
 

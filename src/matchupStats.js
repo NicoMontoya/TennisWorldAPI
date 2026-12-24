@@ -398,6 +398,34 @@ export function scoreWinnerFirst(match, p1Won) {
     return cleanText(match?.finalResult, 80);
 }
 
+// Sackmann match-log dates are the tournament start, not the day played.
+// The score stays the stored winner-first string, including RET and W/O.
+// Qualifying rounds are not meetings.
+export function meetingFromLog(rec, ownerId, opponentId) {
+    if (!rec || typeof rec !== 'object') return null;
+    if (String(rec.opponentKey || '') !== String(opponentId)) return null;
+    const round = shortenRound(rec.round);
+    if (/^Q\d/i.test(round)) return null;
+    const date = String(rec.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const winnerId = rec.won ? String(ownerId) : String(opponentId);
+    if (winnerId !== String(ownerId) && winnerId !== String(opponentId)) return null;
+    const matchKey = cleanText(rec.matchKey, 120);
+    return {
+        date,
+        dateKind: 'eventStart',
+        event: cleanText(rec.tournamentName, 200),
+        surface: normMatchupSurface(rec.surface),
+        round,
+        score: cleanText(rec.score, 80),
+        winnerId,
+        hasStats: false,
+        level: 'tour',
+        matchKey: matchKey || '',
+        fromLog: true,
+    };
+}
+
 export function meetingFromH2H(match) {
     const p1 = String(match?.player1Key || '');
     const p2 = String(match?.player2Key || '');
@@ -417,7 +445,168 @@ export function meetingFromH2H(match) {
         // Live-feed and stored H2H rows are tour results. Challenger level
         // comes only from imported Sackmann challenger rows.
         level: 'tour',
+        matchKey: cleanText(match?.matchKey, 120),
     };
+}
+
+const SLAM_NAMES = [
+    'australian open', 'roland garros', 'french open', 'wimbledon', 'us open',
+];
+const TWO_WEEK_EVENTS = [
+    'indian wells', 'miami', 'madrid', 'rome',
+    'canada', 'canadian open', 'montreal', 'toronto',
+    'cincinnati', 'shanghai',
+];
+
+function normalizedEvent(name) {
+    return String(name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+function nameHasToken(normalized, token) {
+    return normalized === token
+        || normalized.startsWith(`${token} `)
+        || normalized.endsWith(` ${token}`)
+        || normalized.includes(` ${token} `);
+}
+
+// Days after the tournament start that still belong to that event.
+// A one-week event uses 6 days, or 8 when both rows have a round and a
+// score and both agree. A Sunday start and the following Sunday final
+// are 7 days apart.
+function eventSpanDays(name, year, allowEight) {
+    const n = normalizedEvent(name);
+    const y = Number(year) || 0;
+    if (SLAM_NAMES.some(token => nameHasToken(n, token))) return 14;
+    if (TWO_WEEK_EVENTS.some(token => nameHasToken(n, token))) {
+        if ((nameHasToken(n, 'madrid') || nameHasToken(n, 'rome')) && y > 0 && y < 2009) {
+            return allowEight ? 8 : 6;
+        }
+        return 14;
+    }
+    return allowEight ? 8 : 6;
+}
+
+function dayGap(left, right) {
+    const a = Date.parse(`${left}T00:00:00Z`);
+    const b = Date.parse(`${right}T00:00:00Z`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+    return Math.round(Math.abs(a - b) / 86400000);
+}
+
+function setGames(score) {
+    const text = String(score || '')
+        .toUpperCase()
+        .replace(/\bRET\b|\bDEF\b/g, ' ')
+        .replace(/\(\d+\)/g, '');
+    const sets = [];
+    for (const part of text.split(/[\s,]+/).filter(Boolean)) {
+        const match = part.match(/^(\d+)-(\d+)$/);
+        if (match) sets.push([Number(match[1]), Number(match[2])]);
+    }
+    return sets;
+}
+
+export function isWalkoverScore(score) {
+    return /w\s*\/\s*o|walkover/i.test(String(score || ''));
+}
+
+// Games only. Tiebreak digits are ignored, and either player order matches.
+export function scoresAgree(left, right) {
+    if (isWalkoverScore(left) || isWalkoverScore(right)) {
+        return isWalkoverScore(left) && isWalkoverScore(right);
+    }
+    const a = setGames(left);
+    const b = setGames(right);
+    if (!a.length || !b.length || a.length !== b.length) return false;
+    const same = a.every((set, i) => set[0] === b[i][0] && set[1] === b[i][1]);
+    const flipped = a.every((set, i) => set[0] === b[i][1] && set[1] === b[i][0]);
+    return same || flipped;
+}
+
+function roundAndScoreAgree(left, right) {
+    const leftRound = shortenRound(left.round);
+    const rightRound = shortenRound(right.round);
+    const leftScore = String(left.score || '').trim();
+    const rightScore = String(right.score || '').trim();
+    if (!leftRound || !rightRound || leftRound !== rightRound) return false;
+    if (!leftScore || !rightScore) return false;
+    if (isWalkoverScore(leftScore) || isWalkoverScore(rightScore)) return true;
+    return scoresAgree(leftScore, rightScore);
+}
+
+function datesFitOneEvent(left, right) {
+    if (!left?.date || !right?.date) return false;
+    const year = Number(String(left.date).slice(0, 4));
+    // Eight days is for a tournament start paired with the day played.
+    // Two tournament starts a week apart stay separate meetings.
+    const startAndPlayed = (left.dateKind === 'eventStart') !== (right.dateKind === 'eventStart');
+    const allowEight = startAndPlayed && roundAndScoreAgree(left, right);
+    const span = Math.max(
+        eventSpanDays(left.event, year, allowEight),
+        eventSpanDays(right.event, year, allowEight),
+    );
+    return dayGap(left.date, right.date) <= span;
+}
+
+// One match when the dates fit one event, the round agrees if both rows have
+// one, and the score agrees if both rows have one. The event name can widen
+// the date window. It is not required to match.
+export function sameMeeting(left, right) {
+    if (!left || !right) return false;
+    if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
+    if (left.winnerId && right.winnerId && left.winnerId !== right.winnerId) return false;
+    if (!datesFitOneEvent(left, right)) return false;
+    const leftRound = shortenRound(left.round);
+    const rightRound = shortenRound(right.round);
+    if (leftRound && rightRound && leftRound !== rightRound) return false;
+    const leftScore = String(left.score || '').trim();
+    const rightScore = String(right.score || '').trim();
+    // A walkover copy and a scored copy of the same match still merge.
+    if (leftScore && rightScore && !isWalkoverScore(leftScore) && !isWalkoverScore(rightScore)
+        && !scoresAgree(leftScore, rightScore)) return false;
+    return true;
+}
+
+function markWalkover(meeting) {
+    if (!meeting || !isWalkoverScore(meeting.score)) return meeting;
+    meeting.walkover = true;
+    meeting.counted = false;
+    return meeting;
+}
+
+export function countedMeetings(meetings) {
+    return (meetings || []).filter(meeting => meeting && !isWalkoverScore(meeting.score) && meeting.walkover !== true);
+}
+
+// Keep the earlier row when two rows are the same match, or when the pair
+// cannot be separated. Callers pass log rows before feed rows.
+export function appendDistinctMeetings(preferred, extra) {
+    const out = [...(preferred || [])];
+    for (const meeting of extra || []) {
+        if (!meeting) continue;
+        const hit = out.find(existing => sameMeeting(existing, meeting));
+        if (hit) {
+            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+                hit.walkover = true;
+                hit.counted = false;
+                if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;
+            }
+            continue;
+        }
+        out.push(markWalkover({ ...meeting }));
+    }
+    return out;
+}
+
+// D1 rows win a collision so a stored stat line is not replaced by a log
+// row for the same match. Log rows only fill meetings D1 does not have.
+export function mergeLogMeetings(stored, logMeetings) {
+    return appendDistinctMeetings(stored, logMeetings);
 }
 
 export function mergeMeetings(primary, extra) {
@@ -426,12 +615,21 @@ export function mergeMeetings(primary, extra) {
     const out = [];
     const add = (meeting) => {
         if (!meeting?.date || !meeting.winnerId) return;
+        const hit = out.find(existing => sameMeeting(existing, meeting));
+        if (hit) {
+            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+                hit.walkover = true;
+                hit.counted = false;
+                if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;
+            }
+            return;
+        }
         const key = `${meeting.date}|${normPlayerName(meeting.event)}|${normPlayerName(meeting.round)}`;
         const looseKey = `${meeting.date}|${meeting.winnerId}|${meeting.score}`;
         if (keys.has(key) || loose.has(looseKey)) return;
         keys.add(key);
         loose.add(looseKey);
-        out.push(meeting);
+        out.push(markWalkover({ ...meeting }));
     };
     for (const meeting of primary || []) add(meeting);
     for (const meeting of extra || []) add(meeting);
