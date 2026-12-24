@@ -14,7 +14,7 @@ import {
 
 // Ordered-pair Cache API namespace. Bump when H2H computation or match-log
 // coverage changes so both A→B and B→A miss stale pre-import entries.
-export const H2H_CACHE_VERSION = 'h2h-v12';
+export const H2H_CACHE_VERSION = 'h2h-v13';
 
 // GET /api/h2h?playerKeyA=47275&playerKeyB=33648&tour=ATP
 //
@@ -94,11 +94,19 @@ function meetingFromMatchupRow(row, playerKeyA, playerKeyB) {
     };
 }
 
-async function readMatchupMeetings(env, playerKeyA, playerKeyB) {
+function rowMatchesTour(rowTour, tour) {
+    const value = String(rowTour || '').toUpperCase();
+    if (tour === 'ATP') return value === 'ATP' || value === 'ATPCH';
+    if (tour === 'WTA') return value === 'WTA' || value === 'WTACH';
+    return false;
+}
+
+async function readMatchupMeetings(env, tour, playerKeyA, playerKeyB) {
     try {
         const [lo, hi] = sortPair(playerKeyA, playerKeyB);
         const rows = await readPairMatches(env, lo, hi);
         return (rows || [])
+            .filter(row => rowMatchesTour(row?.tour, tour))
             .map(row => meetingFromMatchupRow(row, playerKeyA, playerKeyB))
             .filter(Boolean);
     } catch {
@@ -306,7 +314,7 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
             readCachedPastMatches(env, tour, playerKeyA),
             readCachedPastMatches(env, tour, playerKeyB),
             readStoredTournamentMap(env, tour),
-            readMatchupMeetings(env, playerKeyA, playerKeyB),
+            readMatchupMeetings(env, tour, playerKeyA, playerKeyB),
         ]);
 
         const logAPresent = await matchLogStored(env, tour, playerKeyA);

@@ -117,8 +117,8 @@ describe('H2H cache version + ordered-pair import invalidate', () => {
         calendar.mockReset();
     });
 
-    it('uses h2h-v12 so earlier head-to-head entries miss after deploy', () => {
-        expect(H2H_CACHE_VERSION).toBe('h2h-v12');
+    it('uses h2h-v13 so earlier head-to-head entries miss after deploy', () => {
+        expect(H2H_CACHE_VERSION).toBe('h2h-v13');
     });
 
     it('rejects import-matches without the admin secret', async () => {
