@@ -475,16 +475,20 @@ function nameHasToken(normalized, token) {
 }
 
 // Days after the tournament start that still belong to that event.
-// A one-week event uses 6, so the next week's start stays a separate meeting.
-function eventSpanDays(name, year) {
+// A one-week event uses 6 days, or 8 when both rows have a round and a
+// score and both agree. A Sunday start and the following Sunday final
+// are 7 days apart.
+function eventSpanDays(name, year, allowEight) {
     const n = normalizedEvent(name);
     const y = Number(year) || 0;
     if (SLAM_NAMES.some(token => nameHasToken(n, token))) return 14;
     if (TWO_WEEK_EVENTS.some(token => nameHasToken(n, token))) {
-        if ((nameHasToken(n, 'madrid') || nameHasToken(n, 'rome')) && y > 0 && y < 2009) return 6;
+        if ((nameHasToken(n, 'madrid') || nameHasToken(n, 'rome')) && y > 0 && y < 2009) {
+            return allowEight ? 8 : 6;
+        }
         return 14;
     }
-    return 6;
+    return allowEight ? 8 : 6;
 }
 
 function dayGap(left, right) {
@@ -507,7 +511,7 @@ function setGames(score) {
     return sets;
 }
 
-function isWalkoverScore(score) {
+export function isWalkoverScore(score) {
     return /w\s*\/\s*o|walkover/i.test(String(score || ''));
 }
 
@@ -524,12 +528,27 @@ export function scoresAgree(left, right) {
     return same || flipped;
 }
 
+function roundAndScoreAgree(left, right) {
+    const leftRound = shortenRound(left.round);
+    const rightRound = shortenRound(right.round);
+    const leftScore = String(left.score || '').trim();
+    const rightScore = String(right.score || '').trim();
+    if (!leftRound || !rightRound || leftRound !== rightRound) return false;
+    if (!leftScore || !rightScore) return false;
+    if (isWalkoverScore(leftScore) || isWalkoverScore(rightScore)) return true;
+    return scoresAgree(leftScore, rightScore);
+}
+
 function datesFitOneEvent(left, right) {
     if (!left?.date || !right?.date) return false;
     const year = Number(String(left.date).slice(0, 4));
+    // Eight days is for a tournament start paired with the day played.
+    // Two tournament starts a week apart stay separate meetings.
+    const startAndPlayed = (left.dateKind === 'eventStart') !== (right.dateKind === 'eventStart');
+    const allowEight = startAndPlayed && roundAndScoreAgree(left, right);
     const span = Math.max(
-        eventSpanDays(left.event, year),
-        eventSpanDays(right.event, year),
+        eventSpanDays(left.event, year, allowEight),
+        eventSpanDays(right.event, year, allowEight),
     );
     return dayGap(left.date, right.date) <= span;
 }
@@ -547,8 +566,21 @@ export function sameMeeting(left, right) {
     if (leftRound && rightRound && leftRound !== rightRound) return false;
     const leftScore = String(left.score || '').trim();
     const rightScore = String(right.score || '').trim();
-    if (leftScore && rightScore && !scoresAgree(leftScore, rightScore)) return false;
+    // A walkover copy and a scored copy of the same match still merge.
+    if (leftScore && rightScore && !isWalkoverScore(leftScore) && !isWalkoverScore(rightScore)
+        && !scoresAgree(leftScore, rightScore)) return false;
     return true;
+}
+
+function markWalkover(meeting) {
+    if (!meeting || !isWalkoverScore(meeting.score)) return meeting;
+    meeting.walkover = true;
+    meeting.counted = false;
+    return meeting;
+}
+
+export function countedMeetings(meetings) {
+    return (meetings || []).filter(meeting => meeting && !isWalkoverScore(meeting.score) && meeting.walkover !== true);
 }
 
 // Keep the earlier row when two rows are the same match, or when the pair
@@ -557,8 +589,16 @@ export function appendDistinctMeetings(preferred, extra) {
     const out = [...(preferred || [])];
     for (const meeting of extra || []) {
         if (!meeting) continue;
-        if (out.some(existing => sameMeeting(existing, meeting))) continue;
-        out.push(meeting);
+        const hit = out.find(existing => sameMeeting(existing, meeting));
+        if (hit) {
+            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+                hit.walkover = true;
+                hit.counted = false;
+                if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;
+            }
+            continue;
+        }
+        out.push(markWalkover({ ...meeting }));
     }
     return out;
 }
@@ -575,13 +615,21 @@ export function mergeMeetings(primary, extra) {
     const out = [];
     const add = (meeting) => {
         if (!meeting?.date || !meeting.winnerId) return;
-        if (out.some(existing => sameMeeting(existing, meeting))) return;
+        const hit = out.find(existing => sameMeeting(existing, meeting));
+        if (hit) {
+            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+                hit.walkover = true;
+                hit.counted = false;
+                if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;
+            }
+            return;
+        }
         const key = `${meeting.date}|${normPlayerName(meeting.event)}|${normPlayerName(meeting.round)}`;
         const looseKey = `${meeting.date}|${meeting.winnerId}|${meeting.score}`;
         if (keys.has(key) || loose.has(looseKey)) return;
         keys.add(key);
         loose.add(looseKey);
-        out.push(meeting);
+        out.push(markWalkover({ ...meeting }));
     };
     for (const meeting of primary || []) add(meeting);
     for (const meeting of extra || []) add(meeting);

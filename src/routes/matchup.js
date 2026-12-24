@@ -22,6 +22,7 @@ import {
     MATCHUP_FILTER_KEYS,
     buildFilters,
     buildRecord,
+    countedMeetings,
     cleanText,
     emptyStat,
     meetingFromH2H,
@@ -43,7 +44,7 @@ import {
 
 // Bumped from matchup-v3. Empty 0-0 payloads written while D1 had no rows
 // were stored under the previous key for 48h. There is no public purge parameter.
-export const MATCHUP_CACHE_VERSION = 'matchup-v4';
+export const MATCHUP_CACHE_VERSION = 'matchup-v5';
 
 // Phones keep a non-empty pair for 5 minutes. s-maxage is the shared-cache
 // lifetime. The Workers Cache API entry is stored separately with max-age
@@ -277,7 +278,7 @@ export async function handleMatchup(request, env) {
     const logMeetings = await logMeetingsForPair(env, roster, mapped, lo, hi);
     const withLog = mergeLogMeetings(storedMeetings, logMeetings);
     const meetings = mergeMeetings(withLog, h2h.meetings);
-    const tourMeetings = meetings.filter(meeting => meeting.level !== 'challenger');
+    const tourMeetings = countedMeetings(meetings.filter(meeting => meeting.level !== 'challenger'));
     const record = buildRecord(tourMeetings, lo);
     const tourAvg = tourAverage(yearRows, lo, hi, statsThrough);
     // Tour-average month rows include Challenger main draws and qualifying
