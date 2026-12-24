@@ -7,6 +7,7 @@ import {
     historyWithUnknownSurfaces,
     loadSurfaceContext,
     resolveMatchSurface,
+    surfaceScopeForYear,
     tournamentInfoFor,
 } from '../surfaceResolve.js';
 
@@ -29,10 +30,10 @@ import {
 // Tour and playerKey are checked before any cache read or upstream call.
 // playerKey is 1–10 digits. Rate limit bucket: player-history (fail closed).
 //
-// player-history-v3 joins career match logs on opponent + tournament window.
-// v1/v2 entries are not reused. Surface lookup does not fetch extra seasons.
+// player-history-v4 uses the career log through 2025 and feed surfaces for 2026.
+// Older history keys are not reused. Surface lookup does not fetch extra seasons.
 
-export const PLAYER_HISTORY_CACHE_VERSION = 'player-history-v3';
+export const PLAYER_HISTORY_CACHE_VERSION = 'player-history-v4';
 const LEGACY_HISTORY_CACHE_VERSION = 'player-history-v1';
 
 const TTL_HISTORY  = 12 * 60 * 60;
@@ -65,7 +66,7 @@ function upstreamMissTtl(err) {
 const MAIN_TOUR_RANK_ID = 2;
 
 async function readLegacyHistory(env, tour, playerKey) {
-    for (const version of [LEGACY_HISTORY_CACHE_VERSION, 'player-history-v2']) {
+    for (const version of [LEGACY_HISTORY_CACHE_VERSION, 'player-history-v2', 'player-history-v3']) {
         const fresh = await cache.get(env, version, tour, playerKey);
         if (fresh?.data?.seasons?.length) return fresh.data;
         const stale = await cache.getStale(env, version, tour, playerKey);
@@ -147,6 +148,7 @@ export async function handlePlayerHistory(request, env) {
                 wins: 0, losses: 0,
                 titles: 0,
                 ...emptySurfaceSplit(),
+                surfaceScope: surfaceScopeForYear(year),
             };
         }
 

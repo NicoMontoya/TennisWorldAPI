@@ -97,6 +97,7 @@ function emptyData(path) {
                 grass: { wins: 0, losses: 0 },
                 unknown: { wins: 0, losses: 0 },
             },
+            surfaceScope: 'feed',
             birthday: null,
         };
     }
@@ -343,6 +344,7 @@ describe('player-stats and player-history guards', () => {
                 grass: { wins: 0, losses: 0 },
                 unknown: { wins: 0, losses: 0 },
             },
+            surfaceScope: 'feed',
             birthday: '2001-08-16T00:00:00.000Z',
         });
 
@@ -379,10 +381,11 @@ describe('player-stats and player-history guards', () => {
                 clay:  { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
                 unknown: { wins: 0, losses: 0 },
+                surfaceScope: 'feed',
             }],
         });
 
-        const historyKey = `tw:player-history-v3:ATP:${SINNER}`;
+        const historyKey = `tw:player-history-v4:ATP:${SINNER}`;
         const put = env.TENNIS_CACHE._puts.find(p => p.key === historyKey);
         expect(put?.opts?.expirationTtl).toBe(12 * 60 * 60);
         expect(JSON.parse(env.TENNIS_CACHE._store.get(historyKey)).data.seasons).toHaveLength(1);

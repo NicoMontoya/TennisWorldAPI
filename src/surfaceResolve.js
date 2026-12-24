@@ -1,99 +1,33 @@
-// Resolve a match surface from stored or static data. Missing or unrecognized
-// courts stay unknown — callers must not treat that as hard.
+// Resolve a match surface from stored data. Missing or unrecognized courts
+// stay unknown — callers must not treat that as hard.
 //
-// Sources, in order, none of which fetch an extra calendar season:
-//   1. a surface already on the match or its nested tournament court
-//   2. the career match log at tw:matches:v1:{tour}:{playerKey}, joined safely
-//   3. matchup_matches, when that import has filled the table
-//   4. stored calendar-year rows for the current year ±1, plus D1 tournaments
-//   5. a static name map for events whose surface has been stable
-//
-// Log dates are tournament start dates, and log match keys / tournament names
-// are not the RapidAPI feed's. A join uses opponent identity plus a tournament
-// window. Conflicting candidates stay unknown. The log never adds or removes
-// season matches — it only labels feed rows.
+// Season rules:
+//   - 2026 and later: use the feed court, then a stored current-year calendar
+//   - 2025 and earlier: join the career match log
+// The log covers tour-level matches only. Unjoined feed matches stay unknown.
+// Log rows whose score contains W/O are ignored. The log never changes
+// season win-loss totals.
 
 import { cache } from './cache.js';
 import { readTournaments } from './d1Store.js';
 import { readMatchLog } from './routes/playerMatches.js';
 
 const KNOWN = new Set(['hard', 'clay', 'grass']);
+export const LOG_SURFACE_THROUGH_YEAR = 2025;
 
-// Distinctive tokens for tour events whose surface did not change across
-// the seasons player-history returns. Ambiguous names are omitted on purpose.
-const STATIC_SURFACES = [
-    ['australian open', 'hard'],
-    ['us open', 'hard'],
-    ['u s open', 'hard'],
-    ['indian wells', 'hard'],
-    ['miami', 'hard'],
-    ['canada', 'hard'],
-    ['canadian open', 'hard'],
-    ['montreal', 'hard'],
-    ['toronto', 'hard'],
-    ['cincinnati', 'hard'],
-    ['shanghai', 'hard'],
-    ['paris masters', 'hard'],
-    ['rolex paris', 'hard'],
-    ['tour finals', 'hard'],
-    ['nitto', 'hard'],
-    ['beijing', 'hard'],
-    ['tokyo', 'hard'],
-    ['dubai', 'hard'],
-    ['doha', 'hard'],
-    ['qatar', 'hard'],
-    ['acapulco', 'hard'],
-    ['basel', 'hard'],
-    ['vienna', 'hard'],
-    ['stockholm', 'hard'],
-    ['metz', 'hard'],
-    ['antwerp', 'hard'],
-    ['winston salem', 'hard'],
-    ['winston-salem', 'hard'],
-    ['atlanta', 'hard'],
-    ['washington', 'hard'],
-    ['adelaide', 'hard'],
-    ['brisbane', 'hard'],
-    ['auckland', 'hard'],
-    ['united cup', 'hard'],
-    ['laver cup', 'hard'],
-    ['roland garros', 'clay'],
-    ['french open', 'clay'],
-    ['rome', 'clay'],
-    ['internazionali', 'clay'],
-    ['madrid', 'clay'],
-    ['monte carlo', 'clay'],
-    ['monte-carlo', 'clay'],
-    ['barcelona', 'clay'],
-    ['munich', 'clay'],
-    ['bmw open', 'clay'],
-    ['hamburg', 'clay'],
-    ['geneva', 'clay'],
-    ['lyon', 'clay'],
-    ['estoril', 'clay'],
-    ['marrakech', 'clay'],
-    ['buenos aires', 'clay'],
-    ['rio', 'clay'],
-    ['santiago', 'clay'],
-    ['houston', 'clay'],
-    ['bastad', 'clay'],
-    ['gstaad', 'clay'],
-    ['kitzbuhel', 'clay'],
-    ['umag', 'clay'],
-    ['charleston', 'clay'],
-    ['stuttgart', 'clay'],
-    ['wimbledon', 'grass'],
-    ['halle', 'grass'],
-    ['queen', 'grass'],
-    ['queens', 'grass'],
-    ['eastbourne', 'grass'],
-    ['mallorca', 'grass'],
-    ['newport', 'grass'],
-    ['s hertogenbosch', 'grass'],
-    ['hertogenbosch', 'grass'],
-    ['berlin', 'grass'],
-    ['bad homburg', 'grass'],
-];
+const FEED_ROUND = {
+    4: 'R128', 5: 'R64', 6: 'R32', 7: 'R16',
+    8: 'RR', 9: 'QF', 10: 'SF', 11: 'BR', 12: 'F',
+};
+
+const SLAM_NAMES = new Set([
+    'australian open', 'roland garros', 'french open', 'wimbledon', 'us open',
+]);
+const MASTERS_NAMES = new Set([
+    'indian wells', 'miami', 'monte carlo', 'madrid', 'rome',
+    'canada', 'canadian open', 'montreal', 'toronto', 'cincinnati',
+    'shanghai', 'paris', 'paris masters',
+]);
 
 export function emptySurfaceSplit() {
     return {
@@ -115,17 +49,10 @@ export function knownSurface(raw) {
     return null;
 }
 
-export function surfaceFromTournamentName(name) {
-    const n = normalizeName(name);
-    if (!n) return null;
-    for (const [token, surface] of STATIC_SURFACES) {
-        if (n.includes(token)) return surface;
-    }
-    return null;
-}
-
-function normalizeName(name) {
+export function normalizeName(name) {
     return String(name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, ' ')
         .trim();
@@ -155,7 +82,7 @@ async function readCalendarYearRows(env, tour, year) {
 function rememberTournament(index, row, yearHint) {
     if (!row || row.id == null || row.id === '') return;
     const id = String(row.id);
-    const surface = knownSurface(row.court?.name) || knownSurface(row.surface) || surfaceFromTournamentName(row.name);
+    const surface = knownSurface(row.court?.name) || knownSurface(row.surface);
     const year = yearHint
         || (row.date ? new Date(row.date).getFullYear() : null);
     const info = {
@@ -168,8 +95,6 @@ function rememberTournament(index, row, yearHint) {
     const prev = index.byId.get(id);
     if (!prev || (info.surface && !prev.surface)) index.byId.set(id, info);
 }
-
-const TOURNEY_WINDOW_DAYS = 21;
 
 function daysBetween(start, end) {
     const a = Date.parse(`${start}T00:00:00Z`);
@@ -188,33 +113,94 @@ function storedRows(rows) {
     return (Array.isArray(rows) ? rows : []).filter(row => row && typeof row === 'object');
 }
 
-// Join a feed match to stored rows without using match keys or exact dates.
-// Log / matchup dates are tournament starts. A candidate must share the
-// opponent and fall inside that event window. One agreed surface wins;
-// conflicting surfaces are ambiguous and stay unknown.
-export function joinStoredSurface(match, rows, playerKey) {
-    const feedDate = isoDate(match?.date);
-    if (!feedDate) return { status: 'none' };
+function isWalkover(score) {
+    return /W\/O/i.test(String(score || ''));
+}
 
-    const inWindow = storedRows(rows).filter(row => {
-        const start = isoDate(row.date);
-        if (!start) return false;
-        const delta = daysBetween(start, feedDate);
-        return delta >= 0 && delta <= TOURNEY_WINDOW_DAYS;
-    });
-    if (!inWindow.length) return { status: 'none' };
+function eventWindowDays(tournamentName) {
+    const n = normalizeName(tournamentName);
+    if (!n) return 8;
+    for (const slam of SLAM_NAMES) {
+        if (n === slam || n.includes(` ${slam}`) || n.startsWith(`${slam} `) || n.endsWith(` ${slam}`)) return 16;
+    }
+    if (SLAM_NAMES.has(n)) return 16;
+    for (const masters of MASTERS_NAMES) {
+        if (n === masters || n.includes(masters)) return 16;
+    }
+    return 16;
+}
+
+function feedRound(match) {
+    if (match?.roundId == null || match.roundId === '') return '';
+    return FEED_ROUND[Number(match.roundId)] || '';
+}
+
+function normalizeScore(score) {
+    return String(score || '')
+        .toUpperCase()
+        .replace(/RET|DEF/g, '')
+        .replace(/[^0-9]+/g, ' ')
+        .trim();
+}
+
+function opponentKey(match, playerKey) {
+    const pid = String(playerKey);
+    const p1 = match?.player1Id ?? match?.player1?.id;
+    const p2 = match?.player2Id ?? match?.player2?.id;
+    if (p1 != null && String(p1) !== pid) return String(p1);
+    if (p2 != null && String(p2) !== pid) return String(p2);
+    return '';
+}
+
+function opponentName(match, playerKey) {
+    const pid = String(playerKey);
+    const p1 = match?.player1Id ?? match?.player1?.id;
+    const p2 = match?.player2Id ?? match?.player2?.id;
+    if (p1 != null && String(p1) !== pid) return match?.player1?.name || '';
+    if (p2 != null && String(p2) !== pid) return match?.player2?.name || '';
+    return '';
+}
+
+function candidateFits(match, row) {
+    const feedDate = isoDate(match?.date);
+    const start = isoDate(row.date);
+    if (!feedDate || !start) return false;
+    const delta = daysBetween(start, feedDate);
+    if (delta < 0 || delta > eventWindowDays(row.tournamentName)) return false;
+
+    const wantRound = feedRound(match);
+    const gotRound = String(row.round || '').trim().toUpperCase();
+    if (wantRound && gotRound && wantRound !== gotRound) return false;
+
+    const feedScore = normalizeScore(match?.result || match?.score);
+    const logScore = normalizeScore(row.score);
+    if (feedScore && logScore && feedScore !== logScore) return false;
+    return true;
+}
+
+// Join a feed match to stored rows without using match keys or exact dates.
+// Log dates are tournament starts. A candidate must share the opponent, fall
+// inside that event's length, and agree on round and score when both sides
+// have them. One remaining surface wins; anything else stays unknown.
+export function joinStoredSurface(match, rows, playerKey) {
+    const usable = storedRows(rows).filter(row => !isWalkover(row.score));
+    if (!usable.length) return { status: 'none' };
 
     const opp = opponentKey(match, playerKey);
     let hits = opp
-        ? inWindow.filter(row => String(row.opponentKey ?? '').trim() === opp)
+        ? usable.filter(row => String(row.opponentKey ?? '').trim() === opp && candidateFits(match, row))
         : [];
     if (!hits.length) {
         const oppName = opponentName(match, playerKey);
-        if (oppName) hits = inWindow.filter(row => namesEqual(row.opponentName, oppName));
+        if (oppName) {
+            hits = usable.filter(row => namesEqual(row.opponentName, oppName) && candidateFits(match, row));
+        }
     }
     if (!hits.length) return { status: 'none' };
 
     const surfaces = [...new Set(hits.map(row => knownSurface(row.surface)).filter(Boolean))];
+    // Several overlapping rows are safe only when they agree on one surface.
+    // A missing event must not inherit a different event's surface.
     if (surfaces.length === 1) return { status: 'hit', surface: surfaces[0] };
     return { status: 'ambiguous' };
 }
@@ -223,17 +209,18 @@ async function readMatchupSurfaces(env, tour, playerKey) {
     if (!env?.DB || typeof env.DB.prepare !== 'function') return [];
     try {
         const res = await env.DB.prepare(
-            `SELECT match_date, surface, player_lo, player_hi
+            `SELECT match_date, surface, player_lo, player_hi, round, score
              FROM matchup_matches
              WHERE tour = ? AND (player_lo = ? OR player_hi = ?)`,
         ).bind(tour, String(playerKey), String(playerKey)).all();
         const rows = Array.isArray(res?.results) ? res.results : [];
-        const mapped = rows.map(row => ({
+        return storedRows(rows.map(row => ({
             date: row.match_date,
             opponentKey: String(row.player_lo) === String(playerKey) ? row.player_hi : row.player_lo,
             surface: row.surface,
-        }));
-        return storedRows(mapped);
+            round: row.round,
+            score: row.score,
+        })));
     } catch {
         return [];
     }
@@ -264,25 +251,13 @@ export async function loadSurfaceContext(env, tour, playerKey) {
     }
 
     const matchupRows = await readMatchupSurfaces(env, tour, playerKey);
-    return { index, logRows, matchupRows, playerKey: String(playerKey) };
-}
-
-function opponentKey(match, playerKey) {
-    const pid = String(playerKey);
-    const p1 = match?.player1Id ?? match?.player1?.id;
-    const p2 = match?.player2Id ?? match?.player2?.id;
-    if (p1 != null && String(p1) !== pid) return String(p1);
-    if (p2 != null && String(p2) !== pid) return String(p2);
-    return '';
-}
-
-function opponentName(match, playerKey) {
-    const pid = String(playerKey);
-    const p1 = match?.player1Id ?? match?.player1?.id;
-    const p2 = match?.player2Id ?? match?.player2?.id;
-    if (p1 != null && String(p1) !== pid) return match?.player1?.name || '';
-    if (p2 != null && String(p2) !== pid) return match?.player2?.name || '';
-    return '';
+    return {
+        index,
+        logRows,
+        matchupRows,
+        playerKey: String(playerKey),
+        tour: String(tour || '').toUpperCase(),
+    };
 }
 
 export function tournamentInfoFor(match, context) {
@@ -297,10 +272,28 @@ export function tournamentInfoFor(match, context) {
     return context.index.byId.get(id) || null;
 }
 
+export function matchYear(match) {
+    if (!match?.date) return null;
+    const year = new Date(match.date).getFullYear();
+    return Number.isInteger(year) ? year : null;
+}
+
+export function surfaceScopeForYear(year) {
+    return Number(year) <= LOG_SURFACE_THROUGH_YEAR ? 'tour-level' : 'feed';
+}
+
 export function resolveMatchSurface(match, context) {
+    const year = matchYear(match);
     const direct = knownSurface(match?.surface)
         || knownSurface(match?.tournament?.court?.name)
         || knownSurface(match?.court?.name);
+
+    if (year != null && year > LOG_SURFACE_THROUGH_YEAR) {
+        if (direct) return direct;
+        const info = tournamentInfoFor(match, context);
+        return info?.surface || null;
+    }
+
     if (direct) return direct;
 
     const fromLog = joinStoredSurface(match, context?.logRows, context?.playerKey);
@@ -309,14 +302,7 @@ export function resolveMatchSurface(match, context) {
 
     const fromMatchup = joinStoredSurface(match, context?.matchupRows, context?.playerKey);
     if (fromMatchup.status === 'hit') return fromMatchup.surface;
-    if (fromMatchup.status === 'ambiguous') return null;
-
-    const info = tournamentInfoFor(match, context);
-    if (info?.surface) return info.surface;
-
-    return surfaceFromTournamentName(match?.tournament?.name)
-        || surfaceFromTournamentName(info?.name)
-        || null;
+    return null;
 }
 
 export function addSurfaceResult(split, surface, won) {
@@ -325,9 +311,6 @@ export function addSurfaceResult(split, surface, won) {
     else bucket.losses++;
 }
 
-// Cached history from before unknown existed painted unresolved matches as
-// hard. Keep the season totals and titles; move every surface count to unknown
-// so a capped refill cannot keep serving the false hard split.
 export function historyWithUnknownSurfaces(data) {
     const seasons = Array.isArray(data?.seasons) ? data.seasons : [];
     return {
@@ -345,6 +328,7 @@ export function historyWithUnknownSurfaces(data) {
                 clay: { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
                 unknown: { wins, losses },
+                surfaceScope: surfaceScopeForYear(season.year),
             };
         }),
     };

@@ -6,7 +6,9 @@ import {
     addSurfaceResult,
     emptySurfaceSplit,
     loadSurfaceContext,
+    matchYear,
     resolveMatchSurface,
+    surfaceScopeForYear,
 } from '../surfaceResolve.js';
 
 // GET /api/player-stats?tour=ATP|WTA&playerKey=47275
@@ -68,6 +70,7 @@ function emptyStats() {
         losses: 0,
         winPct: null,
         surface: emptySurfaceSplit(),
+        surfaceScope: 'feed',
         birthday: null,
     };
 }
@@ -202,12 +205,16 @@ export async function handlePlayerStats(request, env) {
 
     // ── Career surface splits ─────────────────────────────────────────────────
     const surface = emptySurfaceSplit();
+    const scopes = new Set();
 
     for (const m of matches) {
         const surf = resolveMatchSurface(m, surfaceCtx);
         const won  = m.match_winner === pid || String(m.match_winner) === playerKey;
         addSurfaceResult(surface, surf, won);
+        const year = matchYear(m);
+        if (year != null) scopes.add(surfaceScopeForYear(year));
     }
 
-    return { titles, form, wins, losses, winPct, surface, birthday };
+    const surfaceScope = scopes.size === 1 ? [...scopes][0] : 'mixed';
+    return { titles, form, wins, losses, winPct, surface, surfaceScope, birthday };
 }
