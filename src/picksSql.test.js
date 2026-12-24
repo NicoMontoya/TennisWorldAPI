@@ -34,3 +34,21 @@ it('saves, changes, locks and grades a pick on real SQLite', async () => {
     expect(await saveGrade(env, { memberId: 'a@x.test', matchKey: '1', result: 'correct' })).toBe(1);
     expect((await readPick(env, 'a@x.test', '1')).result).toBe('correct');
 });
+
+it('stores every saved column, including an empty void reason', async () => {
+    const env = sqliteEnv();
+    expect(await upsertPick(env, row('10', 1000), 100)).toBe(1);
+    expect(await readPick(env, 'a@x.test', '1')).toMatchObject({
+        picked_player_key: '10',
+        result: 'pending',
+        void_reason: '',
+        scoreless_status_as_of: '',
+        locked_at: null,
+        tour: 'ATP',
+        lock_at: 1000,
+        pick_tour: 'ATP',
+        pick_player_lo: '10',
+        pick_player_hi: '11',
+        under_match_lock: 1,
+    });
+});
