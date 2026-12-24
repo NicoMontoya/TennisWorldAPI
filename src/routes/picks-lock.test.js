@@ -322,11 +322,92 @@ describe('permanent match lock', () => {
         env.PICKS_COUNT_PAUSED_FROM = '2026-01-01T00:00:00Z';
         const pausedMine = await worker.fetch(call('/api/picks/mine', { cookie }), env);
         expect((await pausedMine.json()).data.picks[0].counts).toBe(false);
-        delete env.PICKS_COUNT_PAUSED_FROM;
+        env.PICKS_COUNT_PAUSED_FROM = 'off';
         const openMine = await worker.fetch(call('/api/picks/mine', { cookie }), env);
         expect((await openMine.json()).data.picks[0].counts).toBe(false);
+        const board = await worker.fetch(call('/api/leaderboard', { cookie }), env);
+        expect((await board.json()).data).toEqual([]);
         env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const counted = await worker.fetch(call('/api/picks/mine', { cookie }), env);
         expect((await counted.json()).data.picks[0].counts).toBe(true);
+    });
+
+    it('a date-range fixtures read does not refresh a match it did not return', async () => {
+        const cookie = await member(env, 'lock-age-range@example.test', 'Ada', '203.0.113.63');
+        await rememberFixtures(env, 'ATP', [fixture()]);
+        at('2026-11-18T12:00:00Z');
+        const now = Date.parse('2026-11-18T12:00:00Z');
+        env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE match_key = 'm1'")
+            .run(new Date(now - 30 * HOUR).toISOString());
+        env.RAPIDAPI_KEY = 'test-rapid-key';
+        env.RAPIDAPI_HARD_STOP = 'off';
+        globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+            data: [{
+                id: 777777, date: '2027-02-01T10:00:00.000Z', roundId: 4,
+                tournament: { id: 5, name: 'Somewhere Open' },
+                player1: { id: 501, name: 'X' }, player2: { id: 502, name: 'Y' },
+            }],
+            hasNextPage: false,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        expect((await post(cookie, { matchKey: 'm1', playerKey: '10' }))[0]).toBe(503);
+        await worker.fetch(call('/api/fixtures?tour=ATP&dateStart=2027-02-01&dateStop=2027-02-02', { ip: '203.0.113.63' }), env);
+        expect((await post(cookie, { matchKey: 'm1', playerKey: '10' }))[0]).toBe(503);
+        expect(env.DB._raw.prepare("SELECT fetched_at FROM fixtures WHERE match_key = 'm1'").get().fetched_at)
+            .toBe(new Date(now - 30 * HOUR).toISOString());
+    });
+
+    it('a refresh that does not return the match leaves the save refused, and a refresh that returns it allows the save', async () => {
+        const cookie = await member(env, 'lock-age-refresh@example.test', 'Ada', '203.0.113.64');
+        await rememberFixtures(env, 'ATP', [fixture({ matchKey: '1', startsAtUtc: '2026-11-25T18:00:00.000Z', date: '2026-11-25' })]);
+        at('2026-11-20T12:00:00Z');
+        const now = Date.parse('2026-11-20T12:00:00Z');
+        env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE match_key = '1'")
+            .run(new Date(now - 30 * HOUR).toISOString());
+        env.RAPIDAPI_KEY = 'test-rapid-key';
+        env.RAPIDAPI_HARD_STOP = 'off';
+        globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+            data: [{
+                id: 777777, date: '2026-11-25T10:00:00.000Z', roundId: 4,
+                tournament: { id: 5, name: 'Somewhere Open' },
+                player1: { id: 501, name: 'X' }, player2: { id: 502, name: 'Y' },
+            }],
+            hasNextPage: false,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        await refreshFixturesSchedule(env);
+        expect((await post(cookie, { matchKey: '1', playerKey: '10', tour: 'ATP' }))[0]).toBe(503);
+        globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({
+            data: [{
+                id: 1, date: '2026-11-25T18:00:00.000Z', roundId: 4,
+                tournament: { id: 900, name: 'Nitto ATP Finals' },
+                player1: { id: 10, name: 'Alcaraz' }, player2: { id: 11, name: 'Sinner' },
+            }],
+            hasNextPage: false,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        await refreshFixturesSchedule(env);
+        expect((await post(cookie, { matchKey: '1', playerKey: '10', tour: 'ATP' }))[0]).toBe(200);
+    });
+
+    it('a full fixtures page requests the next page', async () => {
+        at('2026-11-20T12:00:00Z');
+        const calls = [];
+        globalThis.fetch = vi.fn(async (url) => {
+            const href = String(url);
+            calls.push(href);
+            const pageNo = Number(new URL(href).searchParams.get('pageNo') || '1');
+            const size = href.includes('/atp/') && pageNo === 1 ? 200 : 1;
+            const data = Array.from({ length: size }, (_, i) => ({
+                id: (href.includes('/wta/') ? 8000 : 1000) + pageNo * 300 + i,
+                date: '2026-11-25T18:00:00.000Z',
+                roundId: 4,
+                tournament: { id: 900, name: 'Nitto ATP Finals' },
+                player1: { id: 10, name: 'A' },
+                player2: { id: 11, name: 'B' },
+            }));
+            return new Response(JSON.stringify({ data, hasNextPage: size === 200 }), {
+                status: 200, headers: { 'Content-Type': 'application/json' },
+            });
+        });
+        await refreshFixturesSchedule(env, ['ATP']);
+        expect(calls.some(url => url.includes('pageNo=2'))).toBe(true);
     });
 });

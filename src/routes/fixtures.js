@@ -14,6 +14,7 @@ import { dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } fr
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
 // fixtures read only when a live tour event is already in a calendar copy
@@ -428,12 +429,39 @@ async function deliverFixtures(env, query, rows) {
     return next;
 }
 
+const REFRESH_PAGE_SIZE = 200;
+const REFRESH_DAYS = 14;
+const REFRESH_CALLS_PER_RUN = 4;
+
+function dayStamp(ms) {
+    return new Date(ms).toISOString().slice(0, 10);
+}
+
+async function pullOpenSchedule(env, tour, nowMs, budget) {
+    const dateStart = dayStamp(nowMs);
+    const dateStop = dayStamp(nowMs + REFRESH_DAYS * 24 * 60 * 60 * 1000);
+    const parts = [];
+    for (let pageNo = 1; budget.left > 0; pageNo++) {
+        budget.left -= 1;
+        budget.used += 1;
+        const json = await rapidAPI.fixturesFeed(env, tour, {
+            dateStart, dateStop, pageNo, pageSize: REFRESH_PAGE_SIZE,
+        });
+        const page = Array.isArray(json?.data) ? json.data : [];
+        parts.push(...normalizeFixturesFeed({ data: page }, { tour }));
+        if (!page.length || page.length < REFRESH_PAGE_SIZE || json?.hasNextPage === false) break;
+    }
+    return orderFixturesByTier(dedupeFixtures(parts));
+}
+
 export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA']) {
     const results = [];
+    const budget = { left: REFRESH_CALLS_PER_RUN, used: 0 };
+    const nowMs = picksNow();
     for (const tour of tours) {
         const cacheKey = ['fixtures5', tour, 'all', '', ''];
         try {
-            const data = await pullFixtures(env, { tour, tournamentKey: null, dateStart: null, dateStop: null });
+            const data = await pullOpenSchedule(env, tour, nowMs, budget);
             const live = data.filter(row => row?.matchKey);
             if (!live.length) { results.push(`fixtures:${tour}:empty`); continue; }
             try { await rememberFixtures(env, tour, live); } catch { /* last-good is best-effort */ }

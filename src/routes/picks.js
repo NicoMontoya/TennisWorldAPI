@@ -63,35 +63,54 @@ async function loadBoard(env, nowMs) {
     const when = new Date(nowMs);
     const matches = [];
     const overlays = [];
-    const scheduleAt = {};
+    const refreshAt = {};
     for (const tour of ['ATP', 'WTA']) {
+        const fetched = new Map();
+        try {
+            const listed = await env.DB.prepare(
+                'SELECT match_key, fetched_at FROM fixtures WHERE tour = ?',
+            ).bind(tour).all();
+            for (const row of listed?.results || []) {
+                const at = Date.parse(row.fetched_at || '');
+                if (Number.isFinite(at)) fetched.set(String(row.match_key), at);
+            }
+        } catch { /* missing table or read: matches stay without a D1 time */ }
         let saved = null;
         try { saved = await readFixtures(env, { tour }); } catch { saved = null; }
-        let snap = Date.parse(saved?.asOf || '');
-        if (!Number.isFinite(snap)) snap = null;
         const byKey = new Map();
         for (const row of saved?.rows || []) {
             if (!row?.matchKey) continue;
-            byKey.set(String(row.matchKey), { ...row, tour: row.tour || tour });
+            byKey.set(String(row.matchKey), {
+                ...row,
+                tour: row.tour || tour,
+                scheduleFetchedAt: fetched.get(String(row.matchKey)) ?? null,
+            });
         }
         let cached = null;
         try { cached = await cache.get(env, 'fixtures5', tour, 'all', '', ''); } catch { cached = null; }
-        if (snap == null && Array.isArray(cached?.data)) {
-            const t = Date.parse(cached.cachedAt || cached.fetchedAt || '');
-            if (Number.isFinite(t)) snap = t;
-        }
-        scheduleAt[tour] = snap;
+        const kvAt = Date.parse(cached?.cachedAt || cached?.fetchedAt || '');
+        refreshAt[tour] = Number.isFinite(kvAt) ? kvAt : null;
         for (const row of Array.isArray(cached?.data) ? cached.data : []) {
             if (!row?.matchKey || byKey.has(String(row.matchKey))) continue;
-            byKey.set(String(row.matchKey), { ...row, tour: row.tour || tour });
+            byKey.set(String(row.matchKey), {
+                ...row,
+                tour: row.tour || tour,
+                scheduleFetchedAt: Number.isFinite(kvAt) ? kvAt : null,
+            });
         }
         const board = await readFixtureBoard(env, { tour }, [...byKey.values()], when);
         for (const row of board.rows) {
-            if (row?.matchKey) matches.push({ ...row, tour: row.tour || tour });
+            if (!row?.matchKey) continue;
+            const stored = byKey.get(String(row.matchKey));
+            matches.push({
+                ...row,
+                tour: row.tour || tour,
+                scheduleFetchedAt: stored?.scheduleFetchedAt ?? null,
+            });
         }
         if (Array.isArray(board.overlays)) overlays.push(...board.overlays);
     }
-    return { matches, overlays, scheduleAt };
+    return { matches, overlays, refreshAt };
 }
 
 function gradeRow(schedule, overlays) {
@@ -146,14 +165,24 @@ function tourOf(row) {
     return row?.tour || 'unknown';
 }
 
-function scheduleIsOld(board, tour, nowMs) {
-    const snap = board.scheduleAt?.[tour];
+function matchScheduleOld(match, nowMs) {
+    const snap = match?.scheduleFetchedAt;
     if (snap == null) return true;
     return nowMs - snap > SCHEDULE_MAX_AGE_MS;
 }
 
 function pausedToursOf(board, nowMs) {
-    return ['ATP', 'WTA'].filter(tour => scheduleIsOld(board, tour, nowMs));
+    const paused = [];
+    for (const tour of ['ATP', 'WTA']) {
+        const upcoming = (board.matches || []).filter(match =>
+            tourOf(match) === tour && isTourSingles(match) && !plannedLock(match, nowMs).locked);
+        if (!upcoming.length) continue;
+        const refresh = board.refreshAt?.[tour];
+        const noneFresh = upcoming.every(match => matchScheduleOld(match, nowMs));
+        const refreshOld = refresh == null ? noneFresh : nowMs - refresh > SCHEDULE_MAX_AGE_MS;
+        if (refreshOld || noneFresh) paused.push(tour);
+    }
+    return paused;
 }
 
 async function reconcileList(env, picks, board, nowMs) {
@@ -442,7 +471,7 @@ export async function handlePicksOpen(request, env) {
         const decision = plannedLock(match, nowMs);
         if (decision.kind === 'unknown' || decision.locked) continue;
         if (rowLocked(locks.get(matchId(tourOf(match), String(match.matchKey))), nowMs)) continue;
-        if (scheduleIsOld(board, tourOf(match), nowMs)) continue;
+        if (matchScheduleOld(match, nowMs)) continue;
         const pick = mineFor(match);
         open.push({
             matchKey: String(match.matchKey),
@@ -501,7 +530,7 @@ export async function handlePicksSave(request, env) {
         }
         throw httpError("That match isn't open for picks.", 400);
     }
-    if (scheduleIsOld(board, tourOf(match), nowMs)) {
+    if (matchScheduleOld(match, nowMs)) {
         throw httpError('Picks are paused until the schedule updates.', 503, 'schedule_old');
     }
     const [p1, p2] = playerKeys(match);

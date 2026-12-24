@@ -219,9 +219,7 @@ describe('picks leaderboard counting pause', () => {
         env.PICKS_COUNT_PAUSED_FROM = ' OFF ';
         const on = await board(ada);
         expect(on.countingPaused).toBe(false);
-        expect(on.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 2, graded: 2, isMe: true },
-        ]);
+        expect(on.data).toEqual([]);
     });
 
     it('a set pause keeps save, lock and grade, and drops picks that lock at or after that time', async () => {
