@@ -217,6 +217,19 @@ describe('picks leaderboard counting pause', () => {
         return res.json();
     }
 
+    it('wrangler.toml starts counting paused and no pick counts with that value', async () => {
+        const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8');
+        const match = toml.match(/^\s*PICKS_COUNT_PAUSED_FROM\s*=\s*"([^"]+)"/m);
+        expect(match?.[1]).toBe('2026-01-01T00:00:00Z');
+        const ada = await seedGradedPair();
+        env.PICKS_COUNT_PAUSED_FROM = match[1];
+        const paused = await board(ada);
+        expect(paused.countingPaused).toBe(true);
+        expect(paused.data).toEqual([]);
+        expect((await readPick(env, 'pause-ada@example.test', 'early')).result).toBe('correct');
+        expect((await readPick(env, 'pause-ada@example.test', 'exact')).result).toBe('correct');
+    });
+
     it('unset or empty keeps counting every graded pick', async () => {
         const ada = await seedGradedPair();
         const unset = await board(ada);
