@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -18,19 +18,50 @@ describe('applied migrations list', () => {
         assert.deepEqual(parseAppliedList('# note\n\n0001_last_good.sql\n'), ['0001_last_good.sql']);
     });
 
-    it('lists 0001 and 0002 and stops while 0003 and 0004 are unconfirmed', () => {
-        const apiDir = join(new URL('../..', import.meta.url).pathname);
-        const found = findUnlistedMigrations(apiDir);
-        assert.deepEqual(found.listed, [
-            '0001_last_good.sql',
-            '0002_invites.sql',
-        ]);
+    it('reports 0003 and 0004 as unlisted when only 0001 and 0002 are listed', () => {
+        const dir = fixture({
+            files: [
+                '0001_last_good.sql',
+                '0002_invites.sql',
+                '0003_picks.sql',
+                '0004_matchup.sql',
+            ],
+            listed: '0001_last_good.sql\n0002_invites.sql\n',
+        });
+        const found = findUnlistedMigrations(dir);
         assert.deepEqual(found.unlisted, [
             '0003_picks.sql',
             '0004_matchup.sql',
         ]);
-        assert.throws(() => assertMigrationsListed(apiDir), /migrations\/0003_picks\.sql/);
-        assert.throws(() => assertMigrationsListed(apiDir), /migrations\/0004_matchup\.sql/);
+        assert.throws(() => assertMigrationsListed(dir), /migrations\/0003_picks\.sql/);
+        assert.throws(() => assertMigrationsListed(dir), /migrations\/0004_matchup\.sql/);
+    });
+
+    it('accepts a fixture that lists all four migration files', () => {
+        const dir = fixture({
+            files: [
+                '0001_last_good.sql',
+                '0002_invites.sql',
+                '0003_picks.sql',
+                '0004_matchup.sql',
+            ],
+            listed: '0001_last_good.sql\n0002_invites.sql\n0003_picks.sql\n0004_matchup.sql\n',
+        });
+        const result = assertMigrationsListed(dir);
+        assert.deepEqual(result.unlisted, []);
+    });
+
+    it('keeps the real applied list consistent as it grows', () => {
+        const apiDir = join(new URL('../..', import.meta.url).pathname);
+        const listed = parseAppliedList(readFileSync(join(apiDir, 'migrations/applied.txt'), 'utf8'));
+        const files = new Set(
+            readdirSync(join(apiDir, 'migrations')).filter((name) => name.endsWith('.sql')),
+        );
+        assert.equal(new Set(listed).size, listed.length);
+        assert.deepEqual(listed, [...listed].sort());
+        for (const name of listed) {
+            assert.equal(files.has(name), true, name);
+        }
     });
 
     it('stops when a migration file is not on the list', () => {
