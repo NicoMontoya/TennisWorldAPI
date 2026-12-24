@@ -295,7 +295,7 @@ describe('permanent match lock', () => {
         vi.spyOn(console, 'log').mockImplementation(() => {});
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         for (let i = 0; i < 4; i++) {
-            await worker.scheduled({ scheduledTime: Date.parse('2026-11-20T12:00:00Z') + i }, env);
+            await worker.scheduled({ scheduledTime: Date.parse('2026-11-23T12:00:00Z') + i }, env);
         }
         expect(order.indexOf('fixtures')).toBeGreaterThanOrEqual(0);
         expect(order.indexOf('fixtures')).toBeLessThan(order.indexOf('standings'));

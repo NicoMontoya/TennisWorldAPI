@@ -314,6 +314,17 @@ describe('per-match schedule age', () => {
         });
     }
 
+    it('an event that started 4 days ago with no stored match is still asked for', async () => {
+        const now = Date.now();
+        await rememberTournaments(env, 'ATP', [{
+            id: 101, name: 'Hong Kong Open', date: iso(now - 4 * DAY),
+            rank: { id: 2, name: 'Main tour' }, rankId: 2,
+        }]);
+        feed(() => [otherRow]);
+        await refreshFixturesSchedule(env);
+        expect(calls).toContain('atp/fixtures/tournament/101');
+    });
+
     it('a weekend changeover stays at 4 calls and takes the soonest matches first', async () => {
         const now = Date.now();
         const events = [
