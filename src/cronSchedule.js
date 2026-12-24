@@ -57,18 +57,61 @@ function plannedItem(when) {
     return null;
 }
 
-async function pullCalendarPages(env, tour, year, budget, day) {
+const PROGRESS_TTL = 3 * 24 * 60 * 60;
+
+function progressKey(kind, tour, year) {
+    return year ? ['cron-pull', kind, tour, String(year)] : ['cron-pull', kind, tour];
+}
+
+async function readProgress(env, kind, tour, year, now) {
+    try {
+        const hit = await cache.get(env, ...progressKey(kind, tour, year));
+        const data = hit?.data;
+        if (!data || typeof data !== 'object') return null;
+        const started = Date.parse(data.startedAt || '');
+        if (!Number.isFinite(started) || now.getTime() - started > PROGRESS_TTL * 1000) return null;
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+async function writeProgress(env, kind, tour, year, data) {
+    try {
+        await cache.set(env, PROGRESS_TTL, data, ...progressKey(kind, tour, year), { skipStale: true });
+    } catch { /* progress is best-effort */ }
+}
+
+async function clearProgress(env, kind, tour, year) {
+    try { await cache.invalidate(env, ...progressKey(kind, tour, year)); } catch { /* next complete pull replaces the list */ }
+}
+
+function pageDate(rows) {
+    for (const row of rows || []) {
+        if (row?.date) return String(row.date);
+    }
+    return '';
+}
+
+async function pullCalendarPages(env, tour, year, budget, day, now = new Date()) {
     if (await alreadyFetched(env, 'calendar', `${tour}:${year}`, day)) {
         return { data: [], skipped: true };
     }
-    const all = [];
-    for (let pageNo = 1; pageNo <= 8; pageNo++) {
-        if (!budget.canSpend(1)) throw new Error('pull incomplete: out of calls');
+    const kept = await readProgress(env, 'calendar', tour, year, now);
+    const all = Array.isArray(kept?.rows) ? kept.rows.slice() : [];
+    let pageNo = Number(kept?.nextPage) > 0 ? Number(kept.nextPage) : 1;
+    const startedAt = kept?.startedAt || now.toISOString();
+    for (; pageNo <= 8; pageNo++) {
+        if (!budget.canSpend(1)) {
+            await writeProgress(env, 'calendar', tour, year, { rows: all, nextPage: pageNo, startedAt });
+            throw new Error('pull incomplete: out of calls');
+        }
         budget.spend(1);
         let json;
         try {
             json = await rapidAPI.calendarPage(env, tour, year, pageNo);
         } catch (err) {
+            await writeProgress(env, 'calendar', tour, year, { rows: all, nextPage: pageNo, startedAt });
             err.callsSpent = true;
             throw err;
         }
@@ -76,6 +119,7 @@ async function pullCalendarPages(env, tour, year, budget, day) {
         if (!page.length) break;
         all.push(...page);
     }
+    await clearProgress(env, 'calendar', tour, year);
     await markFetched(env, 'calendar', `${tour}:${year}`, day);
     return { data: all };
 }
@@ -88,24 +132,53 @@ async function storeCalendarPull(env, tour, year, rows) {
     await cache.set(env, 24 * 60 * 60, { data: rows }, 'calendar-year', tour, String(year));
 }
 
-async function pullRankingsPages(env, tour, budget) {
+async function pullRankingsPages(env, tour, budget, now = new Date()) {
+    const kept = await readProgress(env, 'rankings', tour, '', now);
+    let rows = Array.isArray(kept?.rows) ? kept.rows.slice() : [];
+    let pageNo = Number(kept?.nextPage) > 0 ? Number(kept.nextPage) : 1;
+    let rankingDate = kept?.rankingDate || '';
+    const startedAt = kept?.startedAt || now.toISOString();
     const byPos = new Map();
-    for (let pageNo = 1; pageNo <= 10; pageNo++) {
-        if (!budget.canSpend(1)) throw new Error('pull incomplete: out of calls');
+    for (const item of rows) if (item?.position != null) byPos.set(item.position, item);
+
+    const interrupt = async (nextPage) => {
+        await writeProgress(env, 'rankings', tour, '', {
+            rows: [...byPos.values()],
+            nextPage,
+            rankingDate,
+            startedAt,
+        });
+    };
+
+    for (; pageNo <= 10; pageNo++) {
+        if (!budget.canSpend(1)) {
+            await interrupt(pageNo);
+            throw new Error('pull incomplete: out of calls');
+        }
         budget.spend(1);
         let json;
         try {
             json = await rapidAPI.rankingsPage(env, tour, pageNo, 200);
         } catch (err) {
+            await interrupt(pageNo);
             err.callsSpent = true;
             throw err;
         }
         const items = json?.data || [];
         if (!items.length) break;
+        const date = pageDate(items);
+        if (rankingDate && date && date !== rankingDate) {
+            byPos.clear();
+            rankingDate = date;
+            pageNo = 0;
+            continue;
+        }
+        if (!rankingDate && date) rankingDate = date;
         const before = byPos.size;
         for (const it of items) if (it.position != null) byPos.set(it.position, it);
         if (byPos.size === before) break;
     }
+    await clearProgress(env, 'rankings', tour, '');
     return { data: [...byPos.values()] };
 }
 
@@ -154,7 +227,7 @@ export async function runScheduledRefresh(env, when) {
                 continue;
             }
             try {
-                const raw = await pullRankingsPages(env, item.tour, rankBudget);
+                const raw = await pullRankingsPages(env, item.tour, rankBudget, when);
                 const data = await storeRankings(env, item.tour, raw);
                 results.push(`standings:${item.tour}:ok`);
                 if (when.getUTCHours() === RANK_SEED_UTC_HOUR && Array.isArray(data)) {
@@ -172,7 +245,7 @@ export async function runScheduledRefresh(env, when) {
                 continue;
             }
             try {
-                const page = await pullCalendarPages(env, item.tour, year, rankBudget, day);
+                const page = await pullCalendarPages(env, item.tour, year, rankBudget, day, when);
                 if (!page.skipped) await storeCalendarPull(env, item.tour, year, page.data);
                 results.push(`calendar:${item.tour}:ok`);
             } catch (e) {
