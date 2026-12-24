@@ -1,7 +1,14 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
-import { calendarYearFor } from '../calendarYear.js';
 import { parseTour, rateLimit } from '../security.js';
+import {
+    addSurfaceResult,
+    emptySurfaceSplit,
+    historyWithUnknownSurfaces,
+    loadSurfaceContext,
+    resolveMatchSurface,
+    tournamentInfoFor,
+} from '../surfaceResolve.js';
 
 // GET /api/player-history?tour=ATP|WTA&playerKey=47275
 //
@@ -9,18 +16,26 @@ import { parseTour, rateLimit } from '../security.js';
 // Used by the player profile page for the Season Performance chart and career table.
 //
 // Season shape:
-//   { year, wins, losses, winPct, titles, hard:{wins,losses}, clay:{wins,losses}, grass:{wins,losses} }
+//   { year, wins, losses, winPct, titles, hard:{wins,losses}, clay:{wins,losses}, grass:{wins,losses}, unknown:{wins,losses} }
+// hard + clay + grass + unknown equals wins + losses. A match whose surface
+// cannot be read from stored calendars, the match payload, the match log, or
+// a stable event name is counted in unknown, never silently as hard.
 //
 // Caching: 12h — changes only after a match is played. Empty seasons are not
 // written to KV. No matches, or a thrown upstream error, is an edge-only miss:
 // 10 min for an empty list, a 4xx, or an error body; 2 min for a 5xx, 429,
-// timeout, or unknown status.
+// timeout, or unknown status. A capped refill serves the previous season
+// totals with surfaces moved to unknown rather than an empty career table.
 // Tour and playerKey are checked before any cache read or upstream call.
 // playerKey is 1–10 digits. Rate limit bucket: player-history (fail closed).
+//
+// player-history-v2 drops v1 entries that stored every unresolved match as hard.
+// Surface lookup reads stored calendars only — it does not fetch extra seasons.
+
+export const PLAYER_HISTORY_CACHE_VERSION = 'player-history-v2';
+const LEGACY_HISTORY_CACHE_VERSION = 'player-history-v1';
 
 const TTL_HISTORY  = 12 * 60 * 60;
-const TTL_TITLES   = 72 * 60 * 60;
-const TTL_CALENDAR = 24 * 60 * 60;
 const TTL_MISS          = 10 * 60;
 const TTL_UPSTREAM_MISS =  2 * 60;
 
@@ -49,47 +64,20 @@ function upstreamMissTtl(err) {
 
 const MAIN_TOUR_RANK_ID = 2;
 
-function normSurface(court) {
-    if (!court) return 'hard';
-    const c = court.toLowerCase();
-    if (c.includes('clay'))  return 'clay';
-    if (c.includes('grass')) return 'grass';
-    return 'hard';
+async function readLegacyHistory(env, tour, playerKey) {
+    const fresh = await cache.get(env, LEGACY_HISTORY_CACHE_VERSION, tour, playerKey);
+    if (fresh?.data?.seasons?.length) return fresh.data;
+    const stale = await cache.getStale(env, LEGACY_HISTORY_CACHE_VERSION, tour, playerKey);
+    if (stale?.data?.seasons?.length) return stale.data;
+    return null;
 }
 
-// Shared cache key with h2h.js and playerStats.js — one warm entry for all routes.
-// v6: bumped after fixing calendar() pagination (was truncating to ~201 of
-// ~900 tournaments/year, dropping most Slams/Masters from the map).
-async function getTournamentMap(env, tour) {
-    const ckey = ['tournament-map-v6', tour];
-    const cached = await cache.get(env, ...ckey);
-    if (cached) return cached.data;
-
-    const year  = new Date().getFullYear();
-    const years = [year, year - 1, year - 2, year - 3, year - 4];
-
-    const results = await Promise.allSettled(
-        years.map(y => calendarYearFor(env, tour, y))
-    );
-
-    const map = {};
-    for (const res of results) {
-        if (res.status !== 'fulfilled') continue;
-        for (const t of (res.value?.data || [])) {
-            if (t.id) map[t.id] = {
-                name:      t.name  || '',
-                surface:   normSurface(t.court?.name),
-                rankId:    t.rankId ?? null,
-            };
-        }
-    }
-
-    // A hard stop (or a total upstream failure) must not pin an empty map
-    // for 24h. The shared key is also used by player stats and H2H.
-    if (!results.some(r => r.status === 'fulfilled')) return {};
-
-    await cache.set(env, TTL_CALENDAR, map, ...ckey);
-    return map;
+async function staleHistoryFallback(env, tour, playerKey) {
+    const current = await cache.getStale(env, PLAYER_HISTORY_CACHE_VERSION, tour, playerKey);
+    if (current?.data?.seasons?.length) return current.data;
+    const legacy = await readLegacyHistory(env, tour, playerKey);
+    if (legacy) return historyWithUnknownSurfaces(legacy);
+    return null;
 }
 
 export async function handlePlayerHistory(request, env) {
@@ -102,14 +90,14 @@ export async function handlePlayerHistory(request, env) {
     const miss = await cache.getEdge('player-history-miss', tour, playerKey);
     if (miss?.data?.miss === true) return { seasons: [], careerTitles: 0 };
 
-    const cacheKey = ['player-history-v1', tour, playerKey];
+    const cacheKey = [PLAYER_HISTORY_CACHE_VERSION, tour, playerKey];
     const cached   = await cache.get(env, ...cacheKey);
     if (cached) return cached.data;
 
     const pid = Number(playerKey);
 
     // Matches decide whether this key is a player. An empty list is not a KV
-    // write, and the shared tournament map is not fetched for that miss.
+    // write, and stored calendars are not read for that miss.
     let matches = [];
     let upstreamEmpty = false;
     try {
@@ -118,6 +106,8 @@ export async function handlePlayerHistory(request, env) {
         if (!matches.length) upstreamEmpty = true;
     } catch (e) {
         console.error(`[player-history] past-matches failed for ${tour}/${playerKey}:`, e.message);
+        const fallback = await staleHistoryFallback(env, tour, playerKey);
+        if (fallback) return fallback;
         await cache.setEdge(upstreamMissTtl(e), { miss: true }, 'player-history-miss', tour, playerKey);
         return { seasons: [], careerTitles: 0 };
     }
@@ -129,12 +119,12 @@ export async function handlePlayerHistory(request, env) {
         return { seasons: [], careerTitles: 0 };
     }
 
-    const [tMapResult, titlesResult] = await Promise.allSettled([
-        getTournamentMap(env, tour),
+    const [surfaceCtx, titlesResult] = await Promise.allSettled([
+        loadSurfaceContext(env, tour, playerKey),
         rapidAPI.playerTitles(env, tour, playerKey),
     ]);
 
-    const tMap      = tMapResult.status    === 'fulfilled' ?  tMapResult.value           : {};
+    const context   = surfaceCtx.status === 'fulfilled' ? surfaceCtx.value : { playerKey };
     const titlesRaw = titlesResult.status  === 'fulfilled' ? (titlesResult.value?.data || []) : [];
 
     // Career total titles (no per-year breakdown from this endpoint)
@@ -154,20 +144,17 @@ export async function handlePlayerHistory(request, env) {
                 year,
                 wins: 0, losses: 0,
                 titles: 0,
-                hard:  { wins: 0, losses: 0 },
-                clay:  { wins: 0, losses: 0 },
-                grass: { wins: 0, losses: 0 },
+                ...emptySurfaceSplit(),
             };
         }
 
         const s    = byYear[year];
         const won  = m.match_winner === pid || String(m.match_winner) === playerKey;
-        const tId  = m.tournamentId ?? m.tournament?.id;
-        const tInfo = tId != null ? tMap[tId] : null;
-        const surf  = tInfo?.surface || normSurface(m.tournament?.court?.name);
-        const bucket = s[surf] ?? s.hard;
+        const surf = resolveMatchSurface(m, context);
+        const tInfo = tournamentInfoFor(m, context);
 
-        if (won) { s.wins++; bucket.wins++; } else { s.losses++; bucket.losses++; }
+        if (won) s.wins++; else s.losses++;
+        addSurfaceResult(s, surf, won);
 
         // Count titles: won a Final (roundId 12) in a main-tour+ tournament
         const rankId = tInfo?.rankId ?? null;

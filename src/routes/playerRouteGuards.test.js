@@ -95,6 +95,7 @@ function emptyData(path) {
                 hard:  { wins: 0, losses: 0 },
                 clay:  { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
             },
             birthday: null,
         };
@@ -340,6 +341,7 @@ describe('player-stats and player-history guards', () => {
                 hard:  { wins: 1, losses: 0 },
                 clay:  { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
             },
             birthday: '2001-08-16T00:00:00.000Z',
         });
@@ -349,7 +351,7 @@ describe('player-stats and player-history guards', () => {
         expect(ttl(`tw:player-past-matches-200:ATP:${SINNER}`)).toBe(TTL.playerPastMatches);
         expect(ttl(`tw:player-titles:ATP:${SINNER}`)).toBe(72 * 60 * 60);
         expect(ttl(`tw:player-profile:ATP:${SINNER}`)).toBe(30 * 24 * 60 * 60);
-        expect(ttl('tw:tournament-map-v6:ATP')).toBe(24 * 60 * 60);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === 'tw:tournament-map-v6:ATP')).toBe(false);
         expect(JSON.parse(env.TENNIS_CACHE._store.get(`tw:player-titles:ATP:${SINNER}`)).data).toBe(0);
         expect(env.TENNIS_CACHE._puts.some(p => p.key === `tw:player-titles:ATP:${SINNER}:stale`)).toBe(true);
         expect(env.TENNIS_CACHE._puts.some(p => p.key === `tw:player-past-matches-200:ATP:${SINNER}:stale`)).toBe(true);
@@ -376,15 +378,16 @@ describe('player-stats and player-history guards', () => {
                 hard:  { wins: 1, losses: 0 },
                 clay:  { wins: 0, losses: 0 },
                 grass: { wins: 0, losses: 0 },
+                unknown: { wins: 0, losses: 0 },
             }],
         });
 
-        const historyKey = `tw:player-history-v1:ATP:${SINNER}`;
+        const historyKey = `tw:player-history-v2:ATP:${SINNER}`;
         const put = env.TENNIS_CACHE._puts.find(p => p.key === historyKey);
         expect(put?.opts?.expirationTtl).toBe(12 * 60 * 60);
         expect(JSON.parse(env.TENNIS_CACHE._store.get(historyKey)).data.seasons).toHaveLength(1);
         expect(env.TENNIS_CACHE._puts.some(p => p.key === `${historyKey}:stale`)).toBe(true);
-        expect(env.TENNIS_CACHE._puts.some(p => p.key === 'tw:tournament-map-v6:ATP')).toBe(true);
+        expect(env.TENNIS_CACHE._puts.some(p => p.key === 'tw:tournament-map-v6:ATP')).toBe(false);
         expect(edgeSpy).not.toHaveBeenCalled();
 
         const callsAfterWarm = fetchCalls.length;

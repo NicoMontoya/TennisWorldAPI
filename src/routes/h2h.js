@@ -1,12 +1,18 @@
 import { cache }    from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { calendarYearFor } from '../calendarYear.js';
 import { readMatchLog, mergeMatches } from './playerMatches.js';
+import {
+    knownSurface,
+    loadSurfaceContext,
+    resolveMatchSurface,
+    tournamentInfoFor,
+} from '../surfaceResolve.js';
 
 // Ordered-pair Cache API/KV namespace. Bump when H2H computation or match-log
 // coverage changes so both A→B and B→A miss stale pre-import entries.
-export const H2H_CACHE_VERSION = 'h2h-v11';
+// v12: unresolved live-match surfaces stay unknown instead of defaulting to hard.
+export const H2H_CACHE_VERSION = 'h2h-v12';
 
 // GET /api/h2h?playerKeyA=47275&playerKeyB=33648&tour=ATP
 //
@@ -16,8 +22,6 @@ export const H2H_CACHE_VERSION = 'h2h-v11';
 //   - Fetch H2H surface summary from rapidAPI.h2h
 //   - Fetch current-year tournament calendar to get names + surfaces
 //   - All three results are independently cached to minimise upstream calls
-
-const TTL_CALENDAR = 24 * 60 * 60; // 24 hr — tournament names don't change
 
 // Round ID → display label (from API research)
 const ROUND_LABELS = {
@@ -29,49 +33,6 @@ const ROUND_LABELS = {
 
 function roundLabel(id) {
     return ROUND_LABELS[id] ?? (id != null ? `Round ${id}` : '');
-}
-
-// ── Surface normalisation ──────────────────────────────────────────────────────
-
-function normSurface(court) {
-    if (!court) return 'hard';
-    const c = court.toLowerCase();
-    if (c.includes('clay'))  return 'clay';
-    if (c.includes('grass')) return 'grass';
-    return 'hard';
-}
-
-// ── Tournament calendar (ID → {name, surface}) ─────────────────────────────────
-// Fetches current + previous year so recent H2H history has names.
-
-// v6: bumped after fixing calendar() pagination (was truncating to ~201 of
-// ~900 tournaments/year, dropping most Slams/Masters from the map).
-async function getTournamentMap(env, tour) {
-    const ckey = ['tournament-map-v6', tour];
-    const cached = await cache.get(env, ...ckey);
-    if (cached) return cached.data;
-
-    const year = new Date().getFullYear();
-    const years = [year, year - 1, year - 2, year - 3, year - 4];
-
-    const results = await Promise.allSettled(
-        years.map(y => calendarYearFor(env, tour, y))
-    );
-
-    const map = {};
-    for (const res of results) {
-        if (res.status !== 'fulfilled') continue;
-        for (const t of (res.value?.data || [])) {
-            if (t.id) map[t.id] = { name: t.name || '', surface: normSurface(t.court?.name) };
-        }
-    }
-
-    // Same shared key as player stats / history. Don't persist an empty map
-    // when every year failed (hard stop or upstream down).
-    if (!results.some(r => r.status === 'fulfilled')) return {};
-
-    await cache.set(env, TTL_CALENDAR, map, ...ckey);
-    return map;
 }
 
 // ── Score string parser ────────────────────────────────────────────────────────
@@ -100,13 +61,14 @@ function parseScore(result) {
 
 // ── Match transform ────────────────────────────────────────────────────────────
 
-function transformMatch(m, tournamentMap) {
+function transformMatch(m, context) {
     const tId = m.tournamentId ?? m.tournament?.id;
-    const t   = (tId != null ? tournamentMap[tId] : null) || {};
+    const t   = tournamentInfoFor(m, context) || {};
 
-    // Prefer map lookup; fall back to inline tournament object from the match
+    // Prefer stored lookup; fall back to inline tournament object from the match.
+    // An unresolved surface stays null — computeSplits counts it as unknown.
     const tournamentName = t.name   || m.tournament?.name || '';
-    const surface        = t.surface || normSurface(m.tournament?.court?.name) || null;
+    const surface        = resolveMatchSurface(m, context);
 
     return {
         matchKey:       String(m.id || ''),
@@ -133,13 +95,16 @@ function transformMatch(m, tournamentMap) {
 function transformSurface(data) {
     const out = { all: { p1wins: 0, p2wins: 0 } };
     for (const row of (data || [])) {
-        const surf = normSurface(row.court);
+        const surf = knownSurface(row.court);
         const p1   = Number(row.player1wins) || 0;
         const p2   = Number(row.player2wins) || 0;
         // Accumulate — multiple API rows can map to the same surface (e.g. Hard + I.hard → hard)
-        if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
-        out[surf].p1wins += p1;
-        out[surf].p2wins += p2;
+        // A missing court stays out of hard/clay/grass and still counts in all.
+        if (surf) {
+            if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+            out[surf].p1wins += p1;
+            out[surf].p2wins += p2;
+        }
         out.all.p1wins   += p1;
         out.all.p2wins   += p2;
     }
@@ -192,11 +157,12 @@ function computeSplits(matches, playerKeyA) {
     const keyA = String(playerKeyA);
     const out  = { all: { p1wins: 0, p2wins: 0 } };
     for (const m of matches) {
-        const surf = m.surface || 'hard';
-        if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+        const surf = knownSurface(m.surface);
+        const bucket = surf || 'unknown';
+        if (!out[bucket]) out[bucket] = { p1wins: 0, p2wins: 0 };
         const aIsP1 = m.player1Key === keyA;
         const aWon  = aIsP1 ? m.winner === 'First Player' : m.winner === 'Second Player';
-        out[surf][aWon ? 'p1wins' : 'p2wins']++;
+        out[bucket][aWon ? 'p1wins' : 'p2wins']++;
         out.all[aWon ? 'p1wins' : 'p2wins']++;
     }
     return out;
@@ -229,7 +195,7 @@ export async function handleH2H(request, env) {
         const [kvLog, pastResult, tMap] = await Promise.all([
             readMatchLog(env, tour, playerKeyA).catch(() => []),
             rapidAPI.playerPastMatches(env, tour, playerKeyA, 200).catch(() => null),
-            getTournamentMap(env, tour).catch(() => ({})),
+            loadSurfaceContext(env, tour, playerKeyA).catch(() => ({ playerKey: String(playerKeyA) })),
         ]);
 
         // ── Complete history from KV (Sackmann-backed) ───────────────────────────
@@ -264,7 +230,7 @@ export async function handleH2H(request, env) {
                 (m.player1Id === pIdA && m.player2Id === pIdB) ||
                 (m.player1Id === pIdB && m.player2Id === pIdA)
             )
-            .map(m => transformMatch(m, tMap || {}))
+            .map(m => transformMatch(m, tMap || { playerKey: String(playerKeyA) }))
             .filter(m => !cutoff || m.date > cutoff);
 
         const h2hMatches = [...kvMatches, ...liveMatches];
