@@ -27,8 +27,6 @@ const PLAYER_ROUTES = new Set([
     '/api/player-vintage',
     '/api/player-ranking-history',
     '/api/vintage-rank-by-age',
-    '/api/h2h',
-    '/api/predict',
 ]);
 
 const TOURNAMENT_ROUTES = new Set([
@@ -170,7 +168,7 @@ function dateInWindow(day, now = new Date()) {
 }
 
 export async function guardPublicGet(request, env, pathname) {
-    if (typeof caches !== 'undefined' && caches?.default) {
+    if (typeof caches !== 'undefined' && caches?.default && pathname !== '/api/h2h' && pathname !== '/api/predict') {
         const bucket = pathname.replace(/^\/api\//, '');
         await rateLimit(env, request, bucket, {
             retryAfter: true,
@@ -210,9 +208,7 @@ export async function guardPublicGet(request, env, pathname) {
     }
 
     if (PLAYER_ROUTES.has(pathname)) {
-        const keys = pathname === '/api/h2h' || pathname === '/api/predict'
-            ? [params.get('playerKeyA'), params.get('playerKeyB')]
-            : [params.get('playerKey')];
+        const keys = [params.get('playerKey')];
         for (const raw of keys) {
             if (raw == null || String(raw).trim() === '') httpError(400, 'playerKey is required');
             const key = String(raw).trim();
