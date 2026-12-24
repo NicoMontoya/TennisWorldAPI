@@ -242,9 +242,8 @@ function accuracyOrder(a, b) {
 }
 
 // PICKS_COUNT_PAUSED_FROM is a Worker variable, not a route. Counting is on
-// only for the explicit value off. Missing, empty, or unreadable pauses every
-// pick. A valid ISO UTC instant stops picks whose match locks at or after
-// that time from adding points, accuracy, or a tie-break.
+// only for the explicit value off. Missing, empty, unreadable, or any valid
+// ISO UTC instant pauses the leaderboard: data is [] and countingPaused is true.
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 export function readPicksCountPause(env) {
@@ -457,8 +456,11 @@ export async function handleLeaderboard(request, env) {
         names.set(pick.member_id, await displayNameFor(env, pick.member_id));
     }
     const pause = readPicksCountPause(env);
+    if (pause.countingPaused) {
+        return { rows: [], countingPaused: true };
+    }
     return {
         rows: leaderboardOf(picks, names, user.email, pause),
-        countingPaused: pause.countingPaused,
+        countingPaused: false,
     };
 }
