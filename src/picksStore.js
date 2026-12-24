@@ -16,14 +16,14 @@ ON CONFLICT(member_id, match_key) DO UPDATE SET
     tour = excluded.tour
 WHERE picks.locked_at IS NULL AND excluded.lock_at > ? AND picks.lock_at > ?`;
 
-export const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
+const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
 WHERE member_id = ? AND match_key = ? AND locked_at IS NULL`;
 
-export const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first_seen_at = ?, scoreless_status_as_of = ?
+const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first_seen_at = ?, scoreless_status_as_of = ?
 WHERE member_id = ? AND match_key = ?
 AND (result != ? OR void_reason != ? OR IFNULL(scoreless_first_seen_at, -1) != IFNULL(?, -1) OR scoreless_status_as_of != ?)`;
 
-export const SELECT_SQL = `SELECT ${COLUMNS} FROM picks`;
+const SELECT_SQL = `SELECT ${COLUMNS} FROM picks`;
 
 function db(env) {
     if (!env?.DB || typeof env.DB.prepare !== 'function') {
