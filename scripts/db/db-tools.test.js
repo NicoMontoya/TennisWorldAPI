@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -63,6 +63,31 @@ function lineFor(output, name) {
     const line = output.split('\n').find((row) => row.startsWith(name));
     assert.ok(line, `missing ${name} in\n${output}`);
     return line;
+}
+
+function checkWithReply(stdout, status = 0) {
+    const dir = mkdtempSync(join(tmpdir(), 'tw-d1-reply-'));
+    mkdirSync(join(dir, 'migrations'));
+    mkdirSync(join(dir, 'node_modules/.bin'), { recursive: true });
+    for (const name of migrations) {
+        copyFileSync(join(root, 'migrations', name), join(dir, 'migrations', name));
+    }
+    const fake = join(dir, 'node_modules/.bin/wrangler');
+    writeFileSync(fake, `#!/usr/bin/env node
+process.stdout.write(${JSON.stringify(stdout)});
+process.exit(${status});
+`);
+    chmodSync(fake, 0o755);
+    return run('node', [join(root, 'scripts/db/check-db.mjs'), '--local', '--persist-to', dir], { cwd: dir });
+}
+
+function assertUnread(result) {
+    const output = `${result.stdout}${result.stderr}`;
+    assert.equal(result.status, 2, output);
+    assert.match(output, /The database could not be read and nothing was decided\./);
+    assert.equal(output.includes('RUN THIS FILE'), false, output);
+    assert.equal(output.includes('DONE'), false, output);
+    assert.equal(output.includes('RECORD ONLY'), false, output);
 }
 
 describe('database check tools', () => {
@@ -139,5 +164,23 @@ describe('database check tools', () => {
         const result = checkLocal(persist);
         assert.equal(result.status, 0, result.stdout + result.stderr);
         assert.equal(fileHash(db), before);
+    });
+
+    it('stops when the database reply has success set to false', () => {
+        assertUnread(checkWithReply(JSON.stringify([{ results: [], success: false }])));
+    });
+
+    it('stops when the database reply is empty', () => {
+        assertUnread(checkWithReply(''));
+    });
+
+    it('still reports DONE for a normal database reply', () => {
+        const persist = persistDir();
+        for (const name of migrations) applyMakeStep(persist, 'run', name);
+        const result = checkLocal(persist);
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        for (const name of migrations) {
+            assert.match(lineFor(result.stdout, name), /PRESENT\s+recorded: yes\s+-> DONE/);
+        }
     });
 });

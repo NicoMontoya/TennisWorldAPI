@@ -12,15 +12,26 @@ const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i < 0 ? '' : args[i + 1]; };
 const where = args.includes('--local') ? ['--local', '--persist-to', opt('--persist-to')] : ['--remote'];
 
+function unread() {
+    console.error('The database could not be read and nothing was decided.');
+    process.exit(2);
+}
+
 function select(sql) {
     if (!/^SELECT /.test(sql) || sql.includes(';')) throw new Error('SELECT only');
     const r = spawnSync('./node_modules/.bin/wrangler', ['d1', 'execute', 'tennisworld', ...where, '--json', '--command', sql], { encoding: 'utf8' });
-    const at = r.stdout.indexOf('[');
-    if (r.status !== 0 || at < 0) {
-        console.error('Could not read the database. Nothing was changed.\n' + (r.stderr || r.stdout).slice(0, 800));
-        process.exit(2);
+    const stdout = r.stdout || '';
+    const at = stdout.indexOf('[');
+    if (r.status !== 0 || at < 0) unread();
+    let parsed;
+    try {
+        parsed = JSON.parse(stdout.slice(at));
+    } catch {
+        unread();
     }
-    return JSON.parse(r.stdout.slice(at))[0].results;
+    const reply = Array.isArray(parsed) ? parsed[0] : null;
+    if (!reply || reply.success !== true || !Array.isArray(reply.results)) unread();
+    return reply.results;
 }
 
 const clean = (sql) => sql.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').replace(/ IF NOT EXISTS/i, '').replace(/ ?([(),;]) ?/g, '$1').replace(/;$/, '').trim();

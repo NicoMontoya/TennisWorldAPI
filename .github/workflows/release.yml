@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: Release attempt
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tennisworld-release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out TennisWorldAPI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldAPI
+          ref: master
+          path: TennisWorldAPI
+          persist-credentials: false
+
+      - name: Check out TennisWorldUI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldUI
+          ref: master
+          path: TennisWorldUI
+          persist-credentials: false
+
+      - name: Record the checked-out commits
+        id: heads
+        env:
+          API_DIR: ${{ github.workspace }}/TennisWorldAPI
+          UI_DIR: ${{ github.workspace }}/TennisWorldUI
+        run: |
+          api=$(git -C "$API_DIR" rev-parse HEAD)
+          ui=$(git -C "$UI_DIR" rev-parse HEAD)
+          if ! printf '%s\n' "$api" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s\n' "$ui" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Released commits must be 40 hex characters."
+            exit 1
+          fi
+          echo "Released api=$api ui=$ui"
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "ui=$ui" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install API dependencies from the lockfile
+        working-directory: TennisWorldAPI
+        run: npm ci
+
+      - name: Install UI dependencies from the lockfile
+        working-directory: TennisWorldUI
+        run: npm ci
+
+      - name: Run the API suite
+        working-directory: TennisWorldAPI
+        run: npm test
+
+      - name: Run the UI suite
+        working-directory: TennisWorldUI
+        run: ./node_modules/.bin/vitest run && node --test components/BracketPicks.test.js
+
+      - name: Stop unless every migration file is on the applied list
+        working-directory: TennisWorldAPI
+        run: node --input-type=module -e "import { assertMigrationsListed } from './scripts/release/migrations.mjs'; assertMigrationsListed(process.cwd());"
+
+      - name: Dry-run the Worker with lockfile Wrangler
+        working-directory: TennisWorldAPI
+        env:
+          RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
+          RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
+        run: ./node_modules/.bin/wrangler deploy --dry-run --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
+
+      - name: Fail if the dry-run asset list contains .git or .github
+        working-directory: TennisWorldAPI
+        run: node --input-type=module -e "import { assertPublicAssetsSafe } from './scripts/release/assets.mjs'; assertPublicAssetsSafe('../TennisWorldUI');"
+
+  deploy:
+    name: deploy
+    needs: test
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out TennisWorldAPI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldAPI
+          ref: master
+          path: TennisWorldAPI
+          persist-credentials: false
+
+      - name: Check out TennisWorldUI master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicoMontoya/TennisWorldUI
+          ref: master
+          path: TennisWorldUI
+          persist-credentials: false
+
+      - name: Record the checked-out commits
+        id: heads
+        env:
+          API_DIR: ${{ github.workspace }}/TennisWorldAPI
+          UI_DIR: ${{ github.workspace }}/TennisWorldUI
+        run: |
+          api=$(git -C "$API_DIR" rev-parse HEAD)
+          ui=$(git -C "$UI_DIR" rev-parse HEAD)
+          if ! printf '%s\n' "$api" | grep -Eq '^[0-9a-f]{40}$' || ! printf '%s\n' "$ui" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Released commits must be 40 hex characters."
+            exit 1
+          fi
+          echo "Released api=$api ui=$ui"
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "ui=$ui" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install API dependencies from the lockfile
+        working-directory: TennisWorldAPI
+        run: npm ci
+
+      - name: Install UI dependencies from the lockfile
+        working-directory: TennisWorldUI
+        run: npm ci
+
+      - name: Run the API suite
+        working-directory: TennisWorldAPI
+        run: npm test
+
+      - name: Run the UI suite
+        working-directory: TennisWorldUI
+        run: ./node_modules/.bin/vitest run && node --test components/BracketPicks.test.js
+
+      - name: Stop unless every migration file is on the applied list
+        working-directory: TennisWorldAPI
+        run: node --input-type=module -e "import { assertMigrationsListed } from './scripts/release/migrations.mjs'; assertMigrationsListed(process.cwd());"
+
+      - name: Dry-run the Worker with lockfile Wrangler
+        working-directory: TennisWorldAPI
+        env:
+          RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
+          RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
+        run: ./node_modules/.bin/wrangler deploy --dry-run --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
+
+      - name: Fail if the dry-run asset list contains .git or .github
+        working-directory: TennisWorldAPI
+        run: node --input-type=module -e "import { assertPublicAssetsSafe } from './scripts/release/assets.mjs'; assertPublicAssetsSafe('../TennisWorldUI');"
+
+      - name: wrangler deploy
+        working-directory: TennisWorldAPI
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RELEASED_API_SHA: ${{ steps.heads.outputs.api }}
+          RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
+        run: |
+          missing=0
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN"
+            missing=1
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "CLOUDFLARE_ACCOUNT_ID"
+            missing=1
+          fi
+          if [ "$missing" -eq 1 ]; then
+            exit 1
+          fi
+          ./node_modules/.bin/wrangler deploy --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
+
+      - name: Recheck both master heads
+        working-directory: TennisWorldAPI
+        env:
+          DEPLOYED_API_SHA: ${{ steps.heads.outputs.api }}
+          DEPLOYED_UI_SHA: ${{ steps.heads.outputs.ui }}
+          RELEASE_ATTEMPT: ${{ inputs.attempt }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/recheck.mjs
+
+      - name: Smoke-check the live site
+        working-directory: TennisWorldAPI
+        run: node scripts/release/smoke-cli.mjs
