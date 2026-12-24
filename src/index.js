@@ -21,6 +21,9 @@ import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from '.
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
 import { getCalendarYear } from './calendarYear.js';
+import { refreshActiveEvents } from './eventRefresh.js';
+import { refreshLiveScores } from './liveRefresh.js';
+import { GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -255,10 +258,28 @@ function scheduledInstant(event) {
 }
 
 export async function handleScheduled(env, event) {
-    env = withUpstreamClass(env, UPSTREAM_SCHEDULED);
-    const TOURS = ['ATP', 'WTA'];
-    const results = [];
     const when = scheduledInstant(event);
+    const cron = typeof event?.cron === 'string' ? event.cron : '';
+    const frequent = cron !== '' && cron !== '0 */6 * * *';
+    if (frequent) {
+        env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_LIVE, UPSTREAM_NOW: when };
+        const live = await refreshLiveScores(env, when);
+        console.log('[cron] live refresh complete:', live.ok ? 'ok' : 'skip');
+        return;
+    }
+
+    // Draws and results before rankings, so a short day keeps the higher share.
+    env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when };
+    const results = [];
+    try {
+        const refreshed = await refreshActiveEvents(env, when, { live: false });
+        results.push(`events:${refreshed.length}`);
+    } catch (e) {
+        results.push(`events:err:${e.message}`);
+    }
+
+    env = { ...env, UPSTREAM_GROUP: GROUP_RANKINGS };
+    const TOURS = ['ATP', 'WTA'];
     const seedRanks = when.getUTCHours() === RANK_SEED_UTC_HOUR;
 
     for (const tour of TOURS) {
@@ -346,12 +367,8 @@ export default {
         try {
             if (request.method === 'POST') assertJsonSameOrigin(request);
             if (isMemberRoute(pathname)) await assertMember(request, env);
-            const liveResults = pathname === '/api/livescore' || pathname === '/api/fixtures'
-                || pathname === '/api/draws' || pathname === '/api/hub';
-            const chosen = request.method === 'GET'
-                && visitorChoseIdOrDate(new URL(request.url).searchParams);
             const callEnv = request.method === 'GET'
-                ? withPublicRead(withUpstreamClass(env, liveResults && !chosen ? UPSTREAM_RESULTS : UPSTREAM_PUBLIC))
+                ? withPublicRead(withUpstreamClass(env, UPSTREAM_PUBLIC))
                 : env;
             if (request.method === 'GET') {
                 const blocked = await guardPublicGet(request, callEnv, pathname);

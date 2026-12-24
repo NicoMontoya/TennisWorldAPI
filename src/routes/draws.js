@@ -120,6 +120,8 @@ export async function handleDraws(request, env) {
     const cached   = await cache.get(env, ...cacheKey);
     if (cached) return cached.data;
 
+    if (env?.PUBLIC_READ) return serveStoredDraw(env, cacheKey, tournamentKey, tour);
+
     // ── Fetch results, fixtures, and tournament info in parallel ─────────────
     let resultsData, fixturesData, infoData;
     try {

@@ -158,7 +158,7 @@ describe('upstream key and backfill caps', () => {
         expect(tripped.status).toBe(200);
         expect(trippedBody.data[0].matchKey).toBe('88001');
         expect(trippedBody.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
 
         const paths = [
             '/api/fixtures?tour=ATP',
@@ -176,7 +176,7 @@ describe('upstream key and backfill caps', () => {
             expect(body.data).toBeTruthy();
             assertNoSecret(text);
         }
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
         assertNoSecret(logs.join('\n'));
     });
 

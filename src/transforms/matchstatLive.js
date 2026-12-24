@@ -455,35 +455,42 @@ export function applyStickyCompletions(board, previousSeen, liveRows) {
             || (pk && byPair.get(pk));
 
         if (hit) {
-            if (hit.isLive || hit.status === 'Finished') continue;
-            hit.isLive = false;
-            hit.status = 'Finished';
-            hit.stickyComplete = true;
+            if (hit.status === 'Finished' || hit.winner) {
+                hit.isLive = false;
+                hit.status = 'Finished';
+                hit.stickyComplete = true;
+            } else {
+                // Still on court until a stored result says otherwise.
+                hit.isLive = true;
+                hit.status = 'Live';
+            }
             if (lastScores.length && !(hit.setScores || []).length) {
                 hit.setScores = lastScores;
             }
             if (seen.currentGame != null && hit.currentGame == null) {
                 hit.currentGame = seen.currentGame;
             }
-        } else if (lastScores.length || seen.stickyComplete) {
+        } else {
+            const finished = seen.status === 'Finished' || !!seen.winner;
             const added = {
                 matchKey:      seen.matchKey,
                 player1Key:    seen.player1Key,
                 player2Key:    seen.player2Key,
                 player1Name:   seen.player1Name || '',
                 player2Name:   seen.player2Name || '',
-                isLive:        false,
-                status:        'Finished',
+                isLive:        !finished,
+                status:        finished ? 'Finished' : 'Live',
                 setScores:     lastScores,
                 currentGame:   seen.currentGame ?? null,
                 roundId:       seen.roundId,
                 tournamentKey: seen.tournamentKey,
-                stickyComplete: true,
+                stickyComplete: finished,
                 ...(seen.eventType ? { eventType: seen.eventType } : {}),
             };
             result.push(added);
             if (added.matchKey) byKey.set(String(added.matchKey), added);
             if (pk) byPair.set(pk, added);
+            continue;
         }
     }
     return result;

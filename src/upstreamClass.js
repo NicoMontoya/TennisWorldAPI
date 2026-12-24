@@ -4,6 +4,7 @@
 
 import { claimCallSlot } from './callTally.js';
 import { QuotaStopError, rapidDailyCallCap } from './quotaStop.js';
+import { groupCap, groupProvider, higherPriorityGroups } from './feedBudget.js';
 
 export const UPSTREAM_PUBLIC = 'public';
 export const UPSTREAM_RESULTS = 'results';
@@ -60,15 +61,41 @@ export function withPublicRead(env) {
     };
 }
 
+async function tallyCount(env, provider, when) {
+    const day = when.toISOString().slice(0, 10);
+    try {
+        const res = await env.DB.prepare(
+            'SELECT count FROM call_tally WHERE provider = ? AND utc_day = ?',
+        ).bind(provider, day).all();
+        return Number(res?.results?.[0]?.count || 0);
+    } catch {
+        return 0;
+    }
+}
+
+async function assertHigherPriorityReserve(env, group, cap, when) {
+    let reserved = 0;
+    for (const higher of higherPriorityGroups(group)) {
+        const used = await tallyCount(env, groupProvider(higher), when);
+        reserved += Math.max(0, groupCap(higher) - used);
+    }
+    const globalUsed = await tallyCount(env, 'rapidapi', when);
+    if (globalUsed + 1 > cap - reserved) throw new QuotaStopError();
+}
+
 export async function claimRapidSlot(env) {
     const cap = rapidDailyCallCap(env);
     const cls = env?.UPSTREAM_CLASS;
-    if (cls === UPSTREAM_PUBLIC) throw new QuotaStopError();
-    if (cls === UPSTREAM_RESULTS) {
-        await claimCallSlot(env, 'rapidapi-results', resultsShare(cap));
-        if (resultsShare(cap) <= 0) throw new QuotaStopError();
+    if (cls === UPSTREAM_PUBLIC || cls === UPSTREAM_RESULTS) throw new QuotaStopError();
+    const group = env?.UPSTREAM_GROUP;
+    const when = env?.UPSTREAM_NOW instanceof Date ? env.UPSTREAM_NOW : new Date();
+    if (cls === UPSTREAM_SCHEDULED) {
+        const limit = groupCap(group);
+        if (limit <= 0) throw new QuotaStopError();
+        await assertHigherPriorityReserve(env, group, cap, when);
+        await claimCallSlot(env, groupProvider(group), limit, when);
     }
-    await claimCallSlot(env, 'rapidapi', cap);
+    await claimCallSlot(env, 'rapidapi', cap, when);
 }
 
 export async function refusePublicUpstream(env) {

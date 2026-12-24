@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import worker from './index.js';
 import { cache } from './cache.js';
+import { TTL } from './config.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN } from './fetchedAt.js';
 import { resetLivescoreFetchMemoryForTests } from './routes/livescore.js';
 
@@ -124,6 +125,15 @@ function installUpstreamError() {
     return calls;
 }
 
+async function seedBoard(env, fetchedAt = FIRST) {
+    await env.TENNIS_CACHE.put('tw:livescore3:ATP:all', JSON.stringify({
+        data: BOARD,
+        fetchedAt,
+        cachedAt: fetchedAt,
+        stale: false,
+    }));
+}
+
 async function seedStale(env, fetchedAt = ORIGINAL) {
     await env.TENNIS_CACHE.put('tw:livescore3:ATP:all:stale', JSON.stringify({
         data: BOARD,
@@ -175,6 +185,7 @@ describe('X-Fetched-At', () => {
     it('fresh upstream fetch sets X-Fetched-At to that fetch time', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const body = await res.json();
         expect(res.status).toBe(200);
@@ -187,6 +198,7 @@ describe('X-Fetched-At', () => {
     it('edge-cache hit returns the original X-Fetched-At', async () => {
         const calls = installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const first = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const firstBody = await first.json();
         assertFetchedAt(first, FIRST);
@@ -214,6 +226,7 @@ describe('X-Fetched-At', () => {
             cachedAt: FIRST,
             stale: false,
         }));
+        await seedBoard(env);
         puts.length = 0;
 
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
@@ -222,7 +235,6 @@ describe('X-Fetched-At', () => {
         assertFetchedAt(res, FIRST);
         expect(Array.isArray(body.data)).toBe(true);
         expect(puts).toEqual([]);
-        expect([...env.TENNIS_CACHE._store.keys()].filter(k => String(k).includes('livescore'))).toEqual([]);
     });
 
     it('ignores a KV stale copy and does not put while resolving the fetch time', async () => {
@@ -244,12 +256,13 @@ describe('X-Fetched-At', () => {
         assertFetchedAt(res, LIVESCORE_FETCHED_AT_UNKNOWN);
         expect(body.data).toEqual([]);
         expect(puts).toEqual([]);
-        expect(calls.length).toBeGreaterThan(0);
+        expect(calls.length).toBe(0);
     });
 
     it('hard-stop fallback returns the original X-Fetched-At from the edge entry and does not fetch', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         assertFetchedAt(filled, FIRST);
@@ -269,6 +282,7 @@ describe('X-Fetched-At', () => {
     it('upstream error fallback returns the original X-Fetched-At from isolate memory', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         assertFetchedAt(filled, FIRST);
 
@@ -287,6 +301,7 @@ describe('X-Fetched-At', () => {
     it('uses the last saved list from isolate memory when the edge copies are gone', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         assertFetchedAt(filled, FIRST);
@@ -309,6 +324,8 @@ describe('X-Fetched-At', () => {
         installUpstream();
         const env = mockEnv();
         const puts = trackPuts(env);
+        await seedBoard(env);
+        await cache.setEdge(60, BOARD, 'livescore3', 'ATP', 'all', 'seen');
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         expect(filledBody.data.some(m => m.isLive)).toBe(true);
@@ -337,6 +354,7 @@ describe('X-Fetched-At', () => {
         installUpstream();
         const env = mockEnv();
         const puts = trackPuts(env);
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         expect(filledBody.data.some(m => m.isLive)).toBe(true);
@@ -379,6 +397,8 @@ describe('X-Fetched-At', () => {
     it('does not cache an empty board on the primary edge key during fallback', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
+        await cache.setEdge(TTL.livescoreSeen, BOARD, 'livescore3', 'ATP', 'all', 'last', { fetchedAt: FIRST });
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         expect(filledBody.data.some(m => m.isLive)).toBe(true);
@@ -407,6 +427,8 @@ describe('X-Fetched-At', () => {
         installUpstream();
         const env = mockEnv();
         const puts = trackPuts(env);
+        await seedBoard(env);
+        await cache.setEdge(60, BOARD, 'livescore3', 'ATP', 'all', 'seen');
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         expect(filledBody.data.some(m => m.isLive)).toBe(true);
@@ -426,12 +448,13 @@ describe('X-Fetched-At', () => {
         expect(puts).toEqual([]);
         expect(env.TENNIS_CACHE._store.has('tw:livescore3:ATP:all:done')).toBe(false);
         expect(seenSnapshot()).toBe(seenBefore);
-        expect(calls.length).toBeGreaterThan(0);
+        expect(calls.length).toBe(0);
     });
 
     it('a KV read error falls back instead of returning 500', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         const filledBody = await filled.json();
         assertFetchedAt(filled, FIRST);
@@ -451,6 +474,7 @@ describe('X-Fetched-At', () => {
     it('a thrown livescore error keeps the isolate fetch time', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const filled = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         assertFetchedAt(filled, FIRST);
 
@@ -501,6 +525,7 @@ describe('X-Fetched-At', () => {
     it('exposes X-Fetched-At only when the request is cross-origin', async () => {
         installUpstream();
         const env = mockEnv();
+        await seedBoard(env);
         const res = await worker.fetch(get('/api/livescore?tour=ATP', 'http://localhost:3000'), env);
         assertFetchedAt(res, FIRST);
         expect(res.headers.get('Access-Control-Expose-Headers')).toBe('X-Fetched-At');

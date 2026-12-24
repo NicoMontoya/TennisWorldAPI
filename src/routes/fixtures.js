@@ -154,6 +154,10 @@ export async function handleFixtures(request, env) {
         if (cached.data.length === 0) return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
     }
 
+    if (env?.PUBLIC_READ) {
+        return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
+    }
+
     try {
         const data = await pullFixtures(env, query);
         const live = data.filter(row => row?.matchKey);

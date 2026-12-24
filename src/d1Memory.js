@@ -203,6 +203,10 @@ export function createMemoryD1() {
                 .filter(row => ids.has(String(row.player_key)))
                 .map(row => ({ ...row }));
         }
+        if (sql.includes('FROM call_tally')) {
+            const row = tables.call_tally.find(item => item.provider === args[0] && item.utc_day === args[1]);
+            return row ? [{ count: row.count }] : [];
+        }
         if (sql.includes('FROM picks')) {
             let rows = tables.picks;
             if (sql.includes('member_id = ?') && sql.includes('match_key = ?')) {

@@ -138,11 +138,14 @@ export const cache = {
      * KV put failures are swallowed — callers still hold `value`.
      */
     async set(env, ttlSeconds, value, ...keyParts) {
+        const fetched = takeFetchedAtOption(keyParts);
+        keyParts = fetched.parts;
         const { parts, opts } = takeSetOptions(keyParts);
         const key      = buildKey(...parts);
         const staleKey = buildKey(...parts, 'stale');
         const cachedAt = new Date().toISOString();
         const payload  = { data: value, cachedAt, stale: false };
+        if (typeof fetched.fetchedAt === 'string' && fetched.fetchedAt) payload.fetchedAt = fetched.fetchedAt;
 
         // Layer 1: edge — already fail-soft (local dev / Cache API down)
         await edgePut(key, payload, ttlSeconds);

@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
-import { resultsShare, SCHEDULE_RESERVE } from '../upstreamClass.js';
+import {
+    EVENT_RESULTS_CAP,
+    LIVE_SCORES_CAP,
+    MATCH_SCHEDULE_CAP,
+    RANKINGS_CALENDAR_CAP,
+} from '../feedBudget.js';
 import { rapidDailyCallCap } from '../quotaStop.js';
 
 const ROUTES = [
@@ -120,8 +125,7 @@ describe('public GET reserved budget', () => {
         const env = mockEnv();
         const cap = rapidDailyCallCap(env);
         expect(cap).toBe(50);
-        expect(SCHEDULE_RESERVE).toBe(36);
-        expect(resultsShare(cap)).toBe(14);
+        expect(MATCH_SCHEDULE_CAP + RANKINGS_CALENDAR_CAP + EVENT_RESULTS_CAP + LIVE_SCORES_CAP).toBe(48);
 
         for (const base of ROUTES) {
             for (let i = 0; i < 60; i++) {
@@ -136,11 +140,12 @@ describe('public GET reserved budget', () => {
             }
         }
 
-        const used = tally(env, 'rapidapi');
-        expect(used).toBeLessThanOrEqual(resultsShare(cap));
-        expect(cap - used).toBeGreaterThanOrEqual(SCHEDULE_RESERVE);
-        expect(tally(env, 'rapidapi-results')).toBeLessThanOrEqual(resultsShare(cap));
-        expect(env.TENNIS_CACHE._puts).toEqual([]);
+        expect(tally(env, 'rapidapi')).toBe(0);
+        expect(tally(env, 'rapidapi-rankings')).toBe(0);
+        expect(tally(env, 'rapidapi-events')).toBe(0);
+        expect(tally(env, 'rapidapi-live')).toBe(0);
+        expect(tally(env, 'rapidapi-schedule')).toBe(0);
+        expect(env.TENNIS_CACHE._puts.filter(key => key !== 'tw:quota:stop:v1')).toEqual([]);
     }, 60000);
 
     it('keeps the reserved share intact for valid stored parameters', async () => {
@@ -182,9 +187,9 @@ describe('public GET reserved budget', () => {
                 }), env);
             }
         }
-        const cap = rapidDailyCallCap(env);
-        const used = tally(env, 'rapidapi');
-        expect(cap - used).toBeGreaterThanOrEqual(SCHEDULE_RESERVE);
+        expect(tally(env, 'rapidapi')).toBe(0);
+        expect(tally(env, 'rapidapi-events')).toBe(0);
+        expect(tally(env, 'rapidapi-live')).toBe(0);
     }, 60000);
 
     it('returns coverage none for an unknown id or date and spends nothing', async () => {

@@ -69,7 +69,7 @@ function emptyFor(pathname) {
         return { h2hMatches: [], surfaceSplits: { all: { p1wins: 0, p2wins: 0 } } };
     }
     if (pathname === '/api/predict') {
-        return { probA: null, probB: null, confidence: 'low', drivers: [], modelVersion: 'v0.1', partial: true };
+        return { probA: null, probB: null, confidence: 'low', drivers: [], modelVersion: 'v0.1.1', partial: true };
     }
     if (pathname === '/api/player-ranking-history') return { history: [] };
     if (pathname === '/api/rankings-history') {
@@ -97,6 +97,8 @@ export function isEmptyPublicPayload(data) {
     if (Array.isArray(data.points) && data.points.length === 0) return true;
     if (data.featuredMatch == null && data.tournament == null && 'featuredMatch' in data) return true;
     if (data.probA == null && data.probB == null && 'probA' in data) return true;
+    if ('titles' in data && 'wins' in data && data.wins === 0 && data.losses === 0
+        && Array.isArray(data.form) && data.form.length === 0) return true;
     return false;
 }
 

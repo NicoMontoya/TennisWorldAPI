@@ -219,6 +219,10 @@ export async function handleLivescore(request, env) {
         return stampFetchedAt(cached.data, at);
     }
 
+    if (env?.PUBLIC_READ) {
+        return serveLivescoreFallback(cacheKey);
+    }
+
     const now      = new Date();
     const todayStr = now.toISOString().split('T')[0];
     // Worker clock at the first successful upstream response in this fill.

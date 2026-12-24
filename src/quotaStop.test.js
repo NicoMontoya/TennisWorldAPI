@@ -579,8 +579,8 @@ describe('RapidAPI quota hard stop', () => {
         for (const [k, v] of liveRes.headers) {
             expect(`${k}: ${v}`).not.toMatch(LEAK);
         }
-        expect(discovered.length).toBeGreaterThan(0);
-        expect(flagPuts(open)).toHaveLength(1);
+        expect(discovered.length).toBe(0);
+        expect(flagPuts(open)).toHaveLength(0);
         assertLogsClean();
     });
 });

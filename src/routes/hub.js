@@ -112,6 +112,19 @@ export async function handleHub(request, env) {
     const best = active[0];
     const tournamentId = String(best.id);
 
+    if (env?.PUBLIC_READ) {
+        const live = await cache.get(env, 'livescore3', tour, 'all');
+        const rows = Array.isArray(live?.data) ? live.data.filter(row => String(row?.tournamentKey || '') === tournamentId || !row?.tournamentKey) : [];
+        const featuredMatch = rows.find(row => row?.isLive) || rows.find(row => row?.status === 'Not Started') || null;
+        return overlayHubFromLivescoreCache(env, tour, {
+            tournament: { key: tournamentId, name: best.name || '', tier: best.tier || '' },
+            featuredMatch,
+            recentResults: rows.filter(row => row?.status === 'Finished').slice(0, 8),
+            todaysMatches: rows.filter(row => row?.status !== 'Finished').slice(0, 12),
+            h2h: null,
+        });
+    }
+
     // 2. Fetch draws data (results + fixtures) for this tournament
     let resultsData, fixturesData;
     try {
