@@ -35,6 +35,18 @@ export async function getCalendarYear(env, tourRaw, yearRaw, now = new Date()) {
     const cached = await cache.get(env, KEY, tour, year);
     if (cached?.data) return cached.data;
 
+    if (env?.UPSTREAM_CLASS && env.UPSTREAM_CLASS !== 'scheduled') {
+        const stale = await cache.getStale(env, KEY, tour, year);
+        if (stale?.data && typeof stale.data === 'object') {
+            return {
+                ...stale.data,
+                source: 'stale',
+                fetchedAt: stale.cachedAt || null,
+            };
+        }
+        return { data: [] };
+    }
+
     try {
         const cal = await rapidAPI.calendar(env, tour, year);
         const rows = Array.isArray(cal?.data) ? cal.data : (Array.isArray(cal) ? cal : []);

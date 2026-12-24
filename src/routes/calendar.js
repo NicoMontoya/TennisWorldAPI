@@ -139,6 +139,7 @@ export async function handleCalendar(request, env) {
     }
 
     const merged = pages.flatMap(pageRows);
+    if (!merged.length) return serveStoredCalendar(env, tour, dateStart, dateStop, pages);
     return shapeCalendar(merged, dateStart, dateStop);
 }
 

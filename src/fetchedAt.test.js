@@ -466,7 +466,7 @@ describe('X-Fetched-At', () => {
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         expect(res.status).toBe(429);
         assertFetchedAt(res, FIRST);
-        expect(await res.json()).toEqual({ ok: false, error: 'Too many requests. Please try again shortly.' });
+        expect(await res.json()).toEqual({ ok: false, error: 'Too many requests. Try again in 60s.' });
     });
 
     it('uses the epoch when no fetch time is known and the board is empty', async () => {

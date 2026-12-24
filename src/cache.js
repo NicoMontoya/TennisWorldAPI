@@ -147,6 +147,10 @@ export const cache = {
         // Layer 1: edge — already fail-soft (local dev / Cache API down)
         await edgePut(key, payload, ttlSeconds);
 
+        // Public reads may refresh the edge copy. Only scheduled or admin
+        // work writes KV.
+        if (env?.PUBLIC_READ) return;
+
         // Layer 2: KV with TTL. Fail-soft so Free-tier quota exhaustion
         // ("KV put() limit exceeded for the day.") cannot 500 the request.
         try {

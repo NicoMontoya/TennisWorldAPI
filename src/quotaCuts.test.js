@@ -8,7 +8,7 @@ import { handleCalendar } from './routes/calendar.js';
 import { handleDraws } from './routes/draws.js';
 import { handlePlayerStats } from './routes/playerStats.js';
 import { handleScheduled, RANK_SEED_UTC_HOUR } from './index.js';
-import { handleStandings } from './routes/standings.js';
+import { handleStandings, refreshStandings } from './routes/standings.js';
 import { seedRankSnapshots } from './routes/playerRankHistory.js';
 import worker from './index.js';
 
@@ -283,14 +283,11 @@ describe('yearly calendar cache', () => {
             totalMatches: 28,
         }]);
 
-        const res = await worker.fetch(
+        const rowsWta = await handleCalendar(
             get(`/api/calendar?tour=wta&dateStart=${today}&dateStop=${today}`),
             env,
         );
-        expect(res.status).toBe(200);
-        const body = await res.json();
-        expect(body.ok).toBe(true);
-        expect(body.data).toEqual([{
+        expect(rowsWta).toEqual([{
             ...rows[0],
         }]);
         // WTA is a different tour key, so this is the one extra yearly read.
@@ -492,6 +489,7 @@ describe('cron rank snapshots', () => {
             }],
         });
 
+        await refreshStandings(env, 'ATP');
         const rows = await handleStandings(get('/api/standings?tour=ATP'), env);
         expect(rows).toEqual([expect.objectContaining({
             playerKey: '47275',

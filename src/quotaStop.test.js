@@ -552,15 +552,13 @@ describe('RapidAPI quota hard stop', () => {
             }
             const body = JSON.parse(text);
             if (path.includes('/hub')) {
-                expect(res.status).toBe(500);
-                expect(body).toEqual({ ok: false, error: 'Upstream request failed' });
+                expect(res.status).toBe(200);
+                expect(body.ok).toBe(true);
             } else if (path.includes('/draws')) {
                 // Nothing stored: empty draw, not a 500 and not a quota detail.
                 expect(res.status).toBe(200);
-                expect(body).toEqual({
-                    ok: true,
-                    data: { tournamentKey: '20340', name: '', totalMatches: 0, rounds: [] },
-                });
+                expect(body.ok).toBe(true);
+                expect(body.data.rounds).toEqual([]);
             } else {
                 expect(res.status).toBe(200);
                 expect(body.ok).toBe(true);

@@ -4,7 +4,7 @@
 // Entry point. Handles routing, CORS, and error formatting.
 // All business logic lives in src/routes/*.
 
-import { handleStandings }        from './routes/standings.js';
+import { handleStandings, refreshStandings } from './routes/standings.js';
 import { handlePlayerStats }      from './routes/playerStats.js';
 import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js';
 import { handleFixtures }         from './routes/fixtures.js';
@@ -41,6 +41,8 @@ import { handleCreateInvite, handleRevokeInvite, handleListInvites } from './rou
 import { handleFavorites, handleFavoritesToggle }              from './routes/favorites.js';
 import { handlePicksOpen, handlePicksSave, handlePicksMine, handleLeaderboard } from './routes/picks.js';
 import { handlePredict }      from './routes/predict.js';
+import { guardPublicGet, isEmptyPublicPayload } from './publicGetGuard.js';
+import { UPSTREAM_PUBLIC, UPSTREAM_RESULTS, UPSTREAM_SCHEDULED, visitorChoseIdOrDate, withPublicRead, withUpstreamClass } from './upstreamClass.js';
 import { handleBracketSave, handleBracketMine, handleBracketLeaders, handleBracketPublic } from './routes/userBrackets.js';
 
 // ── Route table (GET) ─────────────────────────────────────────────────────────
@@ -253,6 +255,7 @@ function scheduledInstant(event) {
 }
 
 export async function handleScheduled(env, event) {
+    env = withUpstreamClass(env, UPSTREAM_SCHEDULED);
     const TOURS = ['ATP', 'WTA'];
     const results = [];
     const when = scheduledInstant(event);
@@ -261,8 +264,7 @@ export async function handleScheduled(env, event) {
     for (const tour of TOURS) {
         // Standings every run. Rank snapshots only at RANK_SEED_UTC_HOUR.
         try {
-            const req  = new Request(`https://placeholder/api/standings?tour=${tour}`);
-            const data = await handleStandings(req, env);
+            const data = await refreshStandings(env, tour);
             results.push(`standings:${tour}:ok`);
             if (seedRanks && Array.isArray(data)) {
                 await seedRankSnapshots(env, tour, data.slice(0, 50));
@@ -344,7 +346,20 @@ export default {
         try {
             if (request.method === 'POST') assertJsonSameOrigin(request);
             if (isMemberRoute(pathname)) await assertMember(request, env);
-            const data = await handler(request, env);
+            const liveResults = pathname === '/api/livescore' || pathname === '/api/fixtures'
+                || pathname === '/api/draws' || pathname === '/api/hub';
+            const chosen = request.method === 'GET'
+                && visitorChoseIdOrDate(new URL(request.url).searchParams);
+            const callEnv = request.method === 'GET'
+                ? withPublicRead(withUpstreamClass(env, liveResults && !chosen ? UPSTREAM_RESULTS : UPSTREAM_PUBLIC))
+                : env;
+            if (request.method === 'GET') {
+                const blocked = await guardPublicGet(request, callEnv, pathname);
+                if (blocked?.empty) {
+                    return jsonResponse({ ok: true, data: blocked.data, coverage: 'none' }, 200, env, request);
+                }
+            }
+            const data = await handler(request, callEnv);
             const cookies = takeSetCookies(data);
             // Scores polls /api/livescore and still expects data to be the match
             // array. The upstream time is a response header, not a body field.
@@ -355,6 +370,7 @@ export default {
             const body = { ok: true, data };
             const asOf = readAsOf(data);
             if (asOf) body.asOf = asOf;
+            if (request.method === 'GET' && isEmptyPublicPayload(data) && !asOf) body.coverage = 'none';
             return jsonResponse(body, 200, env, request, extra, cookies);
         } catch (err) {
             return errorResponse(err, request, env, pathname);

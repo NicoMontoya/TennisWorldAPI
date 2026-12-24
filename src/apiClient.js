@@ -32,6 +32,7 @@ import {
     QuotaStopError,
 } from './quotaStop.js';
 import { claimCallSlot } from './callTally.js';
+import { claimApiTennisSlot, claimRapidSlot } from './upstreamClass.js';
 import {
     isApiTennisStopActive,
     tripApiTennisOn429,
@@ -88,8 +89,11 @@ function sleep(ms) {
 async function fetchWithRetry(urlStr, env, attempt = 1) {
     // Count this attempt before fetch. A thrown counter read/write must not
     // reach the network. QuotaStopError is not retried.
+    if (env?.UPSTREAM_CLASS === 'public') {
+        throw new QuotaStopError();
+    }
     if (apiTennisHardStopMode(env) === 'on') {
-        await claimCallSlot(env, 'api-tennis', apiTennisDailyCap(env));
+        await claimApiTennisSlot(env, apiTennisDailyCap(env));
     }
     let res;
     try {
@@ -196,9 +200,12 @@ async function rapidFetch(env, path) {
         throw new QuotaStopError();
     }
     // Global D1 cap. No row, or a thrown claim, means do not fetch.
+    if (env?.UPSTREAM_CLASS === 'public') {
+        throw new QuotaStopError();
+    }
     if (hardStopMode(env) === 'on') {
         try {
-            await claimCallSlot(env, 'rapidapi', rapidDailyCallCap(env));
+            await claimRapidSlot(env);
         } catch (err) {
             console.warn('[quota] hard stop active');
             if (isQuotaStop(err)) throw err;
