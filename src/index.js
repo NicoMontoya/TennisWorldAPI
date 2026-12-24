@@ -20,7 +20,7 @@ import { handlePlayerHistory }     from './routes/playerHistory.js';
 import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from './routes/vintage.js';
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
-import { getCalendarYear } from './calendarYear.js';
+import { getCalendarYear, calendarYearsToWarm } from './calendarYear.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -240,7 +240,8 @@ function corsHeaders(env, request) {
 // scheduled UTC hour is 12, and only for a feed ranking date that is not
 // already stored (no rewrite of the same week).
 // The calendar warm used to call /api/calendar with a date window nobody
-// else requests; it now fills getCalendarYear for the current year.
+// else requests; it now fills getCalendarYear for the current year and the
+// next year, so a December rollover does not wait on a visitor request.
 export const RANK_SEED_UTC_HOUR = 12;
 
 function scheduledInstant(event) {
@@ -275,7 +276,9 @@ export async function handleScheduled(env, event) {
         }
 
         try {
-            await getCalendarYear(env, tour, when.getFullYear(), when);
+            for (const year of calendarYearsToWarm(when)) {
+                await getCalendarYear(env, tour, year, when);
+            }
             results.push(`calendar:${tour}:ok`);
         } catch (e) {
             results.push(`calendar:${tour}:err:${e.message}`);

@@ -1,7 +1,7 @@
 import { cache }    from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { getCalendarYear } from '../calendarYear.js';
+import { getCalendarYear, calendarYearsAround } from '../calendarYear.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, stampFetchedAt } from '../fetchedAt.js';
 import { parseTour, parseTournamentKey, rateLimit } from '../security.js';
 import {
@@ -116,8 +116,7 @@ function mapResultRow(r, { tid, tournamentName, seedMap, todayStr, tour }) {
 }
 
 async function loadCalendar(env, tour, now) {
-    const year = now.getFullYear();
-    const years = now.getMonth() === 0 ? [year - 1, year] : [year];
+    const years = calendarYearsAround(now);
     const pages = await Promise.all(years.map(y => getCalendarYear(env, tour, y, now)));
     const items = [];
     for (const p of pages) items.push(...(p?.data || []));

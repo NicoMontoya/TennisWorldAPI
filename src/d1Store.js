@@ -135,7 +135,33 @@ async function runStatements(env, statements) {
     }
 }
 
-async function writeRows(env, table, rows, { replace = false, tour, fetchedAt } = {}) {
+function payloadYear(payload) {
+    const raw = typeof payload === 'string' ? parsePayload(payload) : payload;
+    const date = raw?.date || raw?.startDate || '';
+    const year = String(date).slice(0, 4);
+    return /^\d{4}$/.test(year) ? year : '';
+}
+
+async function deleteStaleTournamentYear(env, tour, year, fetchedAt) {
+    const results = await selectAll(
+        env,
+        `SELECT payload, fetched_at FROM tournaments WHERE tour = ?`,
+        tour,
+    );
+    if (!results) return;
+    for (const row of results) {
+        if (!(row?.fetched_at < fetchedAt)) continue;
+        const payload = parsePayload(row.payload);
+        if (payloadYear(payload) !== String(year)) continue;
+        const key = payload?.id == null || payload.id === '' ? '' : String(payload.id);
+        if (!key) continue;
+        await env.DB.prepare(
+            `DELETE FROM tournaments WHERE tour = ? AND tournament_key = ?`,
+        ).bind(tour, key).run();
+    }
+}
+
+async function writeRows(env, table, rows, { replace = false, tour, fetchedAt, year } = {}) {
     if (!hasDb(env) || !rows.length) return { written: 0 };
     // A full replace that does not fit is skipped entirely so a partial
     // standings or calendar pull cannot delete the previous complete set.
@@ -147,7 +173,9 @@ async function writeRows(env, table, rows, { replace = false, tour, fetchedAt } 
         const bind = INSERT_BINDS[table];
         const statements = slice.map(row => env.DB.prepare(sql).bind(...bind(row)));
         await runStatements(env, statements);
-        if (replace && tour && fetchedAt && (table === 'tournaments' || table === 'standings')) {
+        if (replace && tour && fetchedAt && table === 'tournaments' && year) {
+            await deleteStaleTournamentYear(env, tour, year, fetchedAt);
+        } else if (replace && tour && fetchedAt && (table === 'tournaments' || table === 'standings')) {
             await env.DB.prepare(
                 `DELETE FROM ${table} WHERE tour = ? AND fetched_at < ?`,
             ).bind(tour, fetchedAt).run();
@@ -186,7 +214,7 @@ function maxFetched(results) {
     return best;
 }
 
-export async function rememberTournaments(env, tour, rawItems, { replace = false } = {}) {
+export async function rememberTournaments(env, tour, rawItems, { replace = false, year } = {}) {
     const fetchedAt = new Date().toISOString();
     const rows = [];
     for (const item of rawItems || []) {
@@ -199,7 +227,7 @@ export async function rememberTournaments(env, tour, rawItems, { replace = false
         });
     }
     if (!rows.length) return { written: 0 };
-    return writeRows(env, 'tournaments', rows, { replace, tour, fetchedAt });
+    return writeRows(env, 'tournaments', rows, { replace, tour, fetchedAt, year });
 }
 
 export async function readTournaments(env, tour) {

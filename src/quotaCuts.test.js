@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { cache } from './cache.js';
 import { TTL } from './config.js';
-import { getCalendarYear, calendarYearFor } from './calendarYear.js';
+import { getCalendarYear, calendarYearFor, calendarYearsAround } from './calendarYear.js';
 import { handleLivescore, livescoreTtlFor } from './routes/livescore.js';
 import { handleHub } from './routes/hub.js';
 import { handleCalendar } from './routes/calendar.js';
@@ -332,6 +332,9 @@ describe('livescore TTL stays edge-only', () => {
             data: [{ id: 20340, name: 'US Open', tier: 'Grand Slam', date: `${today}T00:00:00.000Z` }],
         });
         await getCalendarYear(env, 'ATP', year);
+        for (const y of calendarYearsAround(new Date())) {
+            await getCalendarYear(env, 'ATP', y);
+        }
         env.puts.length = 0;
 
         liveEvents.mockResolvedValue([]);
