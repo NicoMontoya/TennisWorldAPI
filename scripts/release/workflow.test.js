@@ -64,4 +64,17 @@ describe('release workflow token placement', () => {
         assert.equal(runCommand(tokenSteps[0].text), DEPLOY_COMMAND);
         assert.equal(tokenSteps[0].name, 'wrangler deploy');
     });
+
+    it('records the checked-out commits before installing and testing', () => {
+        const release = load('release.yml');
+        const deploy = release.split(/^  deploy:/m)[1];
+        const recordAt = deploy.indexOf('Record the checked-out commits');
+        const installAt = deploy.indexOf('Install API dependencies from the lockfile');
+        const testAt = deploy.indexOf('Run the API suite');
+        assert.ok(recordAt > 0);
+        assert.ok(recordAt < installAt);
+        assert.ok(recordAt < testAt);
+        assert.match(deploy, /git -C "\$API_DIR" rev-parse HEAD/);
+        assert.match(deploy, /git -C "\$UI_DIR" rev-parse HEAD/);
+    });
 });

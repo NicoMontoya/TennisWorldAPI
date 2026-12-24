@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readHeads } from './heads.mjs';
+import { readRemoteHeads } from './heads.mjs';
 
 export const MAX_ATTEMPTS = 5;
 
@@ -58,7 +58,7 @@ if (isMain) {
         console.error('Recheck needs the master SHAs that were released.');
         process.exit(1);
     }
-    const current = readHeads();
+    const current = readRemoteHeads();
     console.log(`Released api=${deployed.api} ui=${deployed.ui}`);
     console.log(`Current  api=${current.api} ui=${current.ui}`);
     const decision = decideRecheck({

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertPublicAssetsSafe } from './assets.mjs';
 import { assertMigrationsListed } from './migrations.mjs';
-import { readHeads } from './heads.mjs';
+import { readRemoteHeads } from './heads.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const defaultApiDir = resolve(here, '../..');
@@ -27,7 +27,7 @@ export function preflight() {
     const apiDir = process.env.API_DIR || defaultApiDir;
     const uiDir = process.env.UI_DIR || resolve(apiDir, '../TennisWorldUI');
     assertMigrationsListed(apiDir);
-    const heads = readHeads();
+    const heads = readRemoteHeads();
     console.log(`Master heads api=${heads.api} ui=${heads.ui}`);
     run('npm', ['ci'], { cwd: apiDir });
     run('npm', ['test'], { cwd: apiDir });

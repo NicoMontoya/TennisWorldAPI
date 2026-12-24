@@ -97,6 +97,18 @@ jobs:
           path: TennisWorldUI
           persist-credentials: false
 
+      - name: Record the checked-out commits
+        id: heads
+        env:
+          API_DIR: ${{ github.workspace }}/TennisWorldAPI
+          UI_DIR: ${{ github.workspace }}/TennisWorldUI
+        run: |
+          api=$(git -C "$API_DIR" rev-parse HEAD)
+          ui=$(git -C "$UI_DIR" rev-parse HEAD)
+          echo "Released api=$api ui=$ui"
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "ui=$ui" >> "$GITHUB_OUTPUT"
+
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -129,11 +141,6 @@ jobs:
       - name: Fail if the dry-run asset list contains .git or .github
         working-directory: TennisWorldAPI
         run: node --input-type=module -e "import { assertPublicAssetsSafe } from './scripts/release/assets.mjs'; assertPublicAssetsSafe('../TennisWorldUI');"
-
-      - name: Record the master heads being released
-        id: heads
-        working-directory: TennisWorldAPI
-        run: node scripts/release/heads.mjs
 
       - name: wrangler deploy
         working-directory: TennisWorldAPI
