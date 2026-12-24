@@ -222,7 +222,7 @@ describe('picks leaderboard counting pause', () => {
         expect(on.data).toEqual([]);
     });
 
-    it('a set pause keeps save, lock and grade, and drops picks that lock at or after that time', async () => {
+    it('a set pause keeps save, lock and grade, and the board stays empty', async () => {
         const ada = await seedGradedPair();
         env.PICKS_COUNT_PAUSED_FROM = PAUSE_AT;
 
@@ -252,6 +252,31 @@ describe('picks leaderboard counting pause', () => {
         const exact = await readPick(env, 'pause-ada@example.test', 'exact');
         expect(exact.lock_at).toBe(PAUSE_MS - 15 * 60 * 1000);
         expect(exact.result).toBe('correct');
+    });
+
+    it('every paused setting returns an empty board', async () => {
+        const ada = await seedGradedPair();
+        const cases = [
+            '2099-01-01T00:00:00Z',
+            '2026-01-01T00:00:00Z',
+            undefined,
+            '',
+            '   ',
+            'not-a-utc-time',
+        ];
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        for (const value of cases) {
+            if (value === undefined) delete env.PICKS_COUNT_PAUSED_FROM;
+            else env.PICKS_COUNT_PAUSED_FROM = value;
+            const paused = await board(ada);
+            expect(paused.countingPaused, String(value)).toBe(true);
+            expect(paused.data, String(value)).toEqual([]);
+        }
+        error.mockRestore();
+        env.PICKS_COUNT_PAUSED_FROM = 'off';
+        const on = await board(ada);
+        expect(on.countingPaused).toBe(false);
+        expect(on.data).toEqual([]);
     });
 
     it('an invalid value pauses every pick and logs an error', async () => {

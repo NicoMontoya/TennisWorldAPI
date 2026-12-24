@@ -75,7 +75,7 @@ RAPIDAPI_DAILY_CALL_CAP = "50"
 D1_DAILY_WRITE_BUDGET = "20000"
 # Max rows one POST /api/admin/backfill-last-good call may write. Hard ceiling 200.
 D1_BACKFILL_BATCH = "40"
-# Counting is on only when this is off. A UTC time pauses picks that lock then or later.
+# Counting is on only when this is off. Any other value leaves the leaderboard empty.
 PICKS_COUNT_PAUSED_FROM = "2026-01-01T00:00:00Z"
 
 # ── Scheduled cron triggers ────────────────────────────────────────────────────
