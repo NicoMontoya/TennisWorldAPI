@@ -311,16 +311,42 @@ describe('sprint1 shell routes', () => {
             '/matchup/100-200-300',
             '/matchup/100-<script>',
             '/matchup/SINNER-200',
+            '/matchup/itf/100-200',
+            '/matchup/atp/s100-200',
+            '/matchup/atp/100-100',
         ];
         for (const path of bad) {
             const res = await worker.fetch(new Request(`https://example.test${path}`), env);
             const text = await res.text();
             expect(res.status, path).toBe(404);
-            expect(JSON.parse(text), path).toEqual({ error: 'Not found' });
+            expect(text, path).toContain("We couldn't find this matchup.");
+            expect(text, path).toContain('See rankings');
+            expect(text, path).toContain('href="/rankings"');
             expect(text, path).not.toContain('not-an-id');
             expect(text, path).not.toContain('script');
             expect(text, path).not.toContain('SINNER');
+            expect(text, path).not.toContain('itf');
             expect(res.headers.get('x-robots-tag'), path).toBe('noindex, nofollow');
         }
+    });
+
+    it('serves tour matchup pages and redirects the swapped id order', async () => {
+        const { env } = assetsEnv({
+            'Content-Type': 'text/html; charset=utf-8',
+        });
+        for (const path of ['/matchup/atp/100-200', '/matchup/wta/36558-38911']) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env);
+            expect(res.status, path).toBe(200);
+            expect(await res.text(), path).toBe(HTML_WITH_META);
+        }
+        const swapped = await worker.fetch(new Request('https://example.test/matchup/atp/200-100'), env);
+        expect(swapped.status).toBe(302);
+        expect(swapped.headers.get('location')).toBe('/matchup/atp/100-200');
+        const upper = await worker.fetch(new Request('https://example.test/matchup/WTA/38911-36558'), env);
+        expect(upper.status).toBe(302);
+        expect(upper.headers.get('location')).toBe('/matchup/wta/36558-38911');
+        const old = await worker.fetch(new Request('https://example.test/matchup/200-100'), env);
+        expect(old.status).toBe(200);
+        expect(old.headers.get('location')).toBeNull();
     });
 });

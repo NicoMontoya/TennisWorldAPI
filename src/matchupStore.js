@@ -61,10 +61,16 @@ function parsePayload(raw) {
 }
 
 export async function readRosterProfiles(env, idA, idB) {
-    if (!hasDb(env)) return new Map();
+    if (!hasDb(env)) {
+        const empty = new Map();
+        empty.tours = new Map();
+        empty.byTour = new Map();
+        return empty;
+    }
     const rows = await all(env, SELECT_ROSTER, idA, idB);
     const profiles = new Map();
     const tours = new Map();
+    profiles.byTour = new Map();
     for (const row of rows) {
         const payload = parsePayload(row.payload);
         const id = String(row.player_key || payload?.playerKey || '');
@@ -80,6 +86,12 @@ export async function readRosterProfiles(env, idA, idB) {
             name: typeof payload?.name === 'string' ? payload.name : '',
             rank: Number.isInteger(rank) && rank > 0 ? rank : null,
         };
+        if (!profiles.byTour.has(id)) profiles.byTour.set(id, new Map());
+        const onTour = profiles.byTour.get(id);
+        const prevTour = tour === 'ATP' || tour === 'WTA' ? onTour.get(tour) : null;
+        if (!prevTour || (next.rank != null && (prevTour.rank == null || next.rank < prevTour.rank))) {
+            if (tour === 'ATP' || tour === 'WTA') onTour.set(tour, next);
+        }
         const prev = profiles.get(id);
         if (!prev || (next.rank != null && (prev.rank == null || next.rank < prev.rank))) {
             profiles.set(id, next);
@@ -90,24 +102,33 @@ export async function readRosterProfiles(env, idA, idB) {
 }
 
 export async function readIdMapProfiles(env, idA, idB) {
-    if (!hasDb(env)) return new Map();
+    if (!hasDb(env)) {
+        const empty = new Map();
+        empty.tours = new Map();
+        empty.byTour = new Map();
+        return empty;
+    }
     const rows = await all(env, SELECT_MAP, idA, idB);
     const profiles = new Map();
     const tours = new Map();
+    profiles.byTour = new Map();
     for (const row of rows) {
         const id = String(row.player_id || '');
         if (!id) continue;
         const tour = String(row.tour || '').toUpperCase();
-        if (tour === 'ATP' || tour === 'WTA') {
-            if (!tours.has(id)) tours.set(id, new Set());
-            tours.get(id).add(tour);
-        }
-        if (profiles.has(id)) continue;
-        profiles.set(id, {
+        const next = {
             id,
             name: typeof row.name === 'string' ? row.name : '',
             rank: null,
-        });
+        };
+        if (tour === 'ATP' || tour === 'WTA') {
+            if (!tours.has(id)) tours.set(id, new Set());
+            tours.get(id).add(tour);
+            if (!profiles.byTour.has(id)) profiles.byTour.set(id, new Map());
+            if (!profiles.byTour.get(id).has(tour)) profiles.byTour.get(id).set(tour, next);
+        }
+        if (profiles.has(id)) continue;
+        profiles.set(id, next);
     }
     profiles.tours = tours;
     return profiles;
