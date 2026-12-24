@@ -147,6 +147,67 @@ export function sprint1ShellPath(pathname) {
     return SPRINT1_PATHS.has(bare) ? bare : null;
 }
 
+// Player and tournament pages. New links are /p/{tour}/{id} and /t/{tour}/{id}
+// with a lowercase tour and a digits-only id. Legacy /p/{digits} and
+// /t/{digits} still serve the shell so already-shared links keep working.
+// 'invalid' is a /p or /t path that failed the check; the 404 must not echo
+// the request. null is some other path. Check this before any storage read.
+const ENTITY_TOURS = new Set(['atp', 'wta']);
+const PLAYER_PAGE_ID_RE = /^\d{1,10}$/;
+const TOURNAMENT_PAGE_ID_RE = /^\d{1,20}$/;
+
+function entityIdOk(kind, id) {
+    if (typeof id !== 'string') return false;
+    return kind === 'p' ? PLAYER_PAGE_ID_RE.test(id) : TOURNAMENT_PAGE_ID_RE.test(id);
+}
+
+function entityPathUnsafe(pathname) {
+    if (pathname.includes('//') || pathname.includes('\\') || pathname.includes('..')) return true;
+    if (pathname.includes('%')) return true;
+    for (let i = 0; i < pathname.length; i += 1) {
+        const code = pathname.charCodeAt(i);
+        if (code < 32 || code === 127) return true;
+    }
+    return false;
+}
+
+export function entityShellPath(pathname) {
+    if (typeof pathname !== 'string') return null;
+    if (pathname !== '/p' && pathname !== '/t'
+        && !pathname.startsWith('/p/') && !pathname.startsWith('/t/')) {
+        return null;
+    }
+    if (entityPathUnsafe(pathname)) return 'invalid';
+    let bare = pathname;
+    if (bare.length > 1 && bare.endsWith('/')) bare = bare.slice(0, -1);
+    const parts = bare.split('/');
+    if (parts.length === 3 && (parts[1] === 'p' || parts[1] === 't') && entityIdOk(parts[1], parts[2])) {
+        return 'shell';
+    }
+    if (parts.length === 4
+        && (parts[1] === 'p' || parts[1] === 't')
+        && ENTITY_TOURS.has(parts[2])
+        && entityIdOk(parts[1], parts[3])) {
+        return 'shell';
+    }
+    return 'invalid';
+}
+
+const ENTITY_NOT_FOUND_HTML = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not found</title></head><body><p>This page is not available.</p><p><a href="/today">Today</a></p></body></html>';
+
+function entityNotFoundResponse() {
+    return new Response(ENTITY_NOT_FOUND_HTML, {
+        status: 404,
+        headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': ROBOTS_TAG,
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+        },
+    });
+}
+
 const MATCHUP_NUMERIC_ID_RE = /^\d{1,10}$/;
 const MATCHUP_PAGE_TOURS = new Set(['atp', 'wta']);
 
@@ -361,6 +422,11 @@ export default {
             return headIfNeeded(request, robotsTxtResponse());
         }
 
+        const entityShell = entityShellPath(pathname);
+        if (entityShell === 'invalid'
+            || (entityShell === 'shell' && request.method !== 'GET' && request.method !== 'HEAD')) {
+            return headIfNeeded(request, entityNotFoundResponse());
+        }
         const matchupShell = matchupShellPath(pathname);
         if (matchupShell?.kind === 'invalid') {
             return headIfNeeded(request, matchupNotFoundPage());
@@ -369,7 +435,7 @@ export default {
             return headIfNeeded(request, matchupRedirectResponse(matchupShell.location));
         }
         if ((request.method === 'GET' || request.method === 'HEAD')
-            && (sprint1ShellPath(pathname) || matchupShell?.kind === 'shell')) {
+            && (sprint1ShellPath(pathname) || matchupShell?.kind === 'shell' || entityShell === 'shell')) {
             return headIfNeeded(request, await serveSprint1Shell(request, env, pathname));
         }
 
