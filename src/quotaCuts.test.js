@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { cache } from './cache.js';
 import { TTL } from './config.js';
-import { getCalendarYear, calendarYearFor, calendarYearsAround } from './calendarYear.js';
+import { getCalendarYear, calendarYearFor, calendarYearsAround, refreshCalendarYear } from './calendarYear.js';
 import { handleLivescore, livescoreTtlFor } from './routes/livescore.js';
 import { handleHub } from './routes/hub.js';
 import { handleCalendar } from './routes/calendar.js';
@@ -333,7 +333,7 @@ describe('livescore TTL stays edge-only', () => {
         });
         await getCalendarYear(env, 'ATP', year);
         for (const y of calendarYearsAround(new Date())) {
-            await getCalendarYear(env, 'ATP', y);
+            await refreshCalendarYear(env, 'ATP', y);
         }
         env.puts.length = 0;
 
@@ -404,14 +404,16 @@ describe('cron rank snapshots', () => {
         await handleScheduled(env, { scheduledTime: at(6) });
         const keys = () => [...env.store.keys()];
         expect(keys().some(k => k.startsWith('tw:rank-history:'))).toBe(false);
-        expect(keys()).toContain('tw:standings2:ATP');
-        expect(keys()).toContain('tw:standings2:WTA');
         expect(keys()).toContain(`tw:calendar-year:ATP:${y}`);
         expect(keys()).toContain(`tw:calendar-year:WTA:${y}`);
+
+        await handleScheduled(env, { scheduledTime: Date.UTC(y, 6, 16, 6, 0, 0) });
+        expect(keys()).toContain('tw:standings2:ATP');
+        expect(keys()).toContain('tw:standings2:WTA');
         const rankingCalls = rankingsPaged.mock.calls.length;
         expect(rankingCalls).toBeGreaterThan(0);
 
-        await handleScheduled(env, { scheduledTime: at(12) });
+        await handleScheduled(env, { scheduledTime: Date.UTC(y, 6, 16, 12, 0, 0) });
         expect(keys()).toContain('tw:rank-history:v1:ATP:47275');
         expect(keys()).toContain('tw:rank-history:v1:WTA:12345');
         expect(JSON.parse(env.store.get('tw:rank-history:v1:ATP:47275'))).toEqual([
@@ -423,7 +425,7 @@ describe('cron rank snapshots', () => {
         const later = mockEnv();
         await handleScheduled(later, { scheduledTime: at(18) });
         expect([...later.store.keys()].some(k => k.startsWith('tw:rank-history:'))).toBe(false);
-        expect([...later.store.keys()]).toContain('tw:standings2:ATP');
+        expect([...later.store.keys()]).toContain(`tw:calendar-year:ATP:${y}`);
         expect(globalThis.fetch).not.toHaveBeenCalled();
     });
 
@@ -444,6 +446,7 @@ describe('cron rank snapshots', () => {
             }],
         }));
 
+        await handleScheduled(env, { scheduledTime: Date.UTC(2026, 8, 21, 6, 0, 0) });
         await handleScheduled(env, { scheduledTime: tuesdayNoon });
 
         const atp = JSON.parse(env.store.get('tw:rank-history:v1:ATP:47275'));

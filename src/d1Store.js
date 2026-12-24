@@ -152,7 +152,10 @@ async function deleteStaleTournamentYear(env, tour, year, fetchedAt) {
     for (const row of results) {
         if (!(row?.fetched_at < fetchedAt)) continue;
         const payload = parsePayload(row.payload);
-        if (payloadYear(payload) !== String(year)) continue;
+        const season = payload?.calendarYear && /^\d{4}$/.test(String(payload.calendarYear))
+            ? String(payload.calendarYear)
+            : payloadYear(payload);
+        if (season !== String(year)) continue;
         const key = payload?.id == null || payload.id === '' ? '' : String(payload.id);
         if (!key) continue;
         await env.DB.prepare(
@@ -222,7 +225,7 @@ export async function rememberTournaments(env, tour, rawItems, { replace = false
         rows.push({
             tour,
             tournament_key: String(item.id),
-            payload: JSON.stringify(item),
+            payload: JSON.stringify(year ? { ...item, calendarYear: String(year) } : item),
             fetched_at: fetchedAt,
         });
     }

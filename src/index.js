@@ -4,7 +4,7 @@
 // Entry point. Handles routing, CORS, and error formatting.
 // All business logic lives in src/routes/*.
 
-import { handleStandings }        from './routes/standings.js';
+import { handleStandings, refreshStandings } from './routes/standings.js';
 import { handlePlayerStats }      from './routes/playerStats.js';
 import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js';
 import { handleFixtures }         from './routes/fixtures.js';
@@ -20,7 +20,10 @@ import { handlePlayerHistory }     from './routes/playerHistory.js';
 import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from './routes/vintage.js';
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
-import { getCalendarYear, calendarYearsToWarm } from './calendarYear.js';
+import { getCalendarYear, calendarYearsToWarm, refreshCalendarYear, nextYearProbedToday } from './calendarYear.js';
+import { warmWeekDraws } from './cronDraws.js';
+import { cache } from './cache.js';
+import { readStandings } from './d1Store.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -242,7 +245,39 @@ function corsHeaders(env, request) {
 // The calendar warm used to call /api/calendar with a date window nobody
 // else requests; it now fills getCalendarYear for the current year and the
 // next year, so a December rollover does not wait on a visitor request.
+// A full calendar refresh and a full rankings refresh never share a UTC day.
+// Scheduled calendar, rankings, and draws stay within 25 feed calls a day.
 export const RANK_SEED_UTC_HOUR = 12;
+export const SCHEDULED_CALL_BUDGET = 25;
+const CRON_STATE_KEY = 'cron-schedule';
+const CRON_STATE_TTL = 14 * 24 * 60 * 60;
+
+function utcDay(when) {
+    return when.toISOString().slice(0, 10);
+}
+
+function daysBetween(earlier, later) {
+    if (!earlier || !later) return Infinity;
+    const a = Date.parse(`${earlier}T00:00:00Z`);
+    const b = Date.parse(`${later}T00:00:00Z`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+    return Math.round((b - a) / 86_400_000);
+}
+
+async function readCronState(env) {
+    try {
+        const cached = await cache.get(env, CRON_STATE_KEY);
+        return cached?.data && typeof cached.data === 'object' ? cached.data : {};
+    } catch {
+        return {};
+    }
+}
+
+async function writeCronState(env, state) {
+    try {
+        await cache.set(env, CRON_STATE_TTL, state, CRON_STATE_KEY, { skipStale: true });
+    } catch { /* schedule marker is best-effort */ }
+}
 
 function scheduledInstant(event) {
     const raw = event && typeof event === 'object' && 'scheduledTime' in event
@@ -257,33 +292,105 @@ export async function handleScheduled(env, event) {
     const TOURS = ['ATP', 'WTA'];
     const results = [];
     const when = scheduledInstant(event);
+    const day = utcDay(when);
     const seedRanks = when.getUTCHours() === RANK_SEED_UTC_HOUR;
+    const state = await readCronState(env);
+    const rankingsDue = state.rankingsDay !== day && daysBetween(state.rankingsDay, day) >= 2;
+    const calendarDoneToday = state.calendarDay === day;
+    const rankingsDoneToday = state.rankingsDay === day;
+    if (state.callDay !== day) {
+        state.callDay = day;
+        state.calls = 0;
+    }
+    let calls = Number(state.calls) || 0;
+    let nextYearFilled = false;
+
+    // Probe next year before choosing the day's full refresh. An empty check is
+    // one page per tour, once per UTC day. If that check finds events on a
+    // rankings day, the full calendar refresh runs instead of rankings.
+    const nextYear = calendarYearsToWarm(when)[1];
+    for (const tour of TOURS) {
+        const nextCached = await cache.get(env, 'calendar-year', tour, String(nextYear));
+        const nextEmpty = !nextCached?.data?.data?.length;
+        if (nextEmpty && !(await nextYearProbedToday(env, tour, nextYear, when))) {
+            try {
+                const page = await refreshCalendarYear(env, tour, nextYear, when);
+                const rows = page?.data || [];
+                calls += rows.length ? 6 : 1;
+                if (rows.length) nextYearFilled = true;
+                results.push(`calendar-next:${tour}:ok`);
+            } catch (e) {
+                results.push(`calendar-next:${tour}:err:${e.message}`);
+            }
+        }
+    }
+
+    // Rankings win the day only when they are due and calendar has not already
+    // run today. Otherwise this run may refresh calendars, never both.
+    const doRankings = rankingsDue && !calendarDoneToday && !nextYearFilled;
+    const doCalendar = !doRankings && !rankingsDoneToday && !calendarDoneToday;
 
     for (const tour of TOURS) {
-        // Standings every run. Rank snapshots only at RANK_SEED_UTC_HOUR.
-        try {
-            const req  = new Request(`https://placeholder/api/standings?tour=${tour}`);
-            const data = await handleStandings(req, env);
-            results.push(`standings:${tour}:ok`);
-            if (seedRanks && Array.isArray(data)) {
-                await seedRankSnapshots(env, tour, data.slice(0, 50));
-                results.push(`rank-seed:${tour}:ok`);
-            } else if (Array.isArray(data)) {
-                results.push(`rank-seed:${tour}:skip`);
+        if (doRankings) {
+            try {
+                const data = await refreshStandings(env, tour);
+                calls += 10;
+                results.push(`standings:${tour}:ok`);
+                if (seedRanks && Array.isArray(data)) {
+                    await seedRankSnapshots(env, tour, data.slice(0, 50));
+                    results.push(`rank-seed:${tour}:ok`);
+                } else if (Array.isArray(data)) {
+                    results.push(`rank-seed:${tour}:skip`);
+                }
+            } catch (e) {
+                results.push(`standings:${tour}:err:${e.message}`);
             }
-        } catch (e) {
-            results.push(`standings:${tour}:err:${e.message}`);
+        } else {
+            try {
+                const cached = await cache.get(env, 'standings2', tour);
+                let data = Array.isArray(cached?.data) ? cached.data : null;
+                if (!data) {
+                    const saved = await readStandings(env, tour);
+                    data = saved?.rows || [];
+                }
+                results.push(`standings:${tour}:cached`);
+                if (seedRanks && Array.isArray(data)) {
+                    await seedRankSnapshots(env, tour, data.slice(0, 50));
+                    results.push(`rank-seed:${tour}:ok`);
+                } else if (Array.isArray(data)) {
+                    results.push(`rank-seed:${tour}:skip`);
+                }
+            } catch (e) {
+                results.push(`standings:${tour}:err:${e.message}`);
+            }
         }
 
         try {
-            for (const year of calendarYearsToWarm(when)) {
-                await getCalendarYear(env, tour, year, when);
+            const currentYear = calendarYearsToWarm(when)[0];
+            if (doCalendar) {
+                await refreshCalendarYear(env, tour, currentYear, when);
+                calls += 6;
+                const nextCached = await cache.get(env, 'calendar-year', tour, String(nextYear));
+                if (!nextYearFilled && nextCached?.data?.data?.length) {
+                    await refreshCalendarYear(env, tour, nextYear, when);
+                    calls += 6;
+                }
             }
             results.push(`calendar:${tour}:ok`);
         } catch (e) {
             results.push(`calendar:${tour}:err:${e.message}`);
         }
     }
+
+    if (doRankings) state.rankingsDay = day;
+    if (doCalendar) state.calendarDay = day;
+    state.nextProbeDay = day;
+
+    const draws = await warmWeekDraws(env, when, Math.max(0, SCHEDULED_CALL_BUDGET - calls));
+    calls += draws.used;
+    state.calls = calls;
+    results.push(`draws:${draws.used}`);
+    await writeCronState(env, state);
 
     console.log('[cron] KV refresh complete:', results.join(' | '));
 }
