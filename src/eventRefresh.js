@@ -132,7 +132,7 @@ function shapeDraw(tour, tournamentKey, name, resultsData, fixturesData) {
     };
 }
 
-function boardFromPull(tour, event, resultsData, fixturesData, now) {
+export function boardFromPull(tour, event, resultsData, fixturesData, now) {
     const today = now.toISOString().slice(0, 10);
     const fixtures = normalizeFixturesFeed(fixturesData, {
         tour,

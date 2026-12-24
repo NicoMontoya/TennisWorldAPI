@@ -217,7 +217,7 @@ describe('scheduled feed budget', () => {
         expect(atp?.payload?.tournamentKey).toBe('22340');
         expect(wta?.payload?.tournamentKey).toBe('22341');
         expect(await readDraw(env, 'ATP', '9')).toBeNull();
-        expect(tournamentInfo.mock.calls.length).toBe(0);
+        expect(tournamentInfo.mock.calls.length).toBeGreaterThan(0);
 
         const beforePublic = calls;
         const kvBefore = env.TENNIS_CACHE._store.size;

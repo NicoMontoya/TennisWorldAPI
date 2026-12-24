@@ -1,6 +1,8 @@
 import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
-import { readDraw, readTournaments } from './d1Store.js';
+import { TTL } from './config.js';
+import { readDraw, readTournaments, rememberFixtures } from './d1Store.js';
+import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
 import { FEED_LIMITS, markFetched } from './feedBudget.js';
@@ -220,6 +222,20 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             rankMap,
         });
         await storeBuiltDraw(env, event.tour, event.id, payload);
+        const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
+        try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
+        try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
+        try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
+        let fetchedAt = null;
+        try {
+            const previous = await cache.get(env, 'livescore3', event.tour, 'all');
+            fetchedAt = previous?.fetchedAt || null;
+        } catch { /* keep the previous feed time */ }
+        const writeBoard = (parts) => (fetchedAt
+            ? cache.set(env, TTL.livescoreSeen, pulled.board, ...parts, { fetchedAt })
+            : cache.set(env, TTL.livescoreSeen, pulled.board, ...parts));
+        try { await writeBoard(['livescore3', event.tour, 'all']); } catch { /* cache is fail-soft */ }
+        try { await writeBoard(['livescore3', event.tour, event.id]); } catch { /* cache is fail-soft */ }
         await markRefreshed(env, event.tour, event.id, now);
         await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
         await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));

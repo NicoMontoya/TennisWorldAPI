@@ -20,7 +20,9 @@ import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from '.
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
 import { getCalendarYear } from './calendarYear.js';
-import { refreshActiveEvents } from './eventRefresh.js';
+import { warmWeekDraws } from './cronDraws.js';
+import { EVENT_RESULTS_CAP } from './feedBudget.js';
+import { cache } from './cache.js';
 import { refreshLiveScores } from './liveRefresh.js';
 import { runScheduledRefresh, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
 import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
@@ -274,7 +276,17 @@ export async function handleScheduled(env, event) {
 
     env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when };
     try {
-        await refreshActiveEvents(env, when, { live: false });
+        const day = when.toISOString().slice(0, 10);
+        let state = {};
+        try {
+            const cached = await cache.get(env, 'cron-schedule');
+            if (cached?.data && typeof cached.data === 'object') state = cached.data;
+        } catch { /* first run */ }
+        if (state.callDay !== day) state = { ...state, callDay: day, drawCalls: 0 };
+        const left = Math.max(0, EVENT_RESULTS_CAP - (Number(state.drawCalls) || 0));
+        const draws = await warmWeekDraws(env, when, left);
+        state.drawCalls = (Number(state.drawCalls) || 0) + draws.used;
+        try { await cache.set(env, 21 * 24 * 60 * 60, state, 'cron-schedule', { skipStale: true }); } catch { /* marker is best-effort */ }
     } catch (e) {
         console.log('[cron] event refresh failed:', e.message);
     }
