@@ -635,4 +635,79 @@ describe('player surface splits', () => {
             expect(split.hard[1] + split.clay[1] + split.grass[1] + split.unknown[1]).toBe(want.total[1]);
         }
     });
+
+    it('accepts a missing tiebreak digit, a flipped score, and a date one day early', () => {
+        const log = [{
+            date: '2025-06-30',
+            tournamentName: 'Wimbledon',
+            surface: 'grass',
+            round: 'F',
+            opponentKey: '68074',
+            opponentName: 'Carlos Alcaraz',
+            score: '4-6 6-3 6-4 7-6(4)',
+        }];
+        const base = {
+            player1Id: 47275,
+            player2Id: 68074,
+            tournament: { name: 'Wimbledon' },
+            roundId: 12,
+        };
+        expect(joinStoredSurface({ ...base, date: '2025-07-13', result: '4-6 6-3 6-4 7-6' }, log, '47275'))
+            .toEqual({ status: 'hit', surface: 'grass' });
+        expect(joinStoredSurface({ ...base, date: '2025-07-13', result: '6-4 3-6 4-6 6-7' }, log, '47275'))
+            .toEqual({ status: 'hit', surface: 'grass' });
+        expect(joinStoredSurface({ ...base, date: '2025-06-29', result: '4-6 6-3 6-4 7-6(4)' }, log, '47275'))
+            .toEqual({ status: 'hit', surface: 'grass' });
+    });
+
+    it('returns unknown rather than a wrong surface when round, score, and name do not agree', () => {
+        const log = [{
+            date: '2025-06-30',
+            tournamentName: 'Wimbledon',
+            surface: 'grass',
+            round: 'F',
+            opponentKey: '68074',
+            opponentName: 'Carlos Alcaraz',
+            score: '6-4 6-4',
+        }];
+        const missingRound = joinStoredSurface({
+            date: '2025-07-02',
+            player1Id: 47275,
+            player2Id: 68074,
+            result: '6-4 6-4',
+        }, log, '47275');
+        expect(missingRound).toEqual({ status: 'hit', surface: 'grass' });
+
+        const missingScoreAndRound = joinStoredSurface({
+            date: '2025-07-02',
+            player1Id: 47275,
+            player2Id: 68074,
+        }, log, '47275');
+        expect(missingScoreAndRound.status).not.toBe('hit');
+
+        const missingEverything = joinStoredSurface({
+            date: '2025-07-02',
+            player1Id: 47275,
+            player2Id: 99,
+        }, log, '47275');
+        expect(missingEverything.status).toBe('none');
+
+        const earlyWithoutEvidence = joinStoredSurface({
+            date: '2025-06-29',
+            player1Id: 47275,
+            player2Id: 68074,
+            tournament: { name: 'Wimbledon' },
+        }, log, '47275');
+        expect(earlyWithoutEvidence.status).not.toBe('hit');
+
+        const wrongEvent = joinStoredSurface({
+            date: '2025-07-10',
+            player1Id: 47275,
+            player2Id: 68074,
+            tournament: { name: 'Newport' },
+            roundId: 9,
+            result: '7-5 6-4',
+        }, log, '47275');
+        expect(wrongEvent.status).not.toBe('hit');
+    });
 });

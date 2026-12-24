@@ -30,10 +30,11 @@ import {
 // Tour and playerKey are checked before any cache read or upstream call.
 // playerKey is 1–10 digits. Rate limit bucket: player-history (fail closed).
 //
-// player-history-v4 uses the career log through 2025 and feed surfaces for 2026.
-// Older history keys are not reused. Surface lookup does not fetch extra seasons.
+// player-history-v5 tightens the log join. Older history keys are not reused.
+// The computed payload is stored with setEdge so a public request does not
+// write KV. Surface lookup does not fetch extra seasons.
 
-export const PLAYER_HISTORY_CACHE_VERSION = 'player-history-v4';
+export const PLAYER_HISTORY_CACHE_VERSION = 'player-history-v5';
 const LEGACY_HISTORY_CACHE_VERSION = 'player-history-v1';
 
 const TTL_HISTORY  = 12 * 60 * 60;
@@ -66,7 +67,7 @@ function upstreamMissTtl(err) {
 const MAIN_TOUR_RANK_ID = 2;
 
 async function readLegacyHistory(env, tour, playerKey) {
-    for (const version of [LEGACY_HISTORY_CACHE_VERSION, 'player-history-v2', 'player-history-v3']) {
+    for (const version of [LEGACY_HISTORY_CACHE_VERSION, 'player-history-v2', 'player-history-v3', 'player-history-v4']) {
         const fresh = await cache.get(env, version, tour, playerKey);
         if (fresh?.data?.seasons?.length) return fresh.data;
         const stale = await cache.getStale(env, version, tour, playerKey);
@@ -76,6 +77,8 @@ async function readLegacyHistory(env, tour, playerKey) {
 }
 
 async function staleHistoryFallback(env, tour, playerKey) {
+    const edge = await cache.getEdge(PLAYER_HISTORY_CACHE_VERSION, tour, playerKey);
+    if (edge?.data?.seasons?.length) return edge.data;
     const current = await cache.getStale(env, PLAYER_HISTORY_CACHE_VERSION, tour, playerKey);
     if (current?.data?.seasons?.length) return current.data;
     const legacy = await readLegacyHistory(env, tour, playerKey);
@@ -94,7 +97,7 @@ export async function handlePlayerHistory(request, env) {
     if (miss?.data?.miss === true) return { seasons: [], careerTitles: 0 };
 
     const cacheKey = [PLAYER_HISTORY_CACHE_VERSION, tour, playerKey];
-    const cached   = await cache.get(env, ...cacheKey);
+    const cached   = await cache.getEdge(...cacheKey);
     if (cached) return cached.data;
 
     const pid = Number(playerKey);
@@ -149,6 +152,7 @@ export async function handlePlayerHistory(request, env) {
                 titles: 0,
                 ...emptySurfaceSplit(),
                 surfaceScope: surfaceScopeForYear(year),
+                unknownMatches: [],
             };
         }
 
@@ -159,6 +163,17 @@ export async function handlePlayerHistory(request, env) {
 
         if (won) s.wins++; else s.losses++;
         addSurfaceResult(s, surf, won);
+        if (!surf) {
+            s.unknownMatches.push({
+                date: String(m.date).slice(0, 10),
+                tournament: m.tournament?.name || tInfo?.name || '',
+                roundId: m.roundId ?? null,
+                opponentKey: String(
+                    (String(m.player1Id) === playerKey ? m.player2Id : m.player1Id) ?? '',
+                ),
+                result: m.result || '',
+            });
+        }
 
         // Count titles: won a Final (roundId 12) in a main-tour+ tournament
         const rankId = tInfo?.rankId ?? null;
@@ -180,7 +195,7 @@ export async function handlePlayerHistory(request, env) {
     const data = { seasons, careerTitles };
 
     if (seasons.length) {
-        await cache.set(env, TTL_HISTORY, data, ...cacheKey);
+        await cache.setEdge(TTL_HISTORY, data, ...cacheKey);
     }
 
     return data;

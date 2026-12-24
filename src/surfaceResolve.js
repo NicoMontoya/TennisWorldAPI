@@ -20,14 +20,15 @@ const FEED_ROUND = {
     8: 'RR', 9: 'QF', 10: 'SF', 11: 'BR', 12: 'F',
 };
 
-const SLAM_NAMES = new Set([
+const SLAM_NAMES = [
     'australian open', 'roland garros', 'french open', 'wimbledon', 'us open',
-]);
-const MASTERS_NAMES = new Set([
-    'indian wells', 'miami', 'monte carlo', 'madrid', 'rome',
-    'canada', 'canadian open', 'montreal', 'toronto', 'cincinnati',
-    'shanghai', 'paris', 'paris masters',
-]);
+];
+// Two-week Masters named by the review. Length is chosen by year when it changed.
+const TWO_WEEK_MASTERS = [
+    'indian wells', 'miami', 'madrid', 'rome',
+    'canada', 'canadian open', 'montreal', 'toronto',
+    'cincinnati', 'shanghai',
+];
 
 export function emptySurfaceSplit() {
     return {
@@ -117,17 +118,24 @@ function isWalkover(score) {
     return /W\/O/i.test(String(score || ''));
 }
 
-function eventWindowDays(tournamentName) {
+function nameHasToken(normalized, token) {
+    return normalized === token
+        || normalized.startsWith(`${token} `)
+        || normalized.endsWith(` ${token}`)
+        || normalized.includes(` ${token} `);
+}
+
+function eventWindowDays(tournamentName, year) {
     const n = normalizeName(tournamentName);
+    const y = Number(year) || 0;
     if (!n) return 8;
-    for (const slam of SLAM_NAMES) {
-        if (n === slam || n.includes(` ${slam}`) || n.startsWith(`${slam} `) || n.endsWith(` ${slam}`)) return 16;
+    if (SLAM_NAMES.some(token => nameHasToken(n, token))) return 15;
+    if (TWO_WEEK_MASTERS.some(token => nameHasToken(n, token))) {
+        // Madrid and Rome were one-week events before the longer combined draws.
+        if ((nameHasToken(n, 'madrid') || nameHasToken(n, 'rome')) && y > 0 && y < 2009) return 8;
+        return 15;
     }
-    if (SLAM_NAMES.has(n)) return 16;
-    for (const masters of MASTERS_NAMES) {
-        if (n === masters || n.includes(masters)) return 16;
-    }
-    return 16;
+    return 8;
 }
 
 function feedRound(match) {
@@ -135,12 +143,33 @@ function feedRound(match) {
     return FEED_ROUND[Number(match.roundId)] || '';
 }
 
-function normalizeScore(score) {
-    return String(score || '')
+function setGames(score) {
+    const text = String(score || '')
         .toUpperCase()
-        .replace(/RET|DEF/g, '')
-        .replace(/[^0-9]+/g, ' ')
-        .trim();
+        .replace(/\bRET\b|\bDEF\b/g, ' ')
+        .replace(/\(\d+\)/g, '');
+    const sets = [];
+    for (const part of text.split(/[\s,]+/).filter(Boolean)) {
+        const m = part.match(/^(\d+)-(\d+)$/);
+        if (!m) continue;
+        sets.push([Number(m[1]), Number(m[2])]);
+    }
+    return sets;
+}
+
+export function scoresAgree(feedScore, logScore) {
+    const left = setGames(feedScore);
+    const right = setGames(logScore);
+    if (!left.length || !right.length || left.length !== right.length) return false;
+    const same = left.every((set, i) => set[0] === right[i][0] && set[1] === right[i][1]);
+    const flipped = left.every((set, i) => set[0] === right[i][1] && set[1] === right[i][0]);
+    return same || flipped;
+}
+
+function namesAgree(feedName, logName) {
+    const left = normalizeName(feedName);
+    const right = normalizeName(logName);
+    return Boolean(left) && left === right;
 }
 
 function opponentKey(match, playerKey) {
@@ -165,16 +194,30 @@ function candidateFits(match, row) {
     const feedDate = isoDate(match?.date);
     const start = isoDate(row.date);
     if (!feedDate || !start) return false;
+    const year = Number(feedDate.slice(0, 4));
     const delta = daysBetween(start, feedDate);
-    if (delta < 0 || delta > eventWindowDays(row.tournamentName)) return false;
+    const windowDays = eventWindowDays(row.tournamentName, year);
 
     const wantRound = feedRound(match);
     const gotRound = String(row.round || '').trim().toUpperCase();
+    const roundAgrees = Boolean(wantRound) && Boolean(gotRound) && wantRound === gotRound;
     if (wantRound && gotRound && wantRound !== gotRound) return false;
 
-    const feedScore = normalizeScore(match?.result || match?.score);
-    const logScore = normalizeScore(row.score);
-    if (feedScore && logScore && feedScore !== logScore) return false;
+    const feedScore = match?.result || match?.score || '';
+    const logScore = row.score || '';
+    const scoreAgrees = Boolean(setGames(feedScore).length) && Boolean(setGames(logScore).length)
+        && scoresAgree(feedScore, logScore);
+    if (setGames(feedScore).length && setGames(logScore).length && !scoreAgrees) return false;
+
+    const feedName = match?.tournament?.name || match?.tournamentName || '';
+    const logName = row.tournamentName || '';
+    const eventAgrees = namesAgree(feedName, logName);
+
+    // A missing value on either side is not agreement.
+    if (!roundAgrees && !scoreAgrees && !eventAgrees) return false;
+
+    if (delta === -1) return roundAgrees || scoreAgrees;
+    if (delta < 0 || delta > windowDays) return false;
     return true;
 }
 
