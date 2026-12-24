@@ -4,8 +4,10 @@
 # Add a filename only after that migration has been applied by hand.
 # Do not add a filename in the same pull request that creates the .sql file.
 #
-# Confirm remote state with a read-only command, outside this workflow:
-#   npx wrangler d1 migrations list tennisworld --remote
+# Confirm remote state with a check that only reads, outside this workflow:
+#   node scripts/db/check-db.mjs
+# Add a filename only after that check says DONE for that file.
+# wrangler d1 migrations apply is not used here.
 #
 # Initial list:
 #   0001_last_good.sql  — Phase 0 last-good store; production already serves D1 last-good copies.

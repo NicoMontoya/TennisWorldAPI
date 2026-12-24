@@ -43,10 +43,12 @@ That value is a fine-grained GitHub token for `NicoMontoya/TennisWorldAPI` only,
 ## Confirm migrations (read-only, outside CI)
 
 ```bash
-npx wrangler d1 migrations list tennisworld --remote
+node scripts/db/check-db.mjs
 ```
 
-`migrations/applied.txt` starts with `0001_last_good.sql` and `0002_invites.sql`. Add a later filename only after that command shows it is applied. A release stops before deploy when a `.sql` file is missing from the list, and the message names that file.
+This check only reads. `wrangler d1 migrations apply` is not used here.
+
+`migrations/applied.txt` starts with `0001_last_good.sql` and `0002_invites.sql`. Add a later filename only after the check says `DONE` for that file. A release stops before deploy when a `.sql` file is missing from the list, and the message names that file.
 
 ## Rollback
 
