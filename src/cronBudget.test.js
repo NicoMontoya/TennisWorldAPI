@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { handleScheduled, SCHEDULED_CALL_BUDGET } from './index.js';
 import { createSqliteD1 } from './sqliteD1.js';
-import { readDraw, rememberTournaments } from './d1Store.js';
+import { readDraw, rememberDraw, rememberTournaments } from './d1Store.js';
 import { handleDraws } from './routes/draws.js';
+import { buildDrawPayload } from './drawBuild.js';
+import { warmWeekDraws } from './cronDraws.js';
+import { cache } from './cache.js';
 
 const calendar = vi.fn();
+const calendarPage = vi.fn();
+const rankingsPage = vi.fn();
 const rankingsPaged = vi.fn();
 const tournamentResults = vi.fn();
 const tournamentFixtures = vi.fn();
@@ -18,7 +23,9 @@ vi.mock('./apiClient.js', async (importOriginal) => {
         rapidAPI: {
             ...orig.rapidAPI,
             calendar: (...args) => calendar(...args),
+            calendarPage: (...args) => calendarPage(...args),
             rankingsPaged: (...args) => rankingsPaged(...args),
+            rankingsPage: (...args) => rankingsPage(...args),
             tournamentResults: (...args) => tournamentResults(...args),
             tournamentFixtures: (...args) => tournamentFixtures(...args),
             tournamentInfo: (...args) => tournamentInfo(...args),
@@ -71,6 +78,7 @@ describe('scheduled feed budget', () => {
     let env;
     let calls;
     let nextYearFilled;
+    let groups;
 
     beforeEach(() => {
         vi.useFakeTimers();
@@ -78,10 +86,32 @@ describe('scheduled feed budget', () => {
         installMockCaches();
         calls = 0;
         nextYearFilled = false;
+        groups = null;
         calendar.mockReset();
+        calendarPage.mockReset();
+        calendarPage.mockImplementation(async (env, tour, year, pageNo) => {
+            calls += 1;
+            if (groups) {
+                const day = new Date().toISOString().slice(0, 10);
+                groups[day] = groups[day] || { rankings: 0, calendars: 0, draws: 0 };
+                groups[day].calendars += 1;
+            }
+            if (Number(pageNo) > 1) return { data: [] };
+            return calendar(env, tour, year);
+        });
+        rankingsPage.mockReset();
+        rankingsPage.mockImplementation(async (env, tour, pageNo) => {
+            calls += 1;
+            if (groups) {
+                const day = new Date().toISOString().slice(0, 10);
+                groups[day] = groups[day] || { rankings: 0, calendars: 0, draws: 0 };
+                groups[day].rankings += 1;
+            }
+            if (Number(pageNo) > 1) return { data: [] };
+            return rankingsPaged(env, tour);
+        });
         calendar.mockImplementation(async (_env, _tour, year) => {
             const filled = String(year) === '2026' || (String(year) === '2027' && nextYearFilled);
-            calls += filled ? 6 : 1;
             if (!filled) return { data: [] };
             return {
                 data: [{
@@ -94,7 +124,6 @@ describe('scheduled feed budget', () => {
         });
         rankingsPaged.mockReset();
         rankingsPaged.mockImplementation(async () => {
-            calls += 10;
             return { data: [{ position: 1, point: 100, date: '2026-12-21', player: { id: 1, name: 'Ada' } }] };
         });
         tournamentResults.mockReset();
@@ -132,8 +161,8 @@ describe('scheduled feed budget', () => {
             byDay[day] = (byDay[day] || 0) + (calls - before);
         }
         const worst = Math.max(...Object.values(byDay));
-        expect(SCHEDULED_CALL_BUDGET).toBe(25);
-        expect(worst).toBeLessThanOrEqual(25);
+        expect(SCHEDULED_CALL_BUDGET).toBe(35);
+        expect(worst).toBeLessThanOrEqual(19);
         expect(Object.keys(byDay)).toHaveLength(7);
         // Empty next year is probed once per UTC day, not on every six-hour run.
         const dec22 = Object.entries(byDay).find(([day]) => day === '2026-12-22');
@@ -185,7 +214,7 @@ describe('scheduled feed budget', () => {
         expect(atp?.payload?.tournamentKey).toBe('22340');
         expect(wta?.payload?.tournamentKey).toBe('22341');
         expect(await readDraw(env, 'ATP', '9')).toBeNull();
-        expect(tournamentInfo).not.toHaveBeenCalled();
+        expect(tournamentInfo.mock.calls.length).toBeGreaterThan(0);
 
         const beforePublic = calls;
         const kvBefore = env.TENNIS_CACHE._store.size;
@@ -219,17 +248,38 @@ describe('scheduled feed budget', () => {
             ],
         };
         calendar.mockImplementation(async (_env, tour, year) => {
-            calls += String(year) === '2027' ? 6 : 1;
             if (String(year) !== '2027') return { data: [] };
             return { data: slate[String(tour).toUpperCase()] || [] };
         });
+        await rememberTournaments(env, 'ATP', slate.ATP, { replace: true, year: '2027' });
+        await rememberTournaments(env, 'WTA', slate.WTA, { replace: true, year: '2027' });
+        groups = {};
         tournamentResults.mockImplementation(async () => {
             calls += 1;
+            if (groups) {
+                const day = new Date().toISOString().slice(0, 10);
+                groups[day] = groups[day] || { rankings: 0, calendars: 0, draws: 0 };
+                groups[day].draws += 1;
+            }
             return { data: { singles: [{ id: 1, date: '2027-01-18', roundId: 7, player1Id: 1, player2Id: 2, player1: { name: 'A' }, player2: { name: 'B' } }] } };
         });
         tournamentFixtures.mockImplementation(async () => {
             calls += 1;
+            if (groups) {
+                const day = new Date().toISOString().slice(0, 10);
+                groups[day] = groups[day] || { rankings: 0, calendars: 0, draws: 0 };
+                groups[day].draws += 1;
+            }
             return { data: [] };
+        });
+        tournamentInfo.mockImplementation(async () => {
+            calls += 1;
+            if (groups) {
+                const day = new Date().toISOString().slice(0, 10);
+                groups[day] = groups[day] || { rankings: 0, calendars: 0, draws: 0 };
+                groups[day].draws += 1;
+            }
+            return { data: { name: 'Event' } };
         });
 
         const byDay = {};
@@ -242,10 +292,97 @@ describe('scheduled feed budget', () => {
             await handleScheduled(env, { scheduledTime: when });
             byDay[day] = (byDay[day] || 0) + (calls - before);
         }
-        expect(Math.max(...Object.values(byDay))).toBeLessThanOrEqual(25);
+        const refresh = {};
+        for (const call of tournamentResults.mock.calls) {
+            const key = `${call[1]}:${call[2]}`;
+            refresh[key] = (refresh[key] || 0) + 1;
+        }
+        expect(refresh['ATP:22340']).toBeGreaterThan(0);
+        expect(refresh['WTA:22341']).toBeGreaterThan(0);
+        expect(Math.max(...Object.values(byDay))).toBeLessThanOrEqual(19);
         expect(await readDraw(env, 'ATP', '22340')).toBeTruthy();
         expect(await readDraw(env, 'WTA', '22341')).toBeTruthy();
         expect(await readDraw(env, 'ATP', '23003')).toBeTruthy();
         expect(await readDraw(env, 'WTA', '23013')).toBeTruthy();
+    });
+
+    it('keeps refreshing a draw after a quarterfinal until the final is stored', async () => {
+        const day1 = Date.parse('2027-01-12T00:00:00.000Z');
+        vi.setSystemTime(day1);
+        await rememberTournaments(env, 'ATP', [{
+            id: 23002, name: 'Adelaide International', tier: 'ATP 250', date: '2027-01-11T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+
+        const feed = (roundId) => ({
+            data: {
+                singles: [{
+                    id: roundId,
+                    date: '2027-01-12',
+                    roundId,
+                    player1Id: 11,
+                    player2Id: 22,
+                    match_winner: 11,
+                    result: '6-4 6-3',
+                    player1: { name: 'Ada' },
+                    player2: { name: 'Bea' },
+                }],
+            },
+        });
+        tournamentFixtures.mockResolvedValue({ data: [] });
+        tournamentInfo.mockResolvedValue({ data: { name: 'Adelaide International' } });
+
+        tournamentResults.mockResolvedValue(feed(9));
+        await warmWeekDraws(env, new Date(day1), 9);
+        let saved = await readDraw(env, 'ATP', '23002');
+        expect(saved.payload.rounds.some(round => round.roundId === 9)).toBe(true);
+
+        const day2 = day1 + 24 * 60 * 60 * 1000;
+        vi.setSystemTime(day2);
+        tournamentResults.mockResolvedValue(feed(10));
+        await warmWeekDraws(env, new Date(day2), 9);
+        saved = await readDraw(env, 'ATP', '23002');
+        expect(saved.payload.rounds.some(round => round.roundId === 10)).toBe(true);
+
+        const day3 = day2 + 24 * 60 * 60 * 1000;
+        vi.setSystemTime(day3);
+        tournamentResults.mockResolvedValue(feed(12));
+        await warmWeekDraws(env, new Date(day3), 9);
+        saved = await readDraw(env, 'ATP', '23002');
+        expect(saved.payload.rounds.some(round => round.roundId === 12 && round.matches.some(match => match.winner))).toBe(true);
+    });
+
+    it('builds the same draw for the page and the job, and leaves a verified official draw unchanged', async () => {
+        const resultsData = {
+            data: {
+                singles: [{
+                    id: 1, date: '2026-09-20', roundId: 7, player1Id: 101, player2Id: 202,
+                    match_winner: 101, result: '6-4 6-3', player1: { name: 'Ada' }, player2: { name: 'Bob' },
+                }],
+            },
+        };
+        const fixturesData = { data: [] };
+        const infoData = { data: { name: 'Qwertyville Open' } };
+        tournamentResults.mockResolvedValue(resultsData);
+        tournamentFixtures.mockResolvedValue(fixturesData);
+        tournamentInfo.mockResolvedValue(infoData);
+        await cache.set(env, 3600, [{ playerKey: '101', rank: 4 }, { playerKey: '202', rank: 15 }], 'standings2', 'ATP');
+
+        const page = await handleDraws(new Request('https://example.test/api/draws?tournamentKey=9008&tour=ATP'), env);
+        const built = await buildDrawPayload(env, 'ATP', '9008', {
+            resultsData, fixturesData, infoData,
+            rankMap: new Map([[101, 4], [202, 15]]),
+        });
+        expect(built).toEqual(page);
+
+        const verified = { ...built, slotOrderVerified: true, name: 'Official Open' };
+        await rememberDraw(env, 'ATP', '9008', verified);
+        await rememberTournaments(env, 'ATP', [{
+            id: 9008, name: 'Qwertyville Open', tier: 'ATP 250', date: '2026-09-20T00:00:00.000Z',
+        }], { replace: true, year: '2026' });
+        vi.setSystemTime(Date.parse('2026-09-21T00:00:00.000Z'));
+        await warmWeekDraws(env, new Date('2026-09-21T00:00:00.000Z'), 9);
+        const kept = await readDraw(env, 'ATP', '9008');
+        expect(kept.payload.name).toBe('Official Open');
+        expect(kept.payload.slotOrderVerified).toBe(true);
     });
 });

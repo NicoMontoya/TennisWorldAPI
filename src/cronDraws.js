@@ -1,23 +1,12 @@
 import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
-import { TTL } from './config.js';
-import { readDraw, readTournaments, rememberDraw } from './d1Store.js';
+import { readDraw, readTournaments } from './d1Store.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
-import { DRAWS_CACHE_RESOURCE } from './officialDraw.js';
+import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
+import { FEED_LIMITS, markFetched } from './feedBudget.js';
 
 const DAY_MS = 86_400_000;
-const DRAW_CALLS = 2;
-const ROUND_NAME = {
-    12: 'Final',
-    10: 'Semi-finals',
-    9: 'Quarter-finals',
-    7: 'Round of 16',
-    6: 'Round of 32',
-    5: 'Round of 64',
-    4: 'Round of 128',
-    8: 'Round Robin',
-    11: 'Bronze Play-off',
-};
+export const DRAW_REFRESH_CALLS = 3;
 
 function utcDay(now) {
     return now.toISOString().slice(0, 10);
@@ -61,12 +50,10 @@ async function storedCalendar(env, tour, now) {
     const year = now.getUTCFullYear();
     for (const y of [year - 1, year, year + 1]) {
         try {
-            const cached = await cache.get(env, 'calendar-year', tour, String(y));
-            rows.push(...calendarRows(cached));
+            rows.push(...calendarRows(await cache.get(env, 'calendar-year', tour, String(y))));
         } catch { /* cache miss */ }
         try {
-            const stale = await cache.getStale(env, 'calendar-year', tour, String(y));
-            rows.push(...calendarRows(stale));
+            rows.push(...calendarRows(await cache.getStale(env, 'calendar-year', tour, String(y))));
         } catch { /* no stale */ }
     }
     return rows;
@@ -89,15 +76,17 @@ export function weekTourEvents(items, now = new Date()) {
     return out;
 }
 
-function drawHasFinal(payload) {
-    const rounds = payload?.rounds;
-    if (!Array.isArray(rounds)) return false;
-    return rounds.some(round => /final/i.test(round?.round || '')
-        && (round.matches || []).some(match => match?.winner && !match?.synthetic));
-}
-
 function drawRefreshKey(tour, tournamentKey) {
     return ['draw-refresh', tour, tournamentKey];
+}
+
+async function lastRefreshAt(env, tour, tournamentKey) {
+    try {
+        const mark = await cache.get(env, ...drawRefreshKey(tour, tournamentKey));
+        return mark?.data?.at || '';
+    } catch {
+        return '';
+    }
 }
 
 async function refreshedToday(env, tour, tournamentKey, now) {
@@ -111,85 +100,85 @@ async function refreshedToday(env, tour, tournamentKey, now) {
 
 async function markRefreshed(env, tour, tournamentKey, now) {
     try {
-        await cache.set(env, 36 * 60 * 60, { day: utcDay(now) }, ...drawRefreshKey(tour, tournamentKey), { skipStale: true });
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day: utcDay(now), at: now.toISOString() },
+            ...drawRefreshKey(tour, tournamentKey),
+            { skipStale: true },
+        );
     } catch { /* cron marker is best-effort */ }
 }
 
-function shapeDraw(tour, tournamentKey, name, resultsData, fixturesData) {
-    const completed = resultsData?.data?.singles || [];
-    const upcoming = (fixturesData?.data || []).filter(row =>
-        !row?.player1?.name?.includes('/') && !row?.player2?.name?.includes('/'),
-    );
-    const rounds = {};
-    const add = (match, winner) => {
-        const roundId = match.roundId;
-        if (roundId == null) return;
-        if (!rounds[roundId]) rounds[roundId] = { round: ROUND_NAME[roundId] || `Round ${roundId}`, order: roundId, matches: [] };
-        rounds[roundId].matches.push({
-            matchKey: String(match.id),
-            player1Name: match.player1?.name || '',
-            player1Key: String(match.player1Id || ''),
-            player2Name: match.player2?.name || '',
-            player2Key: String(match.player2Id || ''),
-            winner,
-            date: match.date || null,
-            tournamentName: name,
-            eventType: `${tour} Singles`,
-        });
-    };
-    for (const match of completed) {
-        const won = match.match_winner;
-        add(match, won ? (won === match.player1Id ? 'player1' : 'player2') : null);
+async function cachedRankMap(env, tour) {
+    const cached = await cache.get(env, 'standings2', tour);
+    let rows = Array.isArray(cached?.data) ? cached.data : [];
+    if (!rows.length) {
+        const stale = await cache.getStale(env, 'standings2', tour);
+        if (Array.isArray(stale?.data)) rows = stale.data;
     }
-    for (const match of upcoming) add(match, null);
-    const list = Object.values(rounds);
-    return {
-        tournamentKey: String(tournamentKey),
-        name: name || '',
-        totalMatches: completed.length,
-        rounds: list,
-        finalDone: list.some(round => /final/i.test(round.round) && round.matches.some(match => match.winner)),
-    };
+    return new Map(rows.map(r => [Number(r.playerKey), r.rank]));
 }
 
-// Cron-only. Public routes do not call this. Two feed calls per draw:
-// results and fixtures. Tournament info is skipped; the calendar name is enough.
-export async function warmWeekDraws(env, now, budgetLeft) {
+export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndResults) {
     let left = Math.max(0, Math.floor(Number(budgetLeft) || 0));
     let used = 0;
-    const tours = ['ATP', 'WTA'];
-    for (const tour of tours) {
+    const queue = [];
+    for (const tour of ['ATP', 'WTA']) {
         const events = weekTourEvents(await storedCalendar(env, tour, now), now);
         for (const event of events) {
-            if (left < DRAW_CALLS) return { used, left };
-            const saved = await readDraw(env, tour, event.id);
-            if (saved?.payload && drawHasFinal(saved.payload)) continue;
-            if (await refreshedToday(env, tour, event.id, now)) continue;
-            let resultsData;
-            let fixturesData;
-            try {
-                resultsData = await rapidAPI.tournamentResults(env, tour, event.id);
-                fixturesData = await rapidAPI.tournamentFixtures(env, tour, event.id);
-            } catch {
-                used += DRAW_CALLS;
-                left -= DRAW_CALLS;
-                continue;
-            }
-            used += DRAW_CALLS;
-            left -= DRAW_CALLS;
-            const completed = resultsData?.data?.singles || [];
-            const upcoming = fixturesData?.data || [];
-            if (!completed.length && !upcoming.length) {
-                await markRefreshed(env, tour, event.id, now);
-                continue;
-            }
-            const payload = shapeDraw(tour, event.id, event.name, resultsData, fixturesData);
-            try { await rememberDraw(env, tour, event.id, payload); } catch { /* last-good is best-effort */ }
-            try { await cache.set(env, TTL.fixtures, payload, DRAWS_CACHE_RESOURCE, event.id, tour); } catch { /* cache is fail-soft */ }
-            await markRefreshed(env, tour, event.id, now);
+            queue.push({
+                tour,
+                ...event,
+                last: await lastRefreshAt(env, tour, event.id),
+            });
         }
+    }
+    queue.sort((a, b) => String(a.last).localeCompare(String(b.last)) || a.tour.localeCompare(b.tour));
+
+    for (const event of queue) {
+        if (left < DRAW_REFRESH_CALLS) break;
+        const saved = await readDraw(env, event.tour, event.id);
+        if (saved?.payload && drawFinalDone(saved.payload.rounds)) continue;
+        if (saved?.payload?.slotOrderVerified) continue;
+        if (await refreshedToday(env, event.tour, event.id, now)) continue;
+
+        let resultsData;
+        let fixturesData;
+        let infoData;
+        try {
+            resultsData = await rapidAPI.tournamentResults(env, event.tour, event.id);
+            used += 1;
+            left -= 1;
+            fixturesData = await rapidAPI.tournamentFixtures(env, event.tour, event.id);
+            used += 1;
+            left -= 1;
+            infoData = await Promise.resolve(rapidAPI.tournamentInfo(env, event.tour, event.id)).catch(() => null);
+            used += 1;
+            left -= 1;
+        } catch {
+            used += 1;
+            left -= 1;
+            continue;
+        }
+
+        const completed = resultsData?.data?.singles || [];
+        const upcoming = fixturesData?.data || [];
+        if (!completed.length && !upcoming.length) {
+            await markRefreshed(env, event.tour, event.id, now);
+            continue;
+        }
+        const rankMap = await cachedRankMap(env, event.tour);
+        const payload = await buildDrawPayload(env, event.tour, event.id, {
+            resultsData,
+            fixturesData,
+            infoData: infoData || { data: { name: event.name } },
+            rankMap,
+        });
+        await storeBuiltDraw(env, event.tour, event.id, payload);
+        await markRefreshed(env, event.tour, event.id, now);
+        await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
+        await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
     }
     return { used, left };
 }
-
-export const DRAW_REFRESH_CALLS = DRAW_CALLS;
