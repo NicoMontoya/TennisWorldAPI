@@ -11,7 +11,7 @@ import {
     requireKnownPlayers,
 } from '../storedPlayers.js';
 
-// Ordered-pair Cache API/KV namespace. Bump when H2H computation or match-log
+// Ordered-pair Cache API namespace. Bump when H2H computation or match-log
 // coverage changes so both A→B and B→A miss stale pre-import entries.
 export const H2H_CACHE_VERSION = 'h2h-v11';
 
@@ -258,7 +258,7 @@ function computeSplits(matches, playerKeyA) {
 export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
     const cacheArgs = [H2H_CACHE_VERSION, tour, playerKeyA, playerKeyB];
 
-    const cached = await cache.get(env, ...cacheArgs);
+    const cached = await cache.getEdge(...cacheArgs);
     if (cached) return cached.data;
 
     const pIdA = Number(playerKeyA);
@@ -321,8 +321,6 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
         const h2hMatches = [...kvMatches, ...storedMeetings, ...liveMatches];
 
         if (!hadStoredSource) {
-            const stale = await cache.getStale(env, ...cacheArgs);
-            if (stale) return stale.data;
             return noDataH2H();
         }
 
@@ -332,11 +330,11 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
             noData: false,
         };
 
-        await cache.set(env, TTL.h2h, data, ...cacheArgs);
+        await cache.setEdge(TTL.h2h, data, ...cacheArgs);
         return data;
     } catch (err) {
-        const stale = await cache.getStale(env, ...cacheArgs);
-        if (stale) return stale.data;
+        const edge = await cache.getEdge(...cacheArgs);
+        if (edge) return edge.data;
         throw err;
     }
 }

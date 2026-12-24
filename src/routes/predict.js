@@ -151,7 +151,7 @@ export async function handlePredict(request, env) {
     const surfaceForModel = surface || 'hard';
 
     const { parts, flipped } = canonicalCacheParts(playerKeyA, playerKeyB, surface, round);
-    const cached = await cache.get(env, ...parts);
+    const cached = await cache.getEdge(...parts);
     if (cached) {
         return flipped ? flipResult(cached.data) : cached.data;
     }
@@ -196,7 +196,7 @@ export async function handlePredict(request, env) {
     const result = { ...predict(modelInput), noData: false };
 
     const canonical = flipped ? flipResult(result) : result;
-    await cache.set(env, PREDICT_TTL, canonical, ...parts);
+    await cache.setEdge(PREDICT_TTL, canonical, ...parts);
 
     return result;
 }

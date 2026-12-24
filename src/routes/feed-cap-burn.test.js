@@ -41,6 +41,7 @@ function installCaches() {
 
 function mockEnv() {
     const store = new Map();
+    const puts = [];
     return {
         CORS_ORIGIN: 'https://example.test',
         RAPIDAPI_KEY: 'x',
@@ -56,9 +57,13 @@ function mockEnv() {
                 }
                 return raw;
             },
-            async put(key, value) { store.set(key, String(value)); },
+            async put(key, value) {
+                puts.push(String(key));
+                store.set(key, String(value));
+            },
             async delete(key) { store.delete(key); },
             _store: store,
+            _puts: puts,
         },
     };
 }
@@ -218,7 +223,7 @@ describe('public h2h and predict stored reads', () => {
             { id: SABALENKA, name: 'Sabalenka', rank: 2 },
         ]);
 
-        await cache.set(env, 300, {
+        await cache.setEdge(300, {
             h2hMatches: [{ matchKey: 'cached-1', player1Key: SINNER, player2Key: ALCARAZ, winner: 'First Player', surface: 'hard' }],
             surfaceSplits: { all: { p1wins: 1, p2wins: 0 } },
         }, H2H_CACHE_VERSION, 'ATP', SINNER, ALCARAZ);
@@ -401,6 +406,140 @@ describe('public h2h and predict stored reads', () => {
         }
         const results = await Promise.all(jobs);
         expect(results.every(res => res.status === 200)).toBe(true);
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('makes zero KV writes and zero feed calls for many real pairs, surfaces, and rounds', async () => {
+        const env = mockEnv();
+        const atp = Array.from({ length: 12 }, (_, i) => ({
+            id: String(47000 + i),
+            name: `ATP ${i + 1}`,
+            rank: i + 1,
+        }));
+        const wta = Array.from({ length: 8 }, (_, i) => ({
+            id: String(430000 + i),
+            name: `WTA ${i + 1}`,
+            rank: i + 1,
+        }));
+        await seedRoster(env, 'ATP', atp);
+        await seedRoster(env, 'WTA', wta);
+        const writesAfterSeed = env.TENNIS_CACHE._puts.length;
+
+        const surfaces = ['hard', 'clay', 'grass', ''];
+        const rounds = [
+            'Final', 'Semi-finals', 'Semifinal', 'Quarter-finals', 'Quarterfinal',
+            'Round of 16', 'Round of 32', 'Round of 64', 'Round of 128', 'Round Robin',
+            'Bronze Play-off', 'Bronze Medal', 'Pre-Qualifying', 'Q1', 'Q2', 'Q3',
+            'R1', 'R2', 'R3', 'R4',
+        ];
+
+        let n = 0;
+        for (let i = 0; i < atp.length; i++) {
+            for (let j = i + 1; j < atp.length; j++) {
+                const h2h = await worker.fetch(get(
+                    `/api/h2h?tour=ATP&playerKeyA=${atp[i].id}&playerKeyB=${atp[j].id}`,
+                    `198.51.100.${(n % 200) + 1}`,
+                ), env);
+                expect(h2h.status).toBe(200);
+                n++;
+            }
+        }
+        for (let i = 0; i < wta.length; i++) {
+            for (let j = i + 1; j < wta.length; j++) {
+                const h2h = await worker.fetch(get(
+                    `/api/h2h?tour=WTA&playerKeyA=${wta[i].id}&playerKeyB=${wta[j].id}`,
+                    `203.0.113.${(n % 200) + 1}`,
+                ), env);
+                expect(h2h.status).toBe(200);
+                n++;
+            }
+        }
+
+        for (const surface of surfaces) {
+            for (const round of rounds) {
+                const surfaceQ = surface ? `&surface=${surface}` : '';
+                const predict = await worker.fetch(get(
+                    `/api/predict?tour=ATP&playerKeyA=${atp[0].id}&playerKeyB=${atp[1].id}${surfaceQ}&round=${encodeURIComponent(round)}`,
+                    `192.0.2.${(n % 200) + 1}`,
+                ), env);
+                expect(predict.status).toBe(200);
+                n++;
+            }
+        }
+        for (let i = 0; i < wta.length - 1; i++) {
+            const predict = await worker.fetch(get(
+                `/api/predict?tour=WTA&playerKeyA=${wta[i].id}&playerKeyB=${wta[i + 1].id}&surface=clay&round=Final`,
+                `192.0.2.${(n % 200) + 1}`,
+            ), env);
+            expect(predict.status).toBe(200);
+            n++;
+        }
+
+        expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterSeed);
+        expect([...env.TENNIS_CACHE._store.keys()].filter(k => k.includes('h2h-v11') || k.includes('predict-v1'))).toEqual([]);
+        expect(fetchCalls).toEqual([]);
+
+        await writeMatchLog(env, 'ATP', atp[0].id, [
+            meeting({ matchKey: 'edge-1', date: '2024-01-01', won: true, opponentKey: atp[1].id, opponentName: atp[1].name }),
+        ]);
+        const writesAfterLog = env.TENNIS_CACHE._puts.length;
+        const pairPath = `/api/h2h?tour=ATP&playerKeyA=${atp[0].id}&playerKeyB=${atp[1].id}`;
+        const first = await worker.fetch(get(pairPath, '192.0.2.10'), env);
+        const firstBody = await first.json();
+        expect(firstBody.data.h2hMatches).toHaveLength(1);
+        const edgeH2H = [...caches.default._store.entries()].find(([url]) => String(url).includes(`h2h-v11:ATP:${atp[0].id}:${atp[1].id}`));
+        expect(edgeH2H?.[1].headers['cache-control']).toBe(`public, max-age=${48 * 60 * 60}`);
+
+        await writeMatchLog(env, 'ATP', atp[0].id, [
+            meeting({ matchKey: 'edge-1', date: '2024-01-01', won: true, opponentKey: atp[1].id, opponentName: atp[1].name }),
+            meeting({ matchKey: 'edge-2', date: '2024-02-01', won: false, opponentKey: atp[1].id, opponentName: atp[1].name }),
+        ]);
+        const writesAfterRewrite = env.TENNIS_CACHE._puts.length;
+        const again = await worker.fetch(get(pairPath, '192.0.2.11'), env);
+        expect(again.status).toBe(200);
+        expect((await again.json()).data).toEqual(firstBody.data);
+        expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterRewrite);
+
+        const predictPath = `/api/predict?tour=ATP&playerKeyA=${atp[0].id}&playerKeyB=${atp[1].id}&surface=hard&round=Final`;
+        const predicted = await worker.fetch(get(predictPath, '192.0.2.12'), env);
+        const predictedBody = await predicted.json();
+        const edgePredict = [...caches.default._store.entries()].find(([url]) => String(url).includes('predict-v1:'));
+        expect(edgePredict?.[1].headers['cache-control']).toBe(`public, max-age=${6 * 60 * 60}`);
+        await seedRoster(env, 'ATP', atp.map((player, i) => ({ ...player, rank: atp.length - i })));
+        const writesAfterRankFlip = env.TENNIS_CACHE._puts.length;
+        const predictedAgain = await worker.fetch(get(predictPath, '192.0.2.13'), env);
+        expect(predictedAgain.status).toBe(200);
+        expect((await predictedAgain.json()).data).toEqual(predictedBody.data);
+        expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterRankFlip);
+        expect(writesAfterLog).toBeGreaterThan(writesAfterSeed);
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('keeps rate-limit counters on the Cache API and writes nothing to KV', async () => {
+        const env = mockEnv();
+        await seedRoster(env, 'ATP', [
+            { id: SINNER, name: 'Sinner', rank: 1 },
+            { id: ALCARAZ, name: 'Alcaraz', rank: 2 },
+        ]);
+        const writesAfterSeed = env.TENNIS_CACHE._puts.length;
+        for (const [bucket, path] of [
+            ['h2h', `/api/h2h?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}`],
+            ['predict', `/api/predict?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}`],
+        ]) {
+            const ip = bucket === 'h2h' ? '203.0.113.30' : '203.0.113.31';
+            const ok = await worker.fetch(get(path, ip), env);
+            expect(ok.status).toBe(200);
+            const counter = caches.default._store.get(rateLimitCacheUrl(bucket, ip));
+            expect(counter).toBeTruthy();
+            await caches.default.put(rateLimitCacheUrl(bucket, ip), new Response(
+                JSON.stringify({ count: RL_PER_MINUTE.max, windowStart: Date.now() }),
+                { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=60' } },
+            ));
+            const limited = await worker.fetch(get(path, ip), env);
+            expect(limited.status).toBe(429);
+            expect(limited.headers.get('Retry-After')).toMatch(/^\d+$/);
+        }
+        expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterSeed);
         expect(fetchCalls).toEqual([]);
     });
 });
