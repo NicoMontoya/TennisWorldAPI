@@ -430,7 +430,7 @@ export default {
                     return jsonResponse({ ok: true, data: blocked.data, coverage: 'none' }, 200, env, request);
                 }
             }
-            const data = await handler(request, callEnv);
+            let data = await handler(request, callEnv);
             const cookies = takeSetCookies(data);
             // Scores polls /api/livescore and still expects data to be the match
             // array. The upstream time is a response header, not a body field.
@@ -438,7 +438,15 @@ export default {
             // Last-good calendar/draws/fixtures/standings keep that same data
             // shape and add a top-level asOf only when the copy is stored.
             const extra = scoreFetchedAtHeaders(pathname, request, takeFetchedAt(data));
+            // Keep leaderboard data as the row array. countingPaused sits beside
+            // it so Design can add wording without changing the current UI.
+            let countingPaused;
+            if (pathname === '/api/leaderboard' && data && Array.isArray(data.rows)) {
+                countingPaused = data.countingPaused === true;
+                data = data.rows;
+            }
             const body = { ok: true, data };
+            if (typeof countingPaused === 'boolean') body.countingPaused = countingPaused;
             const asOf = readAsOf(data);
             if (asOf) body.asOf = asOf;
             if (request.method === 'GET' && isEmptyPublicPayload(data) && !asOf) body.coverage = 'none';
