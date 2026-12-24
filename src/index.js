@@ -148,8 +148,9 @@ export function sprint1ShellPath(pathname) {
 }
 
 // Player and tournament pages. New links are /p/{tour}/{id} and /t/{tour}/{id}
-// with a lowercase tour and a digits-only id. Legacy /p/{digits} and
-// /t/{digits} still serve the shell so already-shared links keep working.
+// with tour atp or wta, compared in lowercase, and a digits-only id. Legacy
+// /p/{digits} and /t/{digits} still serve the shell so already-shared links
+// keep working.
 // 'invalid' is a /p or /t path that failed the check; the 404 must not echo
 // the request. null is some other path. Check this before any storage read.
 const ENTITY_TOURS = new Set(['atp', 'wta']);
@@ -186,7 +187,7 @@ export function entityShellPath(pathname) {
     }
     if (parts.length === 4
         && (parts[1] === 'p' || parts[1] === 't')
-        && ENTITY_TOURS.has(parts[2])
+        && ENTITY_TOURS.has(String(parts[2] || '').toLowerCase())
         && entityIdOk(parts[1], parts[3])) {
         return 'shell';
     }
