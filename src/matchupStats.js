@@ -458,13 +458,45 @@ const TWO_WEEK_EVENTS = [
     'cincinnati', 'shanghai',
 ];
 
-function normalizedEvent(name) {
+export function normalizedEvent(name) {
     return String(name || '')
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, ' ')
         .trim();
+}
+
+// Feed and log names for the same slam or multi-week masters.
+const EVENT_ALIASES = [
+    ['australian open'],
+    ['roland garros', 'french open'],
+    ['wimbledon'],
+    ['us open'],
+    ['indian wells'],
+    ['miami'],
+    ['madrid'],
+    ['rome', 'internazionali'],
+    ['canada', 'canadian open', 'montreal', 'toronto'],
+    ['cincinnati'],
+    ['shanghai'],
+];
+
+function eventAliasKey(name) {
+    const n = normalizedEvent(name);
+    if (!n) return '';
+    for (const group of EVENT_ALIASES) {
+        if (group.some(token => nameHasToken(n, token))) return group[0];
+    }
+    return n;
+}
+
+export function eventsMatch(left, right) {
+    const a = normalizedEvent(left);
+    const b = normalizedEvent(right);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return eventAliasKey(a) === eventAliasKey(b);
 }
 
 function nameHasToken(normalized, token) {
@@ -553,21 +585,47 @@ function datesFitOneEvent(left, right) {
     return dayGap(left.date, right.date) <= span;
 }
 
+function bothEventStart(left, right) {
+    return left?.dateKind === 'eventStart' && right?.dateKind === 'eventStart';
+}
+
+// Same event: matching key, matching name (including slam/masters aliases),
+// or, when a name is missing, dates within two days.
+function sameEventEvidence(left, right) {
+    if (left?.matchKey && right?.matchKey && left.matchKey === right.matchKey) return true;
+    if (eventsMatch(left?.event, right?.event)) return true;
+    const leftName = normalizedEvent(left?.event);
+    const rightName = normalizedEvent(right?.event);
+    if (leftName && rightName) return false;
+    return Boolean(left?.date && right?.date && dayGap(left.date, right.date) <= 2);
+}
+
 // One match when the dates fit one event, the round agrees if both rows have
-// one, and the score agrees if both rows have one. The event name can widen
-// the date window. It is not required to match.
+// one, and the score agrees if both rows have one. Two tournament-start rows
+// are the same match only at the same event. A walkover joins another row
+// only with that same-event evidence.
 export function sameMeeting(left, right) {
     if (!left || !right) return false;
     if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
     if (left.winnerId && right.winnerId && left.winnerId !== right.winnerId) return false;
+    // Two tournament-start rows are the same match only at the same event.
+    if (bothEventStart(left, right)
+        && normalizedEvent(left.event) !== normalizedEvent(right.event)
+        && !eventsMatch(left.event, right.event)) return false;
     if (!datesFitOneEvent(left, right)) return false;
     const leftRound = shortenRound(left.round);
     const rightRound = shortenRound(right.round);
     if (leftRound && rightRound && leftRound !== rightRound) return false;
     const leftScore = String(left.score || '').trim();
     const rightScore = String(right.score || '').trim();
-    // A walkover copy and a scored copy of the same match still merge.
-    if (leftScore && rightScore && !isWalkoverScore(leftScore) && !isWalkoverScore(rightScore)
+    const leftWalkover = isWalkoverScore(leftScore);
+    const rightWalkover = isWalkoverScore(rightScore);
+    // A walkover copy and a scored copy of the same match still merge, but
+    // only when the event is confirmed the same.
+    if (leftWalkover !== rightWalkover && (leftScore || rightScore)) {
+        return sameEventEvidence(left, right);
+    }
+    if (leftScore && rightScore && !leftWalkover && !rightWalkover
         && !scoresAgree(leftScore, rightScore)) return false;
     return true;
 }
@@ -591,7 +649,11 @@ export function appendDistinctMeetings(preferred, extra) {
         if (!meeting) continue;
         const hit = out.find(existing => sameMeeting(existing, meeting));
         if (hit) {
-            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+            // sameMeeting already required same-event evidence for a walkover
+            // paired with a scored row, so a scored win is not relabeled W/O
+            // from a different nearby event.
+            if ((isWalkoverScore(hit.score) || isWalkoverScore(meeting.score))
+                && sameEventEvidence(hit, meeting)) {
                 hit.walkover = true;
                 hit.counted = false;
                 if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;
@@ -617,7 +679,8 @@ export function mergeMeetings(primary, extra) {
         if (!meeting?.date || !meeting.winnerId) return;
         const hit = out.find(existing => sameMeeting(existing, meeting));
         if (hit) {
-            if (isWalkoverScore(hit.score) || isWalkoverScore(meeting.score)) {
+            if ((isWalkoverScore(hit.score) || isWalkoverScore(meeting.score))
+                && sameEventEvidence(hit, meeting)) {
                 hit.walkover = true;
                 hit.counted = false;
                 if (!isWalkoverScore(hit.score)) hit.score = String(meeting.score || '').trim() || hit.score;

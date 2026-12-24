@@ -1,4 +1,4 @@
-// GET /api/matchup?a={id}&b={id}
+// GET /api/matchup?a={id}&b={id}&tour={ATP|WTA}
 //
 // Reads stored Sackmann rows (D1), the per-player match logs in KV, and the
 // existing H2H cache only. Never calls RapidAPI, playerPastMatches, or any
@@ -44,7 +44,7 @@ import {
 
 // Bumped from matchup-v3. Empty 0-0 payloads written while D1 had no rows
 // were stored under the previous key for 48h. There is no public purge parameter.
-export const MATCHUP_CACHE_VERSION = 'matchup-v5';
+export const MATCHUP_CACHE_VERSION = 'matchup-v7';
 
 // Phones keep a non-empty pair for 5 minutes. s-maxage is the shared-cache
 // lifetime. The Workers Cache API entry is stored separately with max-age
@@ -112,13 +112,52 @@ function toursOf(id, roster, mapped) {
     return out;
 }
 
-// One tour only. Shared numeric ids on ATP and WTA are different players.
-function sharedTour(roster, mapped, idA, idB) {
+function commonTours(roster, mapped, idA, idB) {
     const a = toursOf(idA, roster, mapped);
     const b = toursOf(idB, roster, mapped);
-    const shared = [...a].filter(tour => b.has(tour));
-    if (shared.length === 1) return shared[0];
-    return null;
+    return TOURS.filter(tour => a.has(tour) && b.has(tour));
+}
+
+export function matchupPagePath(tour, idA, idB) {
+    const [lo, hi] = sortPair(idA, idB);
+    return `/matchup/${String(tour).toLowerCase()}/${lo}-${hi}`;
+}
+
+function profileOnTour(id, tour, roster, mapped, h2hNames) {
+    const fromRoster = roster?.byTour?.get(id)?.get(tour);
+    const fromMap = mapped?.byTour?.get(id)?.get(tour);
+    const rank = fromRoster?.rank ?? null;
+    const name = fromRoster?.name || fromMap?.name || h2hNames.get(id) || '';
+    return { id, name, rank };
+}
+
+function rowMatchesTour(rowTour, tour) {
+    const value = String(rowTour || '').toUpperCase();
+    if (tour === 'ATP') return value === 'ATP' || value === 'ATPCH';
+    if (tour === 'WTA') return value === 'WTA' || value === 'WTACH';
+    return false;
+}
+
+async function h2hToursForPair(env, idA, idB) {
+    const found = [];
+    for (const tour of TOURS) {
+        for (const [left, right] of [[idA, idB], [idB, idA]]) {
+            const cached = await cache.get(env, H2H_CACHE_VERSION, tour, left, right);
+            if (cached) {
+                found.push(tour);
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+function missingMatchup() {
+    throw Object.assign(new Error("We couldn't find this matchup."), {
+        status: 404,
+        rankings: '/rankings',
+        rankingsLabel: 'See rankings',
+    });
 }
 
 async function readLogMeetings(env, tour, idA, idB) {
@@ -142,17 +181,8 @@ async function readLogMeetings(env, tour, idA, idB) {
     return [...byKey.values()];
 }
 
-async function logMeetingsForPair(env, roster, mapped, idA, idB) {
-    const tour = sharedTour(roster, mapped, idA, idB);
-    if (tour) return readLogMeetings(env, tour, idA, idB);
-    // Tour unknown: read each tour, but keep a tour only when that tour's
-    // logs contain the pair. Never merge ATP rows with WTA rows.
-    const found = [];
-    for (const candidate of TOURS) {
-        const meetings = await readLogMeetings(env, candidate, idA, idB);
-        if (meetings.length) found.push(meetings);
-    }
-    return found.length === 1 ? found[0] : [];
+async function logMeetingsForPair(env, tour, idA, idB) {
+    return readLogMeetings(env, tour, idA, idB);
 }
 
 function publicMeeting(meeting) {
@@ -161,36 +191,27 @@ function publicMeeting(meeting) {
     return rest;
 }
 
-async function readH2H(env, idA, idB) {
+async function readH2H(env, tour, idA, idB) {
     const meetings = [];
     const names = new Map();
     let hit = false;
-    for (const tour of TOURS) {
-        for (const [left, right] of [[idA, idB], [idB, idA]]) {
-            const cached = await cache.get(env, H2H_CACHE_VERSION, tour, left, right);
-            if (!cached) continue;
-            hit = true;
-            const list = cached?.data?.h2hMatches;
-            if (!Array.isArray(list)) continue;
-            for (const match of list) {
-                const p1 = String(match?.player1Key || '');
-                const p2 = String(match?.player2Key || '');
-                if (p1 && match?.player1Name) names.set(p1, cleanText(match.player1Name, 120));
-                if (p2 && match?.player2Name) names.set(p2, cleanText(match.player2Name, 120));
-                const meeting = meetingFromH2H(match);
-                if (meeting && (meeting.winnerId === idA || meeting.winnerId === idB)) meetings.push(meeting);
-            }
+    if (tour !== 'ATP' && tour !== 'WTA') return { hit, meetings, names };
+    for (const [left, right] of [[idA, idB], [idB, idA]]) {
+        const cached = await cache.get(env, H2H_CACHE_VERSION, tour, left, right);
+        if (!cached) continue;
+        hit = true;
+        const list = cached?.data?.h2hMatches;
+        if (!Array.isArray(list)) continue;
+        for (const match of list) {
+            const p1 = String(match?.player1Key || '');
+            const p2 = String(match?.player2Key || '');
+            if (p1 && match?.player1Name) names.set(p1, cleanText(match.player1Name, 120));
+            if (p2 && match?.player2Name) names.set(p2, cleanText(match.player2Name, 120));
+            const meeting = meetingFromH2H(match);
+            if (meeting && (meeting.winnerId === idA || meeting.winnerId === idB)) meetings.push(meeting);
         }
     }
     return { hit, meetings, names };
-}
-
-function profile(id, roster, mapped, h2hNames) {
-    const fromRoster = roster.get(id);
-    const fromMap = mapped.get(id);
-    const rank = fromRoster?.rank ?? null;
-    const name = fromRoster?.name || fromMap?.name || h2hNames.get(id) || '';
-    return { id, name, rank };
 }
 
 // A pair opened before any rows exist is 0-0 with n=0 on every block.
@@ -239,17 +260,72 @@ export async function handleMatchup(request, env) {
         httpError(400, 'Invalid matchup.');
     }
 
+    const rawTour = params.get('tour');
+    let requestedTour = null;
+    if (rawTour != null && String(rawTour).trim() !== '') {
+        const tourValue = String(rawTour).trim().toUpperCase();
+        if (tourValue !== 'ATP' && tourValue !== 'WTA') httpError(400, 'Invalid matchup.');
+        requestedTour = tourValue;
+    }
+
     const [lo, hi] = sortPair(idA, idB);
-    const edge = await cache.getEdge(MATCHUP_CACHE_VERSION, lo, hi);
-    if (edge?.data?.players?.[0]?.id === lo && edge.data.players?.[1]?.id === hi && edge.data.stats) {
-        return edge.data;
+    const cachedTourPayload = async (candidate) => {
+        const edge = await cache.getEdge(MATCHUP_CACHE_VERSION, candidate, lo, hi);
+        if (edge?.data?.players?.[0]?.id === lo && edge.data.players?.[1]?.id === hi
+            && edge.data.stats && edge.data.tour === candidate) {
+            return edge.data;
+        }
+        return null;
+    };
+    if (requestedTour) {
+        const cached = await cachedTourPayload(requestedTour);
+        if (cached) return cached;
+    } else {
+        const cachedHits = [];
+        for (const candidate of TOURS) {
+            const cached = await cachedTourPayload(candidate);
+            if (cached) cachedHits.push(cached);
+        }
+        // One cached tour can be served. Two cached tours stay unresolved so
+        // the lookup below can return the choice instead of guessing.
+        if (cachedHits.length === 1) return cachedHits[0];
     }
 
     const roster = await readRosterProfiles(env, lo, hi);
     const mapped = await readIdMapProfiles(env, lo, hi);
-    const h2h = await readH2H(env, lo, hi);
-    const known = (id) => roster.has(id) || mapped.has(id) || h2h.hit;
-    if (!known(lo) || !known(hi)) httpError(404, "We couldn't find this matchup.");
+    let available = commonTours(roster, mapped, lo, hi);
+    if (!available.length) available = await h2hToursForPair(env, lo, hi);
+
+    let tour = requestedTour;
+    if (tour) {
+        const onTour = (id) => toursOf(id, roster, mapped).has(tour);
+        if (!(onTour(lo) && onTour(hi))) {
+            const h2hHit = (await readH2H(env, tour, lo, hi)).hit;
+            if (!h2hHit) missingMatchup();
+        }
+    } else if (available.length === 1) {
+        tour = available[0];
+    } else if (available.length > 1) {
+        const choices = available.map(candidate => ({
+            tour: candidate,
+            players: [
+                profileOnTour(lo, candidate, roster, mapped, new Map()),
+                profileOnTour(hi, candidate, roster, mapped, new Map()),
+            ],
+        }));
+        throw Object.assign(new Error('ambiguous_tour'), {
+            status: 409,
+            heading: 'Which matchup?',
+            tours: choices,
+        });
+    } else {
+        missingMatchup();
+    }
+
+    const cached = await cachedTourPayload(tour);
+    if (cached) return cached;
+
+    const h2h = await readH2H(env, tour, lo, hi);
 
     const [statsThrough, pairRows, yearRows] = await Promise.all([
         readStatsThrough(env),
@@ -260,6 +336,7 @@ export async function handleMatchup(request, env) {
     const storedMeetings = [];
     const statMatches = [];
     for (const row of pairRows) {
+        if (!rowMatchesTour(row.tour, tour)) continue;
         const meeting = meetingFromRow(row);
         if (!meeting || (meeting.winnerId !== lo && meeting.winnerId !== hi)) continue;
         storedMeetings.push(meeting);
@@ -275,7 +352,7 @@ export async function handleMatchup(request, env) {
         }
     }
 
-    const logMeetings = await logMeetingsForPair(env, roster, mapped, lo, hi);
+    const logMeetings = await logMeetingsForPair(env, tour, lo, hi);
     const withLog = mergeLogMeetings(storedMeetings, logMeetings);
     const meetings = mergeMeetings(withLog, h2h.meetings);
     const tourMeetings = countedMeetings(meetings.filter(meeting => meeting.level !== 'challenger'));
@@ -288,9 +365,11 @@ export async function handleMatchup(request, env) {
     const newest = tourMeetings[0] || null;
     const fromLog = meetings.some(meeting => meeting.fromLog);
     const payload = {
+        tour,
+        path: matchupPagePath(tour, lo, hi),
         players: [
-            profile(lo, roster, mapped, h2h.names),
-            profile(hi, roster, mapped, h2h.names),
+            profileOnTour(lo, tour, roster, mapped, h2h.names),
+            profileOnTour(hi, tour, roster, mapped, h2h.names),
         ],
         record,
         lastMeeting: publicMeeting(newest),
@@ -313,7 +392,7 @@ export async function handleMatchup(request, env) {
     };
 
     if (!matchupResponseIsEmpty(payload)) {
-        await cache.setEdge(TTL.matchup, payload, MATCHUP_CACHE_VERSION, lo, hi);
+        await cache.setEdge(TTL.matchup, payload, MATCHUP_CACHE_VERSION, tour, lo, hi);
     }
     return payload;
 }
