@@ -1,12 +1,12 @@
 // ===================================
-// TennisWorld — Win-Probability Model (v0.1)
+// TennisWorld — Win-Probability Model (v0.1.1)
 // ===================================
 // A transparent logistic model: sigmoid(z) over NORMALIZED features.
 //
 // Why transparent (not ML): there is no historical training data in this repo
 // (db.js is a Supabase stub returning null). Every weight below is a HAND-TUNED
 // HEURISTIC expressing an expert prior, not a learned coefficient. The point of
-// v0.1 is a calibrated, explainable estimate — never accuracy theater.
+// v0.1.1 is a calibrated, explainable estimate — never accuracy theater.
 //
 // Design notes (per advisor guidance in ISA.md ## Decisions):
 //   - Rank is normalized as a BOUNDED transform (rankB - rankA)/(rankA + rankB),
@@ -22,7 +22,7 @@
 // ── Model configuration (HEURISTIC — hand-tuned, not trained) ──────────────────
 // One documented config object so every magic number lives in a single place.
 export const MODEL_CONFIG = {
-    version: 'v0.1',
+    version: 'v0.1.1',
 
     // Logistic weights applied to each normalized feature. Larger = more
     // influence on the logit. Rank dominates (it is the strongest single
@@ -85,11 +85,19 @@ function normRank(rankA, rankB) {
 
 // Surface win% delta. winPctA / winPctB are fractions in [0, 1].
 // value = winPctA - winPctB ∈ [-1, 1]. Positive favors A.
+// null/undefined are missing. Number(null) is 0, so a null check has to
+// happen before Number() or a missing sample would look like a 0% record.
+function finiteFraction(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+}
+
 function normSurface(winPctA, winPctB) {
-    const a = Number(winPctA);
-    const b = Number(winPctB);
-    const aOk = Number.isFinite(a);
-    const bOk = Number.isFinite(b);
+    const a = finiteFraction(winPctA);
+    const b = finiteFraction(winPctB);
+    const aOk = a != null;
+    const bOk = b != null;
     if (!aOk && !bOk) return { value: 0, present: false };
     // If only one side present, treat the missing side as neutral 0.5.
     const av = aOk ? a : 0.5;
