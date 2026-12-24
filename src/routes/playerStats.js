@@ -1,21 +1,31 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { calendarYearFor } from '../calendarYear.js';
 import { parseTour, rateLimit } from '../security.js';
+import {
+    addSurfaceResult,
+    emptySurfaceSplit,
+    loadSurfaceContext,
+    matchYear,
+    resolveMatchSurface,
+    surfaceScopeForYear,
+} from '../surfaceResolve.js';
 
 // GET /api/player-stats?tour=ATP|WTA&playerKey=47275
 //
 // Returns { titles, form, wins, losses, winPct, surface, birthday } for one player.
-// surface = { hard: {wins, losses}, clay: {wins, losses}, grass: {wins, losses} }
+// surface = { hard, clay, grass, unknown } each {wins, losses}.
+// Known surfaces plus unknown equals the matches counted. Unresolved surfaces
+// are never added to hard.
 // birthday comes from the player profile — the standings list omits it, so the
 // rankings page enriches its Age column from here.
 //
 // Caching (only after the player exists):
 //   titles         → 72h  (changes only after a title win; 0 is cached for a real player)
 //   past-matches   → 24h  (TTL.playerPastMatches; was 6h; never an empty list)
-//   tournament-map → 24h  (shared cache key with h2h.js)
 //   profile        → 30d  (birthday never changes)
+// Surface lookup reads stored calendars, match logs, and static event names.
+// It does not fetch extra calendar seasons or rebuild tournament-map-v6.
 // A lookup with no past matches, or a thrown upstream error, is an edge-only
 // miss (no KV write): 10 min for an empty list, a 4xx, or an error body; 2 min
 // for a 5xx, 429, timeout, or unknown status.
@@ -24,7 +34,6 @@ import { parseTour, rateLimit } from '../security.js';
 
 const TTL_TITLES   = 72 * 60 * 60;
 const TTL_MATCHES  = TTL.playerPastMatches;
-const TTL_CALENDAR = 24 * 60 * 60;
 const TTL_PROFILE  = 30 * 24 * 60 * 60;
 const TTL_MISS     = 10 * 60;
 const TTL_UPSTREAM_MISS = 2 * 60;
@@ -60,56 +69,10 @@ function emptyStats() {
         wins: 0,
         losses: 0,
         winPct: null,
-        surface: {
-            hard:  { wins: 0, losses: 0 },
-            clay:  { wins: 0, losses: 0 },
-            grass: { wins: 0, losses: 0 },
-        },
+        surface: emptySurfaceSplit(),
+        surfaceScope: 'feed',
         birthday: null,
     };
-}
-
-function normSurface(court) {
-    if (!court) return 'hard';
-    const c = court.toLowerCase();
-    if (c.includes('clay'))  return 'clay';
-    if (c.includes('grass')) return 'grass';
-    return 'hard';
-}
-
-// Reuses the same cache key as h2h.js so both routes share one warm cache entry.
-// v6: bumped after fixing calendar() pagination (was truncating to ~201 of
-// ~900 tournaments/year, dropping most Slams/Masters from the map).
-async function getTournamentMap(env, tour) {
-    const ckey = ['tournament-map-v6', tour];
-    const cached = await cache.get(env, ...ckey);
-    if (cached) return cached.data;
-
-    const missed = await cache.getEdge('tournament-map-miss', tour);
-    if (missed?.data?.miss) return {};
-
-    const year  = new Date().getFullYear();
-    const years = [year, year - 1, year - 2, year - 3, year - 4];
-
-    const results = await Promise.allSettled(
-        years.map(y => calendarYearFor(env, tour, y))
-    );
-
-    if (!results.some(r => r.status === 'fulfilled')) {
-        await cache.setEdge(TTL.edgeMiss, { miss: true }, 'tournament-map-miss', tour);
-        return {};
-    }
-
-    const map = {};
-    for (const res of results) {
-        if (res.status !== 'fulfilled') continue;
-        for (const t of (res.value?.data || [])) {
-            if (t.id) map[t.id] = { name: t.name || '', surface: normSurface(t.court?.name) };
-        }
-    }
-
-    await cache.set(env, TTL_CALENDAR, map, ...ckey);
-    return map;
 }
 
 export async function handlePlayerStats(request, env) {
@@ -146,8 +109,13 @@ export async function handlePlayerStats(request, env) {
             }
         } catch (e) {
             console.error(`[player-stats] past-matches failed for ${tour}/${playerKey}:`, e.message);
-            await cache.setEdge(upstreamMissTtl(e), { miss: true }, 'player-stats-miss', tour, playerKey);
-            return emptyStats();
+            const staleMatches = await cache.getStale(env, ...matchesCacheKey);
+            if (Array.isArray(staleMatches?.data) && staleMatches.data.length) {
+                matches = staleMatches.data;
+            } else {
+                await cache.setEdge(upstreamMissTtl(e), { miss: true }, 'player-stats-miss', tour, playerKey);
+                return emptyStats();
+            }
         }
     }
 
@@ -207,12 +175,12 @@ export async function handlePlayerStats(request, env) {
         }
     }
 
-    // ── Tournament map for surface lookup ─────────────────────────────────────
-    let tMap = {};
+    // ── Stored surface lookup (no extra calendar seasons) ─────────────────────
+    let surfaceCtx = { playerKey };
     try {
-        tMap = await getTournamentMap(env, tour);
+        surfaceCtx = await loadSurfaceContext(env, tour, playerKey);
     } catch (e) {
-        console.error(`[player-stats] tournament-map failed:`, e.message);
+        console.error(`[player-stats] surface lookup failed:`, e.message);
     }
 
     // ── Form (last 10) ────────────────────────────────────────────────────────
@@ -236,16 +204,17 @@ export async function handlePlayerStats(request, env) {
         : null;
 
     // ── Career surface splits ─────────────────────────────────────────────────
-    const surface = { hard: { wins: 0, losses: 0 }, clay: { wins: 0, losses: 0 }, grass: { wins: 0, losses: 0 } };
+    const surface = emptySurfaceSplit();
+    const scopes = new Set();
 
     for (const m of matches) {
-        const tId    = m.tournamentId ?? m.tournament?.id;
-        const tInfo  = tId != null ? tMap[tId] : null;
-        const surf   = tInfo?.surface || normSurface(m.tournament?.court?.name);
-        const bucket = surface[surf] ?? surface.hard;
-        const won    = m.match_winner === pid || String(m.match_winner) === playerKey;
-        if (won) bucket.wins++; else bucket.losses++;
+        const surf = resolveMatchSurface(m, surfaceCtx);
+        const won  = m.match_winner === pid || String(m.match_winner) === playerKey;
+        addSurfaceResult(surface, surf, won);
+        const year = matchYear(m);
+        if (year != null) scopes.add(surfaceScopeForYear(year));
     }
 
-    return { titles, form, wins, losses, winPct, surface, birthday };
+    const surfaceScope = scopes.size === 1 ? [...scopes][0] : 'mixed';
+    return { titles, form, wins, losses, winPct, surface, surfaceScope, birthday };
 }

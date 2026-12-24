@@ -632,7 +632,7 @@ describe('player profile edge miss', () => {
         const year = new Date().getFullYear();
         await cache.set(env, 3600, 3, 'player-titles', 'ATP', '55');
         await cache.set(env, 3600, [{ match_winner: 55, date: `${year}-01-15` }], 'player-past-matches-200', 'ATP', '55');
-        await cache.set(env, 3600, { 1: { name: 'X', surface: 'hard' } }, 'tournament-map-v6', 'ATP');
+        await cache.set(env, 3600, { data: [{ id: 1, name: 'X', court: { name: 'Hard' } }] }, 'calendar-year', 'ATP', String(year));
         env.puts.length = 0;
 
         playerProfile.mockResolvedValue({ data: { id: 55, name: 'No Birthday' } });
@@ -664,7 +664,7 @@ describe('player profile edge miss', () => {
         const year = new Date().getFullYear();
         await cache.set(env, 3600, 1, 'player-titles', 'ATP', '56');
         await cache.set(env, 3600, [{ match_winner: 56, date: `${year}-02-02` }], 'player-past-matches-200', 'ATP', '56');
-        await cache.set(env, 3600, {}, 'tournament-map-v6', 'ATP');
+        await cache.set(env, 3600, { data: [] }, 'calendar-year', 'ATP', String(year));
         env.puts.length = 0;
 
         playerProfile.mockRejectedValue(new Error('Upstream request failed'));
