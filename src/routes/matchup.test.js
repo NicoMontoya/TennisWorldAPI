@@ -950,7 +950,7 @@ describe('GET /api/matchup', () => {
         }]));
         await seedH2H(env, '47275', '68074', [{
             matchKey: 'feed-monte-carlo-final',
-            date: '2026-04-12',
+            date: '2026-04-11',
             tournamentName: 'Monte Carlo Masters',
             surface: 'Clay',
             round: 'Final',
@@ -1006,7 +1006,7 @@ describe('GET /api/matchup', () => {
         await seedH2H(env, '68074', '47275', [
             {
                 matchKey: 'feed-monte-carlo-final',
-                date: '2026-04-12',
+                date: '2026-04-11',
                 tournamentName: 'Monte Carlo Masters',
                 surface: 'Clay',
                 round: 'Final',
@@ -1037,6 +1037,117 @@ describe('GET /api/matchup', () => {
         // and counts in the record, same as a stored D1 row.
         expect(data.meetings.find(meeting => meeting.event === 'Barcelona').score).toBe('W/O');
         expect(data.record.a + data.record.b).toBe(2);
+        expect(fetchCalls).toEqual([]);
+        expect(pastSpy).not.toHaveBeenCalled();
+    });
+
+    it('counts renamed events once, and keeps back-to-back weeks and a round robin plus final as two', async () => {
+        const pairs = [
+            ['Roland Garros', 'Roland Garros - Paris'],
+            ['Roland Garros', 'French Open'],
+            ['Rome Masters', "Internazionali BNL d'Italia - Rome"],
+        ];
+        for (const [index, [logName, feedName]] of pairs.entries()) {
+            const env = mockEnv();
+            const left = String(51001 + index * 2);
+            const right = String(51002 + index * 2);
+            await seedRoster(env, [
+                { id: left, name: 'Jannik Sinner', rank: 2 },
+                { id: right, name: 'Carlos Alcaraz', rank: 3 },
+            ]);
+            await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${left}`, JSON.stringify([{
+                matchKey: `log-${index}`,
+                date: '2025-05-26',
+                tournamentName: logName,
+                surface: 'clay',
+                round: 'F',
+                opponentKey: right,
+                won: false,
+                score: '4-6 6-7(4) 6-4 7-6(3) 7-6(2)',
+            }]));
+            await seedH2H(env, right, left, [{
+                matchKey: `feed-${index}`,
+                date: '2025-06-08',
+                tournamentName: feedName,
+                surface: 'Clay',
+                round: 'Final',
+                winner: 'First Player',
+                player1Key: right,
+                player2Key: left,
+                finalResult: '6-4 7-6 4-6 6-7 6-7',
+                setScores: [
+                    { p1: 6, p2: 4 },
+                    { p1: 7, p2: 6, tiebreak: { p1: 7, p2: 4 } },
+                    { p1: 4, p2: 6 },
+                    { p1: 6, p2: 7, tiebreak: { p1: 3, p2: 7 } },
+                    { p1: 6, p2: 7, tiebreak: { p1: 2, p2: 7 } },
+                ],
+            }]);
+            const data = (await (await worker.fetch(get(`/api/matchup?a=${left}&b=${right}`), env)).json()).data;
+            expect(data.meetings, `${logName} / ${feedName}`).toHaveLength(1);
+            expect(data.meetings[0].event, `${logName} / ${feedName}`).toBe(logName);
+        }
+
+        const weeks = mockEnv();
+        await seedRoster(weeks, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await weeks.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([
+            {
+                matchKey: 'week-1',
+                date: '2026-04-06',
+                tournamentName: 'Estoril',
+                surface: 'clay',
+                round: 'F',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'week-2',
+                date: '2026-04-13',
+                tournamentName: 'Munich',
+                surface: 'clay',
+                round: 'F',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+        ]));
+        const weekData = (await (await worker.fetch(get('/api/matchup?a=47275&b=68074'), weeks)).json()).data;
+        expect(weekData.meetings).toHaveLength(2);
+
+        const finals = mockEnv();
+        await seedRoster(finals, [
+            { id: '47275', name: 'Jannik Sinner', rank: 2 },
+            { id: '68074', name: 'Carlos Alcaraz', rank: 3 },
+        ]);
+        await finals.TENNIS_CACHE.put('tw:matches:v1:ATP:47275', JSON.stringify([
+            {
+                matchKey: 'rr-1',
+                date: '2025-11-09',
+                tournamentName: 'Tour Finals',
+                surface: 'hard',
+                round: 'RR',
+                opponentKey: '68074',
+                won: true,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'final-1',
+                date: '2025-11-09',
+                tournamentName: 'Tour Finals',
+                surface: 'hard',
+                round: 'F',
+                opponentKey: '68074',
+                won: false,
+                score: '6-3 6-3',
+            },
+        ]));
+        const finalData = (await (await worker.fetch(get('/api/matchup?a=47275&b=68074'), finals)).json()).data;
+        expect(finalData.meetings).toHaveLength(2);
+        expect(finalData.record.a + finalData.record.b).toBe(2);
         expect(fetchCalls).toEqual([]);
         expect(pastSpy).not.toHaveBeenCalled();
     });

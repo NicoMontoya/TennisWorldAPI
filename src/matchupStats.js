@@ -449,47 +449,124 @@ export function meetingFromH2H(match) {
     };
 }
 
-function normScore(score) {
-    return String(score || '')
+const SLAM_NAMES = [
+    'australian open', 'roland garros', 'french open', 'wimbledon', 'us open',
+];
+const TWO_WEEK_EVENTS = [
+    'indian wells', 'miami', 'madrid', 'rome',
+    'canada', 'canadian open', 'montreal', 'toronto',
+    'cincinnati', 'shanghai',
+];
+
+function normalizedEvent(name) {
+    return String(name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase()
-        .replace(/[–—]/g, '-')
-        .replace(/\s+/g, ' ')
+        .replace(/[^a-z0-9]+/g, ' ')
         .trim();
 }
 
-// Log and D1 dates are the tournament start. The H2H feed date is the day
-// played, and the keys differ, so date and key cannot be the only match.
-// Same event, round, and winner is one meeting. A different event stays a
-// separate meeting even when the dates are close.
-function sameMeeting(left, right) {
-    if (!left || !right) return false;
-    if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
-    const sameWinner = left.winnerId && left.winnerId === right.winnerId;
-    const sameEvent = normPlayerName(left.event)
-        && normPlayerName(left.event) === normPlayerName(right.event);
-    const sameRound = normPlayerName(left.round) === normPlayerName(right.round);
-    const sameScore = normScore(left.score) && normScore(left.score) === normScore(right.score);
-    // Same event in another year is a different meeting. The start date and
-    // the day played for one edition fall inside a three-week window.
-    const close = left.date && right.date
-        && Math.abs(Date.parse(left.date) - Date.parse(right.date)) <= 21 * 86400000;
-    if (close && sameEvent && sameRound && sameWinner) return true;
-    if (close && sameEvent && sameScore && sameWinner) return true;
-    if (!left.date || left.date !== right.date) return false;
-    if (sameWinner && sameScore) return true;
-    return Boolean(sameEvent && sameRound);
+function nameHasToken(normalized, token) {
+    return normalized === token
+        || normalized.startsWith(`${token} `)
+        || normalized.endsWith(` ${token}`)
+        || normalized.includes(` ${token} `);
 }
 
-// D1 rows win a collision so a stored stat line is not replaced by a log
-// row for the same match. Log rows only fill meetings D1 does not have.
-export function mergeLogMeetings(stored, logMeetings) {
-    const out = [...(stored || [])];
-    for (const meeting of logMeetings || []) {
+// Days after the tournament start that still belong to that event.
+// A one-week event uses 6, so the next week's start stays a separate meeting.
+function eventSpanDays(name, year) {
+    const n = normalizedEvent(name);
+    const y = Number(year) || 0;
+    if (SLAM_NAMES.some(token => nameHasToken(n, token))) return 14;
+    if (TWO_WEEK_EVENTS.some(token => nameHasToken(n, token))) {
+        if ((nameHasToken(n, 'madrid') || nameHasToken(n, 'rome')) && y > 0 && y < 2009) return 6;
+        return 14;
+    }
+    return 6;
+}
+
+function dayGap(left, right) {
+    const a = Date.parse(`${left}T00:00:00Z`);
+    const b = Date.parse(`${right}T00:00:00Z`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+    return Math.round(Math.abs(a - b) / 86400000);
+}
+
+function setGames(score) {
+    const text = String(score || '')
+        .toUpperCase()
+        .replace(/\bRET\b|\bDEF\b/g, ' ')
+        .replace(/\(\d+\)/g, '');
+    const sets = [];
+    for (const part of text.split(/[\s,]+/).filter(Boolean)) {
+        const match = part.match(/^(\d+)-(\d+)$/);
+        if (match) sets.push([Number(match[1]), Number(match[2])]);
+    }
+    return sets;
+}
+
+function isWalkoverScore(score) {
+    return /w\s*\/\s*o|walkover/i.test(String(score || ''));
+}
+
+// Games only. Tiebreak digits are ignored, and either player order matches.
+export function scoresAgree(left, right) {
+    if (isWalkoverScore(left) || isWalkoverScore(right)) {
+        return isWalkoverScore(left) && isWalkoverScore(right);
+    }
+    const a = setGames(left);
+    const b = setGames(right);
+    if (!a.length || !b.length || a.length !== b.length) return false;
+    const same = a.every((set, i) => set[0] === b[i][0] && set[1] === b[i][1]);
+    const flipped = a.every((set, i) => set[0] === b[i][1] && set[1] === b[i][0]);
+    return same || flipped;
+}
+
+function datesFitOneEvent(left, right) {
+    if (!left?.date || !right?.date) return false;
+    const year = Number(String(left.date).slice(0, 4));
+    const span = Math.max(
+        eventSpanDays(left.event, year),
+        eventSpanDays(right.event, year),
+    );
+    return dayGap(left.date, right.date) <= span;
+}
+
+// One match when the dates fit one event, the round agrees if both rows have
+// one, and the score agrees if both rows have one. The event name can widen
+// the date window. It is not required to match.
+export function sameMeeting(left, right) {
+    if (!left || !right) return false;
+    if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
+    if (left.winnerId && right.winnerId && left.winnerId !== right.winnerId) return false;
+    if (!datesFitOneEvent(left, right)) return false;
+    const leftRound = shortenRound(left.round);
+    const rightRound = shortenRound(right.round);
+    if (leftRound && rightRound && leftRound !== rightRound) return false;
+    const leftScore = String(left.score || '').trim();
+    const rightScore = String(right.score || '').trim();
+    if (leftScore && rightScore && !scoresAgree(leftScore, rightScore)) return false;
+    return true;
+}
+
+// Keep the earlier row when two rows are the same match, or when the pair
+// cannot be separated. Callers pass log rows before feed rows.
+export function appendDistinctMeetings(preferred, extra) {
+    const out = [...(preferred || [])];
+    for (const meeting of extra || []) {
         if (!meeting) continue;
         if (out.some(existing => sameMeeting(existing, meeting))) continue;
         out.push(meeting);
     }
     return out;
+}
+
+// D1 rows win a collision so a stored stat line is not replaced by a log
+// row for the same match. Log rows only fill meetings D1 does not have.
+export function mergeLogMeetings(stored, logMeetings) {
+    return appendDistinctMeetings(stored, logMeetings);
 }
 
 export function mergeMeetings(primary, extra) {
