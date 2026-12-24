@@ -17,6 +17,7 @@ export const TTL = {
     fixturesEmpty: 60,            // 60s — empty board; retry soon instead of pinning [] for a day
     standings:     48 * 60 * 60,  // 48 hr  — ATP/WTA points update weekly; 48hr is safe
     tournaments:   48 * 60 * 60,  // 48 hr  — tournament schedule rarely changes
+    tournamentsError: 10 * 60,    // 10 min — temporary tournaments upstream error; retry sooner than a blank fill
     players:       72 * 60 * 60,  // 72 hr  — player stats/profiles, very stable
     h2h:           48 * 60 * 60,  // 48 hr  — new H2H results are rare events
     matchup:       48 * 60 * 60,  // 48 hr  — public pair payload; one edge key for both orders
