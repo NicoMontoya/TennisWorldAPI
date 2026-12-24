@@ -1,12 +1,12 @@
 // ===================================
-// TennisWorld — Win-Probability Model (v0.1)
+// TennisWorld — Win-Probability Model (v0.1.1)
 // ===================================
 // A transparent logistic model: sigmoid(z) over NORMALIZED features.
 //
 // Why transparent (not ML): there is no historical training data in this repo
 // (db.js is a Supabase stub returning null). Every weight below is a HAND-TUNED
 // HEURISTIC expressing an expert prior, not a learned coefficient. The point of
-// v0.1 is a calibrated, explainable estimate — never accuracy theater.
+// v0.1.1 is a calibrated, explainable estimate — never accuracy theater.
 //
 // Design notes (per advisor guidance in ISA.md ## Decisions):
 //   - Rank is normalized as a BOUNDED transform (rankB - rankA)/(rankA + rankB),
@@ -22,7 +22,7 @@
 // ── Model configuration (HEURISTIC — hand-tuned, not trained) ──────────────────
 // One documented config object so every magic number lives in a single place.
 export const MODEL_CONFIG = {
-    version: 'v0.1',
+    version: 'v0.1.1',
 
     // Logistic weights applied to each normalized feature. Larger = more
     // influence on the logit. Rank dominates (it is the strongest single

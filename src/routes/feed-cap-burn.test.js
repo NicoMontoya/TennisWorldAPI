@@ -268,7 +268,7 @@ describe('public h2h and predict stored reads', () => {
         const rankedBody = await ranked.json();
         expect(typeof rankedBody.data.probA).toBe('number');
         expect(rankedBody.data.probA + rankedBody.data.probB).toBeCloseTo(1);
-        expect(rankedBody.data.modelVersion).toBe('v0.1');
+        expect(rankedBody.data.modelVersion).toBe('v0.1.1');
         expect(rankedBody.data.noData).toBe(false);
 
         // Known only through a match log, with no rank, stats, or meetings.
@@ -282,7 +282,7 @@ describe('public h2h and predict stored reads', () => {
             probB: null,
             confidence: 'low',
             drivers: [],
-            modelVersion: 'v0.1',
+            modelVersion: 'v0.1.1',
             partial: true,
             noData: true,
         });
@@ -503,7 +503,7 @@ describe('public h2h and predict stored reads', () => {
         const predictPath = `/api/predict?tour=ATP&playerKeyA=${atp[0].id}&playerKeyB=${atp[1].id}&surface=hard&round=Final`;
         const predicted = await worker.fetch(get(predictPath, '192.0.2.12'), env);
         const predictedBody = await predicted.json();
-        const edgePredict = [...caches.default._store.entries()].find(([url]) => String(url).includes('predict-v1:'));
+        const edgePredict = [...caches.default._store.entries()].find(([url]) => String(url).includes('predict-v1:v0.1.1:'));
         expect(edgePredict?.[1].headers['cache-control']).toBe(`public, max-age=${6 * 60 * 60}`);
         await seedRoster(env, 'ATP', atp.map((player, i) => ({ ...player, rank: atp.length - i })));
         const writesAfterRankFlip = env.TENNIS_CACHE._puts.length;
@@ -540,6 +540,32 @@ describe('public h2h and predict stored reads', () => {
             expect(limited.headers.get('Retry-After')).toMatch(/^\d+$/);
         }
         expect(env.TENNIS_CACHE._puts.length).toBe(writesAfterSeed);
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('does not serve a cached prediction from the previous model version', async () => {
+        const env = mockEnv();
+        await seedRoster(env, 'ATP', [
+            { id: SINNER, name: 'Sinner', rank: 1 },
+            { id: ALCARAZ, name: 'Alcaraz', rank: 2 },
+        ]);
+        const [lo, hi] = [SINNER, ALCARAZ].sort();
+        await cache.setEdge(6 * 60 * 60, {
+            probA: 0.11,
+            probB: 0.89,
+            confidence: 'high',
+            drivers: ['stale'],
+            modelVersion: 'v0.1',
+            partial: false,
+            noData: false,
+        }, 'predict-v1', lo, hi, 'hard', 'Round of 32');
+
+        const res = await worker.fetch(get(`/api/predict?tour=ATP&playerKeyA=${SINNER}&playerKeyB=${ALCARAZ}&surface=hard&round=R32`), env);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.data.modelVersion).toBe('v0.1.1');
+        expect(body.data.probA).not.toBe(0.11);
+        expect(body.data.drivers).not.toEqual(['stale']);
         expect(fetchCalls).toEqual([]);
     });
 });

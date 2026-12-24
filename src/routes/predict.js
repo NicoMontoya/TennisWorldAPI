@@ -9,7 +9,7 @@
 // model estimate built from empty inputs.
 
 import { cache }            from '../cache.js';
-import { predict }          from '../predict/model.js';
+import { predict, MODEL_CONFIG } from '../predict/model.js';
 import { parseTour, rateLimit } from '../security.js';
 import { readStoredH2H }    from './h2h.js';
 import {
@@ -34,7 +34,7 @@ function noDataPredict() {
         probB: null,
         confidence: 'low',
         drivers: [],
-        modelVersion: 'v0.1',
+        modelVersion: MODEL_CONFIG.version,
         partial: true,
         noData: true,
     };
@@ -119,7 +119,7 @@ function surfaceFraction(stats, surface) {
 function canonicalCacheParts(keyA, keyB, surface, round) {
     const [lo, hi] = [String(keyA), String(keyB)].sort();
     const flipped  = lo !== String(keyA);
-    return { parts: ['predict-v1', lo, hi, surface || 'any', round || 'any'], flipped };
+    return { parts: ['predict-v1', MODEL_CONFIG.version, lo, hi, surface || 'any', round || 'any'], flipped };
 }
 
 function flipResult(r) {
