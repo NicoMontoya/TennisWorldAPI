@@ -67,13 +67,14 @@ function get(path) {
     });
 }
 
-function match({ id, date, winner, tournamentId, name, court, opponent = 99 }) {
+function match({ id, date, winner, tournamentId, name, court, opponent = 99, opponentName = '' }) {
     const row = {
         id,
         date,
         match_winner: winner,
         player1Id: winner,
         player2Id: opponent,
+        player2: opponentName ? { id: opponent, name: opponentName } : undefined,
         tournamentId,
         roundId: 7,
     };
@@ -310,13 +311,13 @@ describe('player surface splits', () => {
 
     it('uses a stored match-log surface when the calendar row is missing', async () => {
         await writeMatchLog(env, 'ATP', SINNER, [{
-            matchKey: 'log-1',
+            matchKey: '2025-0416-369',
             date: `${PREV}-05-07`,
             tournamentName: 'Rome Masters',
             surface: 'clay',
             round: 'QF',
             opponentKey: '68074',
-            opponentName: 'Alcaraz',
+            opponentName: 'Carlos Alcaraz',
             won: true,
             score: '6-4 6-4',
         }]);
@@ -324,8 +325,8 @@ describe('player surface splits', () => {
             playerKey: SINNER,
             matches: [
                 match({
-                    id: 30, date: `${PREV}-05-07`, winner: Number(SINNER), tournamentId: 416,
-                    opponent: 68074,
+                    id: 30, date: `${PREV}-05-16`, winner: Number(SINNER), tournamentId: 416,
+                    opponent: 68074, opponentName: 'Carlos Alcaraz',
                 }),
             ],
             calendars: { [String(YEAR)]: [] },
@@ -336,7 +337,139 @@ describe('player surface splits', () => {
             env,
         )).json()).data;
         const prev = history.seasons.find(s => s.year === PREV);
+        expect(prev.wins + prev.losses).toBe(1);
         expect(prev.clay).toEqual({ wins: 1, losses: 0 });
         expect(prev.hard).toEqual({ wins: 0, losses: 0 });
+        expect(seasonSurfaceTotal(prev)).toBe(1);
+    });
+
+    it('leaves an ambiguous log join unknown and does not change season totals', async () => {
+        await writeMatchLog(env, 'ATP', SINNER, [
+            {
+                matchKey: 'log-rome',
+                date: `${PREV}-05-07`,
+                tournamentName: 'Rome Masters',
+                surface: 'clay',
+                round: 'QF',
+                opponentKey: '55',
+                opponentName: 'Same Opponent',
+                won: true,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'log-halle',
+                date: `${PREV}-05-12`,
+                tournamentName: 'Halle',
+                surface: 'grass',
+                round: 'QF',
+                opponentKey: '55',
+                opponentName: 'Same Opponent',
+                won: false,
+                score: '6-4 6-4',
+            },
+            {
+                matchKey: 'log-extra',
+                date: `${PREV}-09-01`,
+                tournamentName: 'Unrelated Extra',
+                surface: 'hard',
+                round: 'F',
+                opponentKey: '99',
+                opponentName: 'Nobody',
+                won: true,
+                score: '6-4 6-4',
+            },
+        ]);
+        installUpstream({
+            playerKey: SINNER,
+            matches: [
+                match({
+                    id: 40, date: `${PREV}-05-16`, winner: Number(SINNER), tournamentId: 900,
+                    opponent: 55, opponentName: 'Same Opponent',
+                }),
+            ],
+            calendars: { [String(YEAR)]: [] },
+        });
+
+        const history = (await (await worker.fetch(
+            get(`/api/player-history?tour=ATP&playerKey=${SINNER}`),
+            env,
+        )).json()).data;
+        const prev = history.seasons.find(s => s.year === PREV);
+        expect(prev.wins).toBe(1);
+        expect(prev.losses).toBe(0);
+        expect(prev.unknown).toEqual({ wins: 1, losses: 0 });
+        expect(prev.clay).toEqual({ wins: 0, losses: 0 });
+        expect(prev.grass).toEqual({ wins: 0, losses: 0 });
+        expect(seasonSurfaceTotal(prev)).toBe(1);
+    });
+
+    it('resolves most ATP past-season fixture matches from the career log', async () => {
+        const log = [
+            { matchKey: 'rg', date: `${PREV}-05-26`, tournamentName: 'Roland Garros', surface: 'clay', opponentKey: '11', opponentName: 'Opp Eleven', won: true, score: '6-4 6-4', round: 'QF' },
+            { matchKey: 'wb', date: `${PREV}-06-30`, tournamentName: 'Wimbledon', surface: 'grass', opponentKey: '12', opponentName: 'Opp Twelve', won: false, score: '6-4 6-4', round: 'R16' },
+            { matchKey: 'uo', date: `${PREV}-08-24`, tournamentName: 'Us Open', surface: 'hard', opponentKey: '13', opponentName: 'Opp Thirteen', won: true, score: '6-4 6-4', round: 'R16' },
+            { matchKey: 'rm', date: `${PREV}-05-07`, tournamentName: 'Rome Masters', surface: 'clay', opponentKey: '14', opponentName: 'Opp Fourteen', won: true, score: '6-4 6-4', round: 'SF' },
+            { matchKey: 'iw', date: `${PREV}-03-06`, tournamentName: 'Indian Wells Masters', surface: 'hard', opponentKey: '15', opponentName: 'Opp Fifteen', won: true, score: '6-4 6-4', round: 'QF' },
+            { matchKey: 'bc', date: `${PREV}-04-14`, tournamentName: 'Barcelona', surface: 'clay', opponentKey: 's100', opponentName: 'Jack Draper', won: true, score: '6-4 6-4', round: 'QF' },
+            { matchKey: 'mc', date: `${PREV}-04-06`, tournamentName: 'Monte Carlo Masters', surface: 'clay', opponentKey: '16', opponentName: 'Opp Sixteen', won: false, score: '6-4 6-4', round: 'QF' },
+        ];
+        await writeMatchLog(env, 'ATP', SINNER, log);
+
+        const past = [
+            match({ id: 1, date: `${PREV}-06-04`, winner: Number(SINNER), tournamentId: 520, opponent: 11, opponentName: 'Opp Eleven' }),
+            match({ id: 2, date: `${PREV}-07-06`, winner: 12, tournamentId: 540, opponent: 12, opponentName: 'Opp Twelve' }),
+            match({ id: 3, date: `${PREV}-09-01`, winner: Number(SINNER), tournamentId: 560, opponent: 13, opponentName: 'Opp Thirteen' }),
+            match({ id: 4, date: `${PREV}-05-16`, winner: Number(SINNER), tournamentId: 416, opponent: 14, opponentName: 'Opp Fourteen' }),
+            match({ id: 5, date: `${PREV}-03-14`, winner: Number(SINNER), tournamentId: 404, opponent: 15, opponentName: 'Opp Fifteen' }),
+            match({ id: 6, date: `${PREV}-04-18`, winner: Number(SINNER), tournamentId: 425, opponent: 201, opponentName: 'Jack Draper' }),
+            match({ id: 7, date: `${PREV}-04-11`, winner: 16, tournamentId: 410, opponent: 16, opponentName: 'Opp Sixteen' }),
+            match({ id: 8, date: `${PREV}-02-10`, winner: Number(SINNER), tournamentId: 777, opponent: 88, opponentName: 'Challenger Opp' }),
+        ];
+        installUpstream({
+            playerKey: SINNER,
+            matches: past,
+            calendars: { [String(YEAR)]: [] },
+        });
+
+        const history = (await (await worker.fetch(
+            get(`/api/player-history?tour=ATP&playerKey=${SINNER}`),
+            env,
+        )).json()).data;
+        const prev = history.seasons.find(s => s.year === PREV);
+        expect(prev.wins + prev.losses).toBe(past.length);
+        expect(seasonSurfaceTotal(prev)).toBe(past.length);
+        const resolved = past.length - splitTotal(prev.unknown);
+        expect(resolved).toBe(7);
+        expect(resolved / past.length).toBe(0.875);
+        expect(prev.unknown).toEqual({ wins: 1, losses: 0 });
+        expect(prev.clay.wins + prev.clay.losses).toBe(4);
+        expect(prev.grass.wins + prev.grass.losses).toBe(1);
+        expect(prev.hard.wins + prev.hard.losses).toBe(2);
+    });
+
+    it('leaves WTA past-season fixture matches unknown when that tour has no career log', async () => {
+        const past = [
+            match({ id: 1, date: `${PREV}-06-04`, winner: Number(SABALENKA), tournamentId: 520, opponent: 11 }),
+            match({ id: 2, date: `${PREV}-07-06`, winner: 12, tournamentId: 540, opponent: 12 }),
+            match({ id: 3, date: `${PREV}-09-01`, winner: Number(SABALENKA), tournamentId: 560, opponent: 13 }),
+            match({ id: 4, date: `${PREV}-05-16`, winner: Number(SABALENKA), tournamentId: 416, opponent: 14 }),
+        ];
+        installUpstream({
+            playerKey: SABALENKA,
+            matches: past,
+            calendars: { [String(YEAR)]: [] },
+        });
+
+        const history = (await (await worker.fetch(
+            get(`/api/player-history?tour=WTA&playerKey=${SABALENKA}`),
+            env,
+        )).json()).data;
+        const prev = history.seasons.find(s => s.year === PREV);
+        expect(prev.wins + prev.losses).toBe(4);
+        expect(prev.unknown).toEqual({ wins: 3, losses: 1 });
+        expect(prev.hard).toEqual({ wins: 0, losses: 0 });
+        expect(prev.clay).toEqual({ wins: 0, losses: 0 });
+        expect(prev.grass).toEqual({ wins: 0, losses: 0 });
+        expect(seasonSurfaceTotal(prev)).toBe(4);
     });
 });

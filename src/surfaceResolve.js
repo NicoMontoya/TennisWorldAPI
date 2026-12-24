@@ -3,10 +3,15 @@
 //
 // Sources, in order, none of which fetch an extra calendar season:
 //   1. a surface already on the match or its nested tournament court
-//   2. stored calendar-year rows for the current year ±1, plus D1 tournaments
-//   3. the Sackmann match log, when that player has one
-//   4. matchup_matches, when that import has filled the table
+//   2. the career match log at tw:matches:v1:{tour}:{playerKey}, joined safely
+//   3. matchup_matches, when that import has filled the table
+//   4. stored calendar-year rows for the current year ±1, plus D1 tournaments
 //   5. a static name map for events whose surface has been stable
+//
+// Log dates are tournament start dates, and log match keys / tournament names
+// are not the RapidAPI feed's. A join uses opponent identity plus a tournament
+// window. Conflicting candidates stay unknown. The log never adds or removes
+// season matches — it only labels feed rows.
 
 import { cache } from './cache.js';
 import { readTournaments } from './d1Store.js';
@@ -164,28 +169,58 @@ function rememberTournament(index, row, yearHint) {
     if (!prev || (info.surface && !prev.surface)) index.byId.set(id, info);
 }
 
-function indexLog(rows) {
-    const byKey = new Map();
-    const ambiguous = new Set();
-    for (const row of rows || []) {
-        const date = isoDate(row?.date);
-        const opp = String(row?.opponentKey ?? '').trim();
-        const surface = knownSurface(row?.surface);
-        if (!date || !opp || !surface) continue;
-        const key = `${date}|${opp}`;
-        if (ambiguous.has(key)) continue;
-        if (byKey.has(key) && byKey.get(key) !== surface) {
-            byKey.delete(key);
-            ambiguous.add(key);
-            continue;
-        }
-        byKey.set(key, surface);
+const TOURNEY_WINDOW_DAYS = 21;
+
+function daysBetween(start, end) {
+    const a = Date.parse(`${start}T00:00:00Z`);
+    const b = Date.parse(`${end}T00:00:00Z`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Infinity;
+    return Math.round((b - a) / 86_400_000);
+}
+
+function namesEqual(a, b) {
+    const left = normalizeName(a);
+    const right = normalizeName(b);
+    return Boolean(left) && left === right;
+}
+
+function storedRows(rows) {
+    return (Array.isArray(rows) ? rows : []).filter(row => row && typeof row === 'object');
+}
+
+// Join a feed match to stored rows without using match keys or exact dates.
+// Log / matchup dates are tournament starts. A candidate must share the
+// opponent and fall inside that event window. One agreed surface wins;
+// conflicting surfaces are ambiguous and stay unknown.
+export function joinStoredSurface(match, rows, playerKey) {
+    const feedDate = isoDate(match?.date);
+    if (!feedDate) return { status: 'none' };
+
+    const inWindow = storedRows(rows).filter(row => {
+        const start = isoDate(row.date);
+        if (!start) return false;
+        const delta = daysBetween(start, feedDate);
+        return delta >= 0 && delta <= TOURNEY_WINDOW_DAYS;
+    });
+    if (!inWindow.length) return { status: 'none' };
+
+    const opp = opponentKey(match, playerKey);
+    let hits = opp
+        ? inWindow.filter(row => String(row.opponentKey ?? '').trim() === opp)
+        : [];
+    if (!hits.length) {
+        const oppName = opponentName(match, playerKey);
+        if (oppName) hits = inWindow.filter(row => namesEqual(row.opponentName, oppName));
     }
-    return byKey;
+    if (!hits.length) return { status: 'none' };
+
+    const surfaces = [...new Set(hits.map(row => knownSurface(row.surface)).filter(Boolean))];
+    if (surfaces.length === 1) return { status: 'hit', surface: surfaces[0] };
+    return { status: 'ambiguous' };
 }
 
 async function readMatchupSurfaces(env, tour, playerKey) {
-    if (!env?.DB || typeof env.DB.prepare !== 'function') return new Map();
+    if (!env?.DB || typeof env.DB.prepare !== 'function') return [];
     try {
         const res = await env.DB.prepare(
             `SELECT match_date, surface, player_lo, player_hi
@@ -198,9 +233,9 @@ async function readMatchupSurfaces(env, tour, playerKey) {
             opponentKey: String(row.player_lo) === String(playerKey) ? row.player_hi : row.player_lo,
             surface: row.surface,
         }));
-        return indexLog(mapped);
+        return storedRows(mapped);
     } catch {
-        return new Map();
+        return [];
     }
 }
 
@@ -221,15 +256,15 @@ export async function loadSurfaceContext(env, tour, playerKey) {
         // D1 is optional. A missing binding must not block the split.
     }
 
-    let logIndex = new Map();
+    let logRows = [];
     try {
-        logIndex = indexLog(await readMatchLog(env, tour, playerKey));
+        logRows = storedRows(await readMatchLog(env, tour, playerKey));
     } catch {
-        logIndex = new Map();
+        logRows = [];
     }
 
-    const matchupIndex = await readMatchupSurfaces(env, tour, playerKey);
-    return { index, logIndex, matchupIndex, playerKey: String(playerKey) };
+    const matchupRows = await readMatchupSurfaces(env, tour, playerKey);
+    return { index, logRows, matchupRows, playerKey: String(playerKey) };
 }
 
 function opponentKey(match, playerKey) {
@@ -238,6 +273,15 @@ function opponentKey(match, playerKey) {
     const p2 = match?.player2Id ?? match?.player2?.id;
     if (p1 != null && String(p1) !== pid) return String(p1);
     if (p2 != null && String(p2) !== pid) return String(p2);
+    return '';
+}
+
+function opponentName(match, playerKey) {
+    const pid = String(playerKey);
+    const p1 = match?.player1Id ?? match?.player1?.id;
+    const p2 = match?.player2Id ?? match?.player2?.id;
+    if (p1 != null && String(p1) !== pid) return match?.player1?.name || '';
+    if (p2 != null && String(p2) !== pid) return match?.player2?.name || '';
     return '';
 }
 
@@ -259,17 +303,16 @@ export function resolveMatchSurface(match, context) {
         || knownSurface(match?.court?.name);
     if (direct) return direct;
 
+    const fromLog = joinStoredSurface(match, context?.logRows, context?.playerKey);
+    if (fromLog.status === 'hit') return fromLog.surface;
+    if (fromLog.status === 'ambiguous') return null;
+
+    const fromMatchup = joinStoredSurface(match, context?.matchupRows, context?.playerKey);
+    if (fromMatchup.status === 'hit') return fromMatchup.surface;
+    if (fromMatchup.status === 'ambiguous') return null;
+
     const info = tournamentInfoFor(match, context);
     if (info?.surface) return info.surface;
-
-    const date = isoDate(match?.date);
-    const opp = opponentKey(match, context?.playerKey);
-    if (date && opp) {
-        const fromLog = context?.logIndex?.get(`${date}|${opp}`);
-        if (fromLog) return fromLog;
-        const fromMatchup = context?.matchupIndex?.get(`${date}|${opp}`);
-        if (fromMatchup) return fromMatchup;
-    }
 
     return surfaceFromTournamentName(match?.tournament?.name)
         || surfaceFromTournamentName(info?.name)
