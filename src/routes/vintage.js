@@ -103,8 +103,18 @@ export async function handleVintageRoster(request, env) {
     const cached   = await cache.get(env, ...cacheKey);
     if (cached) return cached.data;
 
-    const ranking = await rapidAPI.rankings(env, tour, 100);
-    const rows    = ranking?.data || [];
+    let rows = [];
+    if (env?.PUBLIC_READ) {
+        const { readStoredStandings } = await import('../storedPlayers.js');
+        const stored = await readStoredStandings(env, tour);
+        rows = stored.slice(0, 100).map(row => ({
+            position: row.rank,
+            player: { id: row.playerKey, name: row.name, countryAcr: row.country || row.countryAcr },
+        }));
+    } else {
+        const ranking = await rapidAPI.rankings(env, tour, 100);
+        rows = ranking?.data || [];
+    }
 
     const roster = rows.map(r => ({
         position:   r.position,

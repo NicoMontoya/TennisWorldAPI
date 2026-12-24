@@ -23,6 +23,12 @@ export async function handlePlayer(request, env) {
     const cached = await cache.get(env, 'player', tour, playerKey);
     if (cached) return cached.data;
 
+    if (env?.PUBLIC_READ) {
+        const stale = await cache.getStale(env, 'player', tour, playerKey);
+        if (stale) return stale.data;
+        return null;
+    }
+
     try {
         const raw  = await rapidAPI.playerProfile(env, tour, playerKey);
         const data = transformRapidProfile(raw);

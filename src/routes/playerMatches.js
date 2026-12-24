@@ -21,6 +21,20 @@ export const MATCHLOG_MAX = 4000; // longer than any real career (Connors ≈ 15
 
 const logKey = (tour, playerKey) => `tw:matches:v1:${tour}:${playerKey}`;
 
+export function matchesFromLog(playerKey, rows) {
+    return (rows || []).map(row => ({
+        id: row.matchKey,
+        date: row.date,
+        surface: row.surface,
+        match_winner: row.won ? playerKey : row.opponentKey,
+        player1Id: playerKey,
+        player2Id: row.opponentKey,
+        tournament: { name: row.tournamentName || '' },
+        result: row.score || '',
+        roundId: row.roundId ?? null,
+    }));
+}
+
 export async function readMatchLog(env, tour, playerKey) {
     const raw = await env.TENNIS_CACHE.get(logKey(tour, playerKey), { type: 'json' });
     return Array.isArray(raw) ? raw : [];

@@ -3,51 +3,108 @@
 // ===================================
 // GET /api/predict?playerKeyA=&playerKeyB=&tour=&surface=&round=
 //
-// Fetches three signals — rank, surface win%, H2H — by REUSING the existing
-// route handlers (standings, player-stats, h2h), runs the transparent
-// win-probability model (src/predict/model.js), caches the result in KV with an
-// order-independent canonical pair key + explicit TTL, and returns it through the
-// standard { ok, data } envelope (jsonResponse adds it in index.js).
-//
-// Degrades gracefully: any missing signal becomes a model fallback (neutral H2H,
-// overall-winPct surface, low-confidence on missing rank) instead of a 500.
-//
-// NOTE on data sources / ID namespace: standings, player-stats and h2h all use
-// the same RapidAPI player-id namespace (e.g. Sinner = 47275), so the player keys
-// join cleanly across all three. (surface-standings uses a DIFFERENT namespace,
-// so we intentionally do NOT use it here — player-stats gives per-key surface
-// splits in the right namespace.)
+// Public reads use stored or cached standings, past-match stats, and H2H.
+// An anonymous request never calls RapidAPI or the live route handlers.
+// Missing stored signals return an explicit no-data payload instead of a
+// model estimate built from empty inputs.
 
 import { cache }            from '../cache.js';
-import { TTL }              from '../config.js';
-import { predict }          from '../predict/model.js';
-import { handleStandings }  from './standings.js';
-import { handlePlayerStats } from './playerStats.js';
-import { handleH2H }        from './h2h.js';
+import { predict, MODEL_CONFIG } from '../predict/model.js';
+import { parseTour, rateLimit } from '../security.js';
+import { readStoredH2H }    from './h2h.js';
+import {
+    parsePlayerKey,
+    parseRoundParam,
+    parseSurfaceParam,
+    readStoredStandings,
+    requireKnownPlayers,
+} from '../storedPlayers.js';
 
 const PREDICT_TTL = 6 * 60 * 60; // 6h — refreshes well within rank/surface cadence
 
-// Build a 400-style error the index.js error handler maps to status 400.
 function badRequest(message) {
     const err = new Error(message);
     err.status = 400;
     return err;
 }
 
-// Call an existing handler with a synthetic Request (same pattern as the cron in
-// index.js). Returns null on any failure so a missing signal never crashes /predict.
-async function callHandler(handler, path, env) {
-    try {
-        const req = new Request(`https://internal${path}`);
-        return await handler(req, env);
-    } catch {
-        return null;
-    }
+function noDataPredict() {
+    return {
+        probA: null,
+        probB: null,
+        confidence: 'low',
+        drivers: [],
+        modelVersion: MODEL_CONFIG.version,
+        partial: true,
+        noData: true,
+    };
 }
 
-// Surface fraction for one player from /api/player-stats data.
-// Uses the requested surface split when it has a usable sample; otherwise falls
-// back to the player's overall win% (per advisor: missing surface → overall).
+function normSurface(court) {
+    if (!court) return null;
+    const c = String(court).toLowerCase();
+    if (c.includes('clay'))  return 'clay';
+    if (c.includes('grass')) return 'grass';
+    if (c.includes('hard'))  return 'hard';
+    return null;
+}
+
+async function readCachedPastMatches(env, tour, playerKey) {
+    try {
+        const cached = await cache.get(env, 'player-past-matches-200', tour, playerKey);
+        if (Array.isArray(cached?.data)) return cached.data;
+    } catch { /* stored copy only */ }
+    try {
+        const stale = await cache.getStale(env, 'player-past-matches-200', tour, playerKey);
+        if (Array.isArray(stale?.data)) return stale.data;
+    } catch { /* stored copy only */ }
+    return null;
+}
+
+async function readStoredTournamentMap(env, tour) {
+    try {
+        const cached = await cache.get(env, 'tournament-map-v6', tour);
+        if (cached?.data && typeof cached.data === 'object') return cached.data;
+    } catch { /* stored copy only */ }
+    try {
+        const stale = await cache.getStale(env, 'tournament-map-v6', tour);
+        if (stale?.data && typeof stale.data === 'object') return stale.data;
+    } catch { /* stored copy only */ }
+    return {};
+}
+
+// Surface stats from already-cached past matches. A miss is null, not a fetch.
+async function readStoredPlayerStats(env, tour, playerKey) {
+    const matches = await readCachedPastMatches(env, tour, playerKey);
+    if (!matches) return null;
+    const pid = /^\d{1,10}$/.test(playerKey) ? Number(playerKey) : null;
+    const tMap = await readStoredTournamentMap(env, tour);
+    const currentYear = new Date().getFullYear();
+    const seasonMatches = matches.filter(m =>
+        m.date && new Date(m.date).getFullYear() === currentYear
+    );
+    const wins = seasonMatches.filter(m => {
+        const w = m.match_winner;
+        return w === pid || String(w) === playerKey;
+    }).length;
+    const winPct = seasonMatches.length > 0
+        ? Math.round((wins / seasonMatches.length) * 100)
+        : null;
+    const surface = { hard: { wins: 0, losses: 0 }, clay: { wins: 0, losses: 0 }, grass: { wins: 0, losses: 0 } };
+    for (const m of matches) {
+        const tId = m.tournamentId ?? m.tournament?.id;
+        const tInfo = tId != null ? tMap[tId] : null;
+        const mapped = typeof tInfo?.surface === 'string' ? tInfo.surface.toLowerCase() : '';
+        const surf = (mapped === 'hard' || mapped === 'clay' || mapped === 'grass')
+            ? mapped
+            : normSurface(m.tournament?.court?.name);
+        if (!surf || !surface[surf]) continue;
+        const won = m.match_winner === pid || String(m.match_winner) === playerKey;
+        if (won) surface[surf].wins++; else surface[surf].losses++;
+    }
+    return { winPct, surface };
+}
+
 function surfaceFraction(stats, surface) {
     if (!stats) return null;
     const split = stats.surface?.[surface];
@@ -55,18 +112,14 @@ function surfaceFraction(stats, surface) {
         const total = (split.wins || 0) + (split.losses || 0);
         if (total >= 1) return split.wins / total;
     }
-    // Fallback: overall season win% (0–100) → fraction.
     if (typeof stats.winPct === 'number') return stats.winPct / 100;
     return null;
 }
 
-// Order-independent canonical KV key parts. Sorting the keys means predict(A,B)
-// and predict(B,A) hit the SAME cache entry; we flip the cached probs to match
-// the requested orientation.
 function canonicalCacheParts(keyA, keyB, surface, round) {
     const [lo, hi] = [String(keyA), String(keyB)].sort();
     const flipped  = lo !== String(keyA);
-    return { parts: ['predict-v1', lo, hi, surface || 'any', round || 'any'], flipped };
+    return { parts: ['predict-v1', MODEL_CONFIG.version, lo, hi, surface || 'any', round || 'any'], flipped };
 }
 
 function flipResult(r) {
@@ -74,70 +127,76 @@ function flipResult(r) {
         ...r,
         probA: r.probB,
         probB: r.probA,
-        // drivers reference player names, not A/B slots, so they stay correct.
     };
 }
 
 export async function handlePredict(request, env) {
-    const { searchParams } = new URL(request.url);
-    const playerKeyA = searchParams.get('playerKeyA');
-    const playerKeyB = searchParams.get('playerKeyB');
-    const tour       = (searchParams.get('tour') || 'ATP').toUpperCase();
-    const surface    = (searchParams.get('surface') || '').toLowerCase() || null;
-    const round      = searchParams.get('round') || null;
+    await rateLimit(env, request, 'predict', {
+        retryAfter: true,
+        message: (seconds) => `Too many requests. Try again in ${seconds}s.`,
+    });
 
-    // ── Validation → 400 (not 500) ──────────────────────────────────────────
-    if (!playerKeyA || !playerKeyB) {
-        throw badRequest('playerKeyA and playerKeyB are required');
-    }
+    const { searchParams } = new URL(request.url);
+    const tour       = parseTour(searchParams.get('tour'));
+    const playerKeyA = parsePlayerKey(searchParams.get('playerKeyA'), 'playerKeyA');
+    const playerKeyB = parsePlayerKey(searchParams.get('playerKeyB'), 'playerKeyB');
+    const surface    = parseSurfaceParam(searchParams.get('surface'));
+    const round      = parseRoundParam(searchParams.get('round'));
+
     if (playerKeyA === playerKeyB) {
         throw badRequest('playerKeyA and playerKeyB must be different');
     }
-    if (surface && !['hard', 'clay', 'grass'].includes(surface)) {
-        throw badRequest(`Invalid surface: ${surface}. Use hard, clay, or grass.`);
-    }
-    const surfaceForModel = surface || 'hard'; // default surface for split lookup
 
-    // ── Cache (order-independent) ─────────────────────────────────────────────
+    const known = await requireKnownPlayers(env, tour, playerKeyA, playerKeyB);
+    const surfaceForModel = surface || 'hard';
+
     const { parts, flipped } = canonicalCacheParts(playerKeyA, playerKeyB, surface, round);
-    const cached = await cache.get(env, ...parts);
+    const cached = await cache.getEdge(...parts);
     if (cached) {
         return flipped ? flipResult(cached.data) : cached.data;
     }
 
-    // ── Fetch the three signals in parallel, reusing existing handlers ─────────
     const [standings, statsA, statsB, h2h] = await Promise.all([
-        callHandler(handleStandings,  `/api/standings?tour=${tour}`, env),
-        callHandler(handlePlayerStats, `/api/player-stats?tour=${tour}&playerKey=${playerKeyA}`, env),
-        callHandler(handlePlayerStats, `/api/player-stats?tour=${tour}&playerKey=${playerKeyB}`, env),
-        callHandler(handleH2H, `/api/h2h?playerKeyA=${playerKeyA}&playerKeyB=${playerKeyB}&tour=${tour}`, env),
+        readStoredStandings(env, tour),
+        readStoredPlayerStats(env, tour, playerKeyA),
+        readStoredPlayerStats(env, tour, playerKeyB),
+        readStoredH2H(env, tour, playerKeyA, playerKeyB),
     ]);
 
-    // Rank lookup from standings (array of { rank, playerKey, name }).
     const rankList = Array.isArray(standings) ? standings : [];
-    const rowA = rankList.find(r => String(r.playerKey) === String(playerKeyA)) || null;
-    const rowB = rankList.find(r => String(r.playerKey) === String(playerKeyB)) || null;
+    const rowA = rankList.find(r => String(r.playerKey) === String(playerKeyA)) || known.a;
+    const rowB = rankList.find(r => String(r.playerKey) === String(playerKeyB)) || known.b;
 
-    // H2H: surfaceSplits.all is keyed p1 = playerKeyA (the order we requested).
-    const allSplit = h2h?.surfaceSplits?.all || null;
+    const rankA = rowA?.rank ?? null;
+    const rankB = rowB?.rank ?? null;
+    const surfaceWinPctA = surfaceFraction(statsA, surfaceForModel);
+    const surfaceWinPctB = surfaceFraction(statsB, surfaceForModel);
+    const allSplit = h2h && h2h.noData !== true ? (h2h?.surfaceSplits?.all || null) : null;
+    const h2hPresent = !!(allSplit && ((allSplit.p1wins || 0) + (allSplit.p2wins || 0) > 0));
+
+    const hasStoredSignal = rankA != null || rankB != null
+        || surfaceWinPctA != null || surfaceWinPctB != null
+        || h2hPresent;
+
+    if (!hasStoredSignal) {
+        return noDataPredict();
+    }
 
     const modelInput = {
-        rankA: rowA?.rank ?? null,
-        rankB: rowB?.rank ?? null,
-        surfaceWinPctA: surfaceFraction(statsA, surfaceForModel),
-        surfaceWinPctB: surfaceFraction(statsB, surfaceForModel),
-        h2hWinsA: allSplit ? allSplit.p1wins : null,
-        h2hWinsB: allSplit ? allSplit.p2wins : null,
-        nameA: rowA?.name || statsA?.name || 'Player A',
-        nameB: rowB?.name || statsB?.name || 'Player B',
+        rankA,
+        rankB,
+        surfaceWinPctA,
+        surfaceWinPctB,
+        h2hWinsA: h2hPresent ? allSplit.p1wins : null,
+        h2hWinsB: h2hPresent ? allSplit.p2wins : null,
+        nameA: rowA?.name || 'Player A',
+        nameB: rowB?.name || 'Player B',
     };
 
-    const result = predict(modelInput);
+    const result = { ...predict(modelInput), noData: false };
 
-    // Cache under the canonical (sorted) orientation. If the request was flipped,
-    // store the un-flipped (canonical) result and return the flipped view.
     const canonical = flipped ? flipResult(result) : result;
-    await cache.set(env, PREDICT_TTL, canonical, ...parts);
+    await cache.setEdge(PREDICT_TTL, canonical, ...parts);
 
     return result;
 }

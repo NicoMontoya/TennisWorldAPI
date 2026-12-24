@@ -1,5 +1,5 @@
 // ===================================
-// Unit tests for the win-probability model (v0.1)
+// Unit tests for the win-probability model (v0.1.1)
 // ===================================
 // Runs with the built-in Node test runner (no deps):
 //   node --test src/predict/model.test.js
@@ -94,11 +94,34 @@ test('confidence + partial: all signals → high, missing rank → low', () => {
     const noH2H = predict(evenInput({ h2hWinsA: null, h2hWinsB: null }));
     assert.notEqual(noH2H.confidence, 'high'); // missing H2H → not high
     assert.equal(noH2H.partial, true);
+
+    const oneSurface = predict(evenInput({ surfaceWinPctB: null }));
+    assert.notEqual(oneSurface.confidence, 'high');
+    assert.equal(oneSurface.partial, true);
+    assert.ok(Math.abs(oneSurface.probA - 0.5) < 0.2);
 });
 
 test('drivers: 1–3 human-readable signals, names attributed correctly', () => {
     const r = predict(evenInput({ rankA: 1, rankB: 80, nameA: 'Sinner', nameB: 'Nadal' }));
     assert.ok(r.drivers.length >= 1 && r.drivers.length <= 3);
     assert.ok(r.drivers.some(d => d.includes('Sinner')), `drivers: ${JSON.stringify(r.drivers)}`);
-    assert.ok(r.modelVersion === 'v0.1');
+    assert.ok(r.modelVersion === 'v0.1.1');
+});
+
+test('pins known inputs to the 177b8f2 percentages', () => {
+    const pinned = [
+        [{ rankA: 10, rankB: 10, surfaceWinPctA: 0.7, surfaceWinPctB: 0.7, h2hWinsA: 3, h2hWinsB: 3 }, { probA: 0.5, probB: 0.5, confidence: 'high', partial: false }],
+        [{ rankA: 1, rankB: 2, surfaceWinPctA: 0.8, surfaceWinPctB: 0.6, h2hWinsA: 4, h2hWinsB: 2, nameA: 'Sinner', nameB: 'Alcaraz' }, { probA: 0.7858, probB: 0.2142, confidence: 'high', partial: false }],
+        [{ rankA: 10, rankB: 10, surfaceWinPctA: 0.6, surfaceWinPctB: null, h2hWinsA: 2, h2hWinsB: 1, nameA: 'Sinner', nameB: 'Alcaraz' }, { probA: 0.5716, probB: 0.4284, confidence: 'medium', partial: true }],
+        [{ rankA: 5, rankB: 40, surfaceWinPctA: null, surfaceWinPctB: null, h2hWinsA: null, h2hWinsB: null }, { probA: 0.8661, probB: 0.1339, confidence: 'medium', partial: true }],
+        [{ rankA: 1, rankB: 200, surfaceWinPctA: 0.9, surfaceWinPctB: 0.2, h2hWinsA: 10, h2hWinsB: 1 }, { probA: 0.98, probB: 0.02, confidence: 'high', partial: false }],
+    ];
+    for (const [input, expected] of pinned) {
+        const r = predict(input);
+        assert.equal(r.probA, expected.probA);
+        assert.equal(r.probB, expected.probB);
+        assert.equal(r.confidence, expected.confidence);
+        assert.equal(r.partial, expected.partial);
+        assert.equal(r.modelVersion, 'v0.1.1');
+    }
 });

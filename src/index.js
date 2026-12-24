@@ -4,7 +4,7 @@
 // Entry point. Handles routing, CORS, and error formatting.
 // All business logic lives in src/routes/*.
 
-import { handleStandings }        from './routes/standings.js';
+import { handleStandings, refreshStandings } from './routes/standings.js';
 import { handlePlayerStats }      from './routes/playerStats.js';
 import { handleLivescore, recallLivescoreFetchedAt } from './routes/livescore.js';
 import { handleFixtures }         from './routes/fixtures.js';
@@ -12,7 +12,6 @@ import { handlePlayer }           from './routes/players.js';
 import { handleH2H }              from './routes/h2h.js';
 import { handleMatchup, matchupResponseIsEmpty, MATCHUP_HTTP_CACHE } from './routes/matchup.js';
 import { handleTournaments }      from './routes/tournaments.js';
-import { handleSurfaceStandings } from './routes/surfaceStandings.js';
 import { handleHub }              from './routes/hub.js';
 import { handleDraws }            from './routes/draws.js';
 import { handleCalendar }         from './routes/calendar.js';
@@ -21,6 +20,12 @@ import { handleVintageRoster, handlePlayerVintage, handleImportVintage } from '.
 import { handleVintageRankByAge, handleImportVintageRankByAge } from './routes/vintageRankByAge.js';
 import { handlePlayerRankHistory, seedRankSnapshots } from './routes/playerRankHistory.js';
 import { getCalendarYear } from './calendarYear.js';
+import { warmWeekDraws } from './cronDraws.js';
+import { activeGroupCap, GROUP_EVENTS as EVENTS_GROUP } from './feedBudget.js';
+import { cache } from './cache.js';
+import { refreshLiveScores } from './liveRefresh.js';
+import { runScheduledRefresh, resetCronDay, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
+import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -41,6 +46,8 @@ import { handleCreateInvite, handleRevokeInvite, handleListInvites } from './rou
 import { handleFavorites, handleFavoritesToggle }              from './routes/favorites.js';
 import { handlePicksOpen, handlePicksSave, handlePicksMine, handleLeaderboard } from './routes/picks.js';
 import { handlePredict }      from './routes/predict.js';
+import { guardPublicGet, isEmptyPublicPayload } from './publicGetGuard.js';
+import { UPSTREAM_PUBLIC, UPSTREAM_RESULTS, UPSTREAM_SCHEDULED, visitorChoseIdOrDate, withPublicRead, withUpstreamClass } from './upstreamClass.js';
 import { handleBracketSave, handleBracketMine, handleBracketLeaders, handleBracketPublic } from './routes/userBrackets.js';
 
 // ── Route table (GET) ─────────────────────────────────────────────────────────
@@ -53,7 +60,6 @@ const GET_ROUTES = {
     '/api/h2h':               handleH2H,
     '/api/matchup':           handleMatchup,
     '/api/tournaments':       handleTournaments,
-    '/api/surface-standings': handleSurfaceStandings,
     '/api/hub':               handleHub,
     '/api/draws':             handleDraws,
     '/api/predict':           handlePredict,
@@ -301,8 +307,13 @@ function corsHeaders(env, request) {
 // scheduled UTC hour is 12, and only for a feed ranking date that is not
 // already stored (no rewrite of the same week).
 // The calendar warm used to call /api/calendar with a date window nobody
-// else requests; it now fills getCalendarYear for the current year.
-export const RANK_SEED_UTC_HOUR = 12;
+// else requests; it now fills getCalendarYear for the current year and the
+// next year, so a December rollover does not wait on a visitor request.
+// A full calendar refresh and a full rankings refresh never share a UTC day.
+// Scheduled calendar, rankings, and draws stay within 25 feed calls a day.
+export const RANK_SEED_UTC_HOUR = SCHEDULED_RANK_SEED_UTC_HOUR;
+export const SCHEDULED_CALL_BUDGET = FEED_LIMITS.scheduledTotal;
+export { FEED_LIMITS };
 
 function scheduledInstant(event) {
     const raw = event && typeof event === 'object' && 'scheduledTime' in event
@@ -314,36 +325,36 @@ function scheduledInstant(event) {
 }
 
 export async function handleScheduled(env, event) {
-    const TOURS = ['ATP', 'WTA'];
-    const results = [];
     const when = scheduledInstant(event);
-    const seedRanks = when.getUTCHours() === RANK_SEED_UTC_HOUR;
-
-    for (const tour of TOURS) {
-        // Standings every run. Rank snapshots only at RANK_SEED_UTC_HOUR.
-        try {
-            const req  = new Request(`https://placeholder/api/standings?tour=${tour}`);
-            const data = await handleStandings(req, env);
-            results.push(`standings:${tour}:ok`);
-            if (seedRanks && Array.isArray(data)) {
-                await seedRankSnapshots(env, tour, data.slice(0, 50));
-                results.push(`rank-seed:${tour}:ok`);
-            } else if (Array.isArray(data)) {
-                results.push(`rank-seed:${tour}:skip`);
-            }
-        } catch (e) {
-            results.push(`standings:${tour}:err:${e.message}`);
-        }
-
-        try {
-            await getCalendarYear(env, tour, when.getFullYear(), when);
-            results.push(`calendar:${tour}:ok`);
-        } catch (e) {
-            results.push(`calendar:${tour}:err:${e.message}`);
-        }
+    const cron = typeof event?.cron === 'string' ? event.cron : '';
+    const frequent = cron !== '' && cron !== '0 */6 * * *';
+    if (frequent) {
+        env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_LIVE, UPSTREAM_NOW: when };
+        const live = await refreshLiveScores(env, when);
+        console.log('[cron] live refresh complete:', live.ok ? 'ok' : 'skip');
+        return;
     }
 
-    console.log('[cron] KV refresh complete:', results.join(' | '));
+    env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when };
+    try {
+        const day = when.toISOString().slice(0, 10);
+        let state = {};
+        try {
+            const cached = await cache.get(env, 'cron-schedule');
+            if (cached?.data && typeof cached.data === 'object') state = cached.data;
+        } catch { /* first run */ }
+        state = resetCronDay(state, day);
+        const eventCap = await activeGroupCap(env, EVENTS_GROUP, when);
+        const left = Math.max(0, eventCap - (Number(state.drawCalls) || 0));
+        const draws = await warmWeekDraws(env, when, left);
+        state.drawCalls = (Number(state.drawCalls) || 0) + draws.used;
+        try { await cache.set(env, 21 * 24 * 60 * 60, state, 'cron-schedule', { skipStale: true }); } catch { /* marker is best-effort */ }
+    } catch (e) {
+        console.log('[cron] event refresh failed:', e.message);
+    }
+
+    env = { ...env, UPSTREAM_GROUP: GROUP_RANKINGS };
+    await runScheduledRefresh(env, when);
 }
 
 // ── Main fetch handler ────────────────────────────────────────────────────────
@@ -410,14 +421,23 @@ export default {
         try {
             if (request.method === 'POST') assertJsonSameOrigin(request);
             if (isMemberRoute(pathname)) await assertMember(request, env);
-            let data = await handler(request, env);
+            const callEnv = request.method === 'GET'
+                ? withPublicRead(withUpstreamClass(env, UPSTREAM_PUBLIC))
+                : env;
+            if (request.method === 'GET') {
+                const blocked = await guardPublicGet(request, callEnv, pathname);
+                if (blocked?.empty) {
+                    return jsonResponse({ ok: true, data: blocked.data, coverage: 'none' }, 200, env, request);
+                }
+            }
+            let data = await handler(request, callEnv);
             const cookies = takeSetCookies(data);
             // Scores polls /api/livescore and still expects data to be the match
             // array. The upstream time is a response header, not a body field.
             // The header is always set so a missing header cannot signal a stop.
             // Last-good calendar/draws/fixtures/standings keep that same data
             // shape and add a top-level asOf only when the copy is stored.
-            const extra = livescoreFetchedAtHeaders(pathname, request, takeFetchedAt(data));
+            const extra = scoreFetchedAtHeaders(pathname, request, takeFetchedAt(data));
             // Keep leaderboard data as the row array. countingPaused sits beside
             // it so Design can add wording without changing the current UI.
             let countingPaused;
@@ -429,6 +449,7 @@ export default {
             if (typeof countingPaused === 'boolean') body.countingPaused = countingPaused;
             const asOf = readAsOf(data);
             if (asOf) body.asOf = asOf;
+            if (request.method === 'GET' && isEmptyPublicPayload(data) && !asOf) body.coverage = 'none';
             return jsonResponse(body, 200, env, request, extra, cookies);
         } catch (err) {
             return errorResponse(err, request, env, pathname);
@@ -443,7 +464,7 @@ function errorResponse(err, request, env, pathname) {
     // QuotaStopError's message is already generic. Force it anyway so a
     // remaining count or stop flag can never reach the client.
     const extra = {
-        ...(livescoreFetchedAtHeaders(
+        ...(scoreFetchedAtHeaders(
             pathname,
             request,
             thrownLivescoreFetchedAt(request),
@@ -462,15 +483,21 @@ function thrownLivescoreFetchedAt(request) {
         return recallLivescoreFetchedAt(
             searchParams.get('tour'),
             searchParams.get('tournamentKey'),
-        ) || LIVESCORE_FETCHED_AT_UNKNOWN;
+        ) || undefined;
     } catch {
         return LIVESCORE_FETCHED_AT_UNKNOWN;
     }
 }
 
-function livescoreFetchedAtHeaders(pathname, request, fetchedAt) {
-    if (pathname !== '/api/livescore') return undefined;
-    const headers = { 'X-Fetched-At': normalizeFetchedAt(fetchedAt) };
+const SCORE_FETCHED_AT_ROUTES = new Set(['/api/livescore', '/api/fixtures', '/api/hub', '/api/draws']);
+
+function scoreFetchedAtHeaders(pathname, request, fetchedAt) {
+    if (!SCORE_FETCHED_AT_ROUTES.has(pathname)) return undefined;
+    if (typeof fetchedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(fetchedAt)) {
+        return undefined;
+    }
+    if (fetchedAt === LIVESCORE_FETCHED_AT_UNKNOWN) return undefined;
+    const headers = { 'X-Fetched-At': fetchedAt };
     // Cross-origin readers (localhost dev, or a CORS_ORIGIN host) cannot see
     // this header unless it is exposed. Same-origin GETs omit Origin.
     if (request && request.headers.get('Origin')) {

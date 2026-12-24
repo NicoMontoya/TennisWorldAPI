@@ -3,29 +3,41 @@ import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
 import { officialRankingDate } from './playerRankHistory.js';
 import { tagAsOf } from '../asOf.js';
+import { parseTour } from '../security.js';
 import { readStandings, rememberStandings } from '../d1Store.js';
 
 // GET /api/standings?tour=ATP|WTA
-// Returns all players currently ranked (with ATP/WTA points), sorted by rank.
-// Uses pageSize=2000 to get the full list, then filters to the latest ranking date.
+// Public reads serve KV or the stored D1 rows. They never call upstream.
+// The scheduled job is the only refresh path.
+
+const REFRESH_BACKOFF_SEC = 24 * 60 * 60;
+
+function refreshMissKey(tour) {
+    return `standings-refresh-miss:${tour}`;
+}
+
 export async function handleStandings(request, env) {
     const { searchParams } = new URL(request.url);
-    const tour = (searchParams.get('tour') || 'ATP').toUpperCase();
+    const tour = parseTour(searchParams.get('tour'));
+    return serveStoredStandings(env, tour, { allowPrimary: true });
+}
+
+export async function refreshStandings(env, tourRaw) {
+    const tour = parseTour(tourRaw);
 
     const cached = await cache.get(env, 'standings2', tour);
-    if (cached) return cached.data;
+    if (cached?.data) return cached.data;
+
+    const missed = await cache.getEdge(refreshMissKey(tour));
+    if (missed?.data?.miss) return serveStoredStandings(env, tour, { allowPrimary: false });
 
     try {
-        // Page the full ranking list (the endpoint caps ~201/page, so a single
-        // pageSize=2000 call silently returned only the top 201). rankingsPaged
-        // walks pageNo to ~2000 so deep live players (draw qualifiers etc.) are covered.
+        // rankingsPaged requests pageSize=200. The feed still returns about
+        // 201 rows per page and stops at 10 pages, or sooner on an empty page
+        // or a page that adds no new positions.
         const raw      = await rapidAPI.rankingsPaged(env, tour);
         const allItems = raw?.data || [];
 
-        // The ranking feed's official week is the row `date` field (ISO
-        // timestamp, same value rankingsAtDate filters as RankingDate).
-        // There is no separate rankingDate on the upstream row. A missing
-        // date stays null — it is not replaced with the request's run date.
         const latestDate = allItems.reduce((best, i) => {
             if (!i.date) return best;
             return !best || i.date > best ? i.date : best;
@@ -36,12 +48,17 @@ export async function handleStandings(request, env) {
             : allItems;
 
         const data = mapStandings(items, tour);
+        if (!data.length) {
+            await cache.setEdge(REFRESH_BACKOFF_SEC, { miss: true }, refreshMissKey(tour));
+            return serveStoredStandings(env, tour, { allowPrimary: false });
+        }
 
         try { await rememberStandings(env, tour, data, { replace: true }); } catch { /* last-good is best-effort */ }
         await cache.set(env, TTL.standings, data, 'standings2', tour);
         return data;
     } catch {
-        return serveStoredStandings(env, tour);
+        await cache.setEdge(REFRESH_BACKOFF_SEC, { miss: true }, refreshMissKey(tour));
+        return serveStoredStandings(env, tour, { allowPrimary: false });
     }
 }
 
@@ -62,7 +79,15 @@ export function mapStandings(items, tour) {
         .sort((a, b) => a.rank - b.rank);
 }
 
-async function serveStoredStandings(env, tour) {
+async function serveStoredStandings(env, tour, { allowPrimary = true } = {}) {
+    if (allowPrimary) {
+        try {
+            const cached = await cache.get(env, 'standings2', tour);
+            if (Array.isArray(cached?.data)) {
+                return tagAsOf(cached.data, cached.cachedAt || cached.fetchedAt);
+            }
+        } catch { /* stored copy below */ }
+    }
     const saved = await readStandings(env, tour);
     if (saved?.hadRows) return tagAsOf(saved.rows, saved.asOf);
     try {

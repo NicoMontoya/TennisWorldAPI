@@ -122,8 +122,8 @@ export async function handleCalendar(request, env) {
     const tour = parseTour(searchParams.get('tour'));
     const { dateStart, dateStop } = weekWindow(searchParams);
 
-    const startYear = new Date(dateStart).getFullYear();
-    const stopYear  = new Date(dateStop).getFullYear();
+    const startYear = Number(String(dateStart).slice(0, 4));
+    const stopYear  = Number(String(dateStop).slice(0, 4));
     const years     = [...new Set([startYear, stopYear])];
 
     let pages = [];
@@ -139,6 +139,7 @@ export async function handleCalendar(request, env) {
     }
 
     const merged = pages.flatMap(pageRows);
+    if (!merged.length) return serveStoredCalendar(env, tour, dateStart, dateStop, pages);
     return shapeCalendar(merged, dateStart, dateStop);
 }
 

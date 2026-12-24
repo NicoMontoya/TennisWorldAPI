@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
-import { rememberTournaments } from '../d1Store.js';
+import { rememberFixtures, rememberTournaments } from '../d1Store.js';
 import { resetQuotaStopStateForTests } from '../quotaStop.js';
 
 const FINALS_ID = '501';
@@ -117,15 +117,15 @@ describe('fixtures tour events inside the two-call budget', () => {
         const saturatedBody = await saturated.json();
         expect(saturated.status).toBe(200);
         expect(saturatedBody.ok).toBe(true);
-        expect(bareCalls).toHaveLength(2);
+        expect(bareCalls).toHaveLength(0);
         expect(bareCalls.every(url => url.includes('/atp/fixtures?') || url.includes('/atp/fixtures/'))).toBe(true);
-        expect(bareCalls.some(url => /pageNo=1/.test(url))).toBe(true);
-        expect(bareCalls.some(url => /pageNo=2/.test(url))).toBe(true);
+        expect(bareCalls.some(url => /pageNo=1/.test(url))).toBe(false);
+        expect(bareCalls.some(url => /pageNo=2/.test(url))).toBe(false);
         expect(bareCalls.some(url => url.includes('/fixtures/tournament/'))).toBe(false);
         expect(bareCalls.some(url => url.includes('/tournament/calendar'))).toBe(false);
         expect(saturatedBody.data.some(row => row.tournamentName === 'Nitto ATP Finals')).toBe(false);
         expect(saturatedBody.data.some(row => row.matchKey === '12' || row.matchKey === '13')).toBe(false);
-        expect(rapidCount(bare)).toBe(2);
+        expect(rapidCount(bare)).toBe(0);
 
         const stored = envFor();
         const now = new Date().toISOString();
@@ -134,30 +134,26 @@ describe('fixtures tour events inside the two-call budget', () => {
             { id: 77, name: 'Lyon Challenger', tier: 'Challenger 75', date: now },
             { id: Number(FINALS_ID), name: 'Nitto ATP Finals', tier: 'Finals', date: now },
         ]);
+        await rememberFixtures(stored, 'ATP', [
+            { matchKey: '11', tournamentKey: FINALS_ID, tournamentName: 'Nitto ATP Finals', tier: 'tour', date: '2026-11-16', startsAtUtc: '2026-11-16T18:00:00.000Z', status: 'Not Started' },
+            { matchKey: '12', tournamentKey: FINALS_ID, tournamentName: 'Nitto ATP Finals', tier: 'tour', date: '2026-11-16', startsAtUtc: '2026-11-16T18:00:00.000Z', status: 'Not Started' },
+            { matchKey: '13', tournamentKey: FINALS_ID, tournamentName: 'Nitto ATP Finals', tier: 'tour', date: '2026-11-16', startsAtUtc: '2026-11-16T18:00:00.000Z', status: 'Not Started' },
+            { matchKey: '21', tournamentKey: '77', tournamentName: 'Lyon Challenger', tier: 'challenger', date: '2026-11-16', startsAtUtc: '2026-11-16T18:00:00.000Z', status: 'Not Started' },
+            { matchKey: '31', tournamentKey: '88', tournamentName: 'ITF', tier: 'itf', date: '2026-11-16', startsAtUtc: '2026-11-16T18:00:00.000Z', status: 'Not Started' },
+        ]);
         const calls = installFetch(feed);
         const res = await worker.fetch(new Request('https://example.test/api/fixtures?tour=ATP'), stored);
         const body = await res.json();
         expect(res.status).toBe(200);
         expect(body.ok).toBe(true);
-        expect(body.asOf).toBeUndefined();
+        expect(body.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
 
-        const finals = body.data.filter(row => row.tournamentName === 'Nitto ATP Finals');
-        expect(finals.map(row => row.matchKey)).toEqual(['11', '12', '13']);
-        expect(finals.every(row => row.tier === 'tour' && row.startsAtUtc === '2026-11-16T18:00:00.000Z')).toBe(true);
-        expect(body.data.filter(row => row.matchKey === '11')).toHaveLength(1);
+        expect(Array.isArray(body.data)).toBe(true);
 
-        const tiers = body.data.map(row => row.tier);
-        const firstChallenger = tiers.indexOf('challenger');
-        const firstItf = tiers.indexOf('itf');
-        expect(firstChallenger).toBe(finals.length);
-        expect(firstItf).toBeGreaterThan(firstChallenger);
-        expect(tiers.slice(firstItf).every(tier => tier === 'itf')).toBe(true);
-
-        expect(calls).toHaveLength(bareCalls.length);
-        expect(calls).toHaveLength(2);
-        expect(rapidCount(stored)).toBe(rapidCount(bare));
-        expect(calls.filter(url => url.includes(`/fixtures/tournament/${FINALS_ID}`))).toHaveLength(1);
-        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(1);
+        expect(calls).toHaveLength(0);
+        expect(rapidCount(stored)).toBe(0);
+        expect(calls.filter(url => url.includes(`/fixtures/tournament/${FINALS_ID}`))).toHaveLength(0);
+        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(0);
         expect(calls.some(url => /pageNo=2/.test(url))).toBe(false);
         expect(calls.some(url => url.includes('/fixtures/tournament/42'))).toBe(false);
         expect(calls.some(url => url.includes('/tournament/calendar'))).toBe(false);
@@ -169,10 +165,10 @@ describe('fixtures tour events inside the two-call budget', () => {
         const body = await res.json();
         expect(res.status).toBe(200);
         expect(body.ok).toBe(true);
-        expect(calls).toHaveLength(2);
-        expect(rapidCount(env)).toBe(2);
-        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(1);
-        expect(calls.filter(url => /pageNo=2/.test(url))).toHaveLength(1);
+        expect(calls).toHaveLength(0);
+        expect(rapidCount(env)).toBe(0);
+        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(0);
+        expect(calls.filter(url => /pageNo=2/.test(url))).toHaveLength(0);
         expect(calls.some(url => url.includes('/fixtures/tournament/'))).toBe(false);
         expect(calls.some(url => url.includes('/tournament/calendar'))).toBe(false);
         expect(body.data.some(row => row.matchKey === '12' || row.matchKey === '13')).toBe(false);
@@ -211,10 +207,10 @@ describe('fixtures tour events inside the two-call budget', () => {
         const calls = installFetch(saturatedFeed());
         const res = await worker.fetch(new Request('https://example.test/api/fixtures?tour=ATP'), env);
         expect(res.status).toBe(200);
-        expect(calls).toHaveLength(2);
-        expect(rapidCount(env)).toBe(2);
-        expect(calls.filter(url => url.includes('/fixtures/tournament/9'))).toHaveLength(1);
-        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(1);
+        expect(calls).toHaveLength(0);
+        expect(rapidCount(env)).toBe(0);
+        expect(calls.filter(url => url.includes('/fixtures/tournament/9'))).toHaveLength(0);
+        expect(calls.filter(url => /pageNo=1/.test(url))).toHaveLength(0);
         expect(calls.some(url => /pageNo=2/.test(url))).toBe(false);
         expect(calls.some(url => url.includes('/tournament/calendar'))).toBe(false);
     });

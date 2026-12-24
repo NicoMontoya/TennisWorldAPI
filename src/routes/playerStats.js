@@ -1,5 +1,6 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
+import { matchesFromLog, readMatchLog } from './playerMatches.js';
 import { TTL }      from '../config.js';
 import { parseTour, rateLimit } from '../security.js';
 import {
@@ -98,6 +99,9 @@ export async function handlePlayerStats(request, env) {
     if (Array.isArray(cachedMatches?.data)) {
         matches = cachedMatches.data;
         if (!matches.length) upstreamEmpty = true;
+    } else if (env?.PUBLIC_READ) {
+        matches = matchesFromLog(playerKey, await readMatchLog(env, tour, playerKey));
+        if (!matches.length) return emptyStats();
     } else {
         try {
             const raw = await rapidAPI.playerPastMatches(env, tour, playerKey, 200);
@@ -137,6 +141,8 @@ export async function handlePlayerStats(request, env) {
         const cachedTitles = await cache.get(env, ...titlesCacheKey);
         if (cachedTitles) {
             titles = cachedTitles.data;
+        } else if (env?.PUBLIC_READ) {
+            titles = 0;
         } else {
             try {
                 const raw = await rapidAPI.playerTitles(env, tour, playerKey);
@@ -162,6 +168,8 @@ export async function handlePlayerStats(request, env) {
         const cachedProfile = await cache.get(env, ...profileCacheKey);
         if (cachedProfile) {
             birthday = cachedProfile.data;
+        } else if (env?.PUBLIC_READ) {
+            birthday = null;
         } else {
             try {
                 const raw = await rapidAPI.playerProfile(env, tour, playerKey);
