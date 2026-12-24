@@ -367,19 +367,19 @@ function accuracyOrder(a, b) {
 }
 
 // PICKS_COUNT_PAUSED_FROM is a Worker variable, not a route. Counting is on
-// only for the explicit value off. Missing, empty, unreadable, or any valid
-// ISO UTC instant pauses the leaderboard: data is [] and countingPaused is true.
+// only when the raw value is exactly off. Every other value, including a
+// missing value, an empty value, or a UTC time, pauses the leaderboard:
+// data is [] and countingPaused is true.
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 export function readPicksCountPause(env) {
     const raw = env?.PICKS_COUNT_PAUSED_FROM;
-    if (raw == null) return { countingPaused: true, pauseAll: true, fromMs: null };
-    const text = String(raw).trim();
-    if (text === '') return { countingPaused: true, pauseAll: true, fromMs: null };
-    if (text.toLowerCase() === 'off') return { countingPaused: false, pauseAll: false, fromMs: null };
+    if (raw === 'off') return { countingPaused: false, pauseAll: false, fromMs: null };
+    if (raw == null || raw === '') return { countingPaused: true, pauseAll: true, fromMs: null };
+    const text = String(raw);
     const fromMs = Date.parse(text);
     if (!ISO_UTC_RE.test(text) || !Number.isFinite(fromMs)) {
-        console.error('[picks] PICKS_COUNT_PAUSED_FROM is invalid; leaderboard counting is paused');
+        console.error('[picks] PICKS_COUNT_PAUSED_FROM is not off; leaderboard counting is paused');
         return { countingPaused: true, pauseAll: true, fromMs: null };
     }
     return { countingPaused: true, pauseAll: false, fromMs };
