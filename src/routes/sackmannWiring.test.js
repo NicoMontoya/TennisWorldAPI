@@ -206,9 +206,11 @@ describe('backfill → KV → public GET (worker contract)', () => {
         expect(fedBody.data.player.name).toBe('Roger Federer');
         expect(fedBody.data.totals.slams).toBe(20);
 
-        rankings.mockResolvedValue({
-            data: [{ position: 1, player: { id: 47275, name: 'Jannik Sinner', countryAcr: 'ITA' } }],
-        });
+        await env.TENNIS_CACHE.put('tw:standings2:ATP', JSON.stringify({
+            data: [{ playerKey: '47275', rank: 1, name: 'Jannik Sinner', country: 'ITA' }],
+            cachedAt: new Date().toISOString(),
+            stale: false,
+        }));
         const roster = await worker.fetch(get('/api/vintage-roster?tour=ATP'), env);
         const rosterBody = await roster.json();
         expect(rosterBody.data.roster[0]).toMatchObject({ id: '47275', name: 'Jannik Sinner' });

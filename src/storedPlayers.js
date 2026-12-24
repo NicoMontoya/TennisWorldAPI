@@ -4,7 +4,7 @@
 import { cache } from './cache.js';
 import { readStandings } from './d1Store.js';
 
-export const PLAYER_KEY_RE = /^\d{1,10}$/;
+export const PLAYER_KEY_RE = /^(?:s\d{1,10}|\d{1,10})$/;
 
 const SURFACES = new Set(['hard', 'clay', 'grass']);
 
@@ -52,8 +52,10 @@ export function parsePlayerKey(raw, name) {
         httpError(400, `${name} is required`);
     }
     const key = String(raw).trim();
-    if (!PLAYER_KEY_RE.test(key)) httpError(400, `Invalid ${name}.`);
-    return key;
+    if (!PLAYER_KEY_RE.test(key.toLowerCase()) || !/^(?:[sS]\d{1,10}|\d{1,10})$/.test(key)) {
+        httpError(400, `Invalid ${name}.`);
+    }
+    return key.toLowerCase();
 }
 
 export function parseSurfaceParam(raw) {
@@ -159,7 +161,33 @@ async function idMapHit(env, tour, playerKey) {
     return rows.some(row => String(row.player_id) === playerKey && String(row.tour) === tour);
 }
 
+async function retiredOnTour(env, tour, playerKey) {
+    if (!/^s\d{1,10}$/.test(playerKey)) return null;
+    try {
+        const legends = await env?.TENNIS_CACHE?.get(`tw:vintage-legends:v1:${tour}`, { type: 'json' });
+        const hit = Array.isArray(legends)
+            ? legends.find(row => String(row?.id || '').toLowerCase() === playerKey)
+            : null;
+        if (hit) {
+            return {
+                playerKey,
+                name: typeof hit.name === 'string' ? hit.name : '',
+                rank: null,
+            };
+        }
+    } catch { /* stored copy only */ }
+    return null;
+}
+
 export async function lookupStoredPlayer(env, tour, playerKey) {
+    if (/^s\d{1,10}$/.test(playerKey)) {
+        const retired = await retiredOnTour(env, tour, playerKey);
+        if (retired) return retired;
+        if (await matchLogPresent(env, tour, playerKey)) {
+            return { playerKey, name: '', rank: null };
+        }
+        return null;
+    }
     const standing = await standingRow(env, tour, playerKey);
     if (standing) return standing;
     if (await matchLogPresent(env, tour, playerKey)) {

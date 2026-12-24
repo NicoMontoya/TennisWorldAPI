@@ -77,7 +77,7 @@ async function readStoredTournamentMap(env, tour) {
 async function readStoredPlayerStats(env, tour, playerKey) {
     const matches = await readCachedPastMatches(env, tour, playerKey);
     if (!matches) return null;
-    const pid = Number(playerKey);
+    const pid = /^\d{1,10}$/.test(playerKey) ? Number(playerKey) : null;
     const tMap = await readStoredTournamentMap(env, tour);
     const currentYear = new Date().getFullYear();
     const seasonMatches = matches.filter(m =>

@@ -261,8 +261,8 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
     const cached = await cache.getEdge(...cacheArgs);
     if (cached) return cached.data;
 
-    const pIdA = Number(playerKeyA);
-    const pIdB = Number(playerKeyB);
+    const pIdA = /^\d{1,10}$/.test(playerKeyA) ? Number(playerKeyA) : null;
+    const pIdB = /^\d{1,10}$/.test(playerKeyB) ? Number(playerKeyB) : null;
 
     try {
         const [kvLog, kvLogB, pastA, pastB, tMap, matchupMeetings] = await Promise.all([
@@ -309,8 +309,8 @@ export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
         const liveSource = pastA || pastB || [];
         const liveMatches = liveSource
             .filter(m =>
-                (m.player1Id === pIdA && m.player2Id === pIdB) ||
-                (m.player1Id === pIdB && m.player2Id === pIdA) ||
+                (pIdA != null && pIdB != null && m.player1Id === pIdA && m.player2Id === pIdB) ||
+                (pIdA != null && pIdB != null && m.player1Id === pIdB && m.player2Id === pIdA) ||
                 (String(m.player1Id) === playerKeyA && String(m.player2Id) === playerKeyB) ||
                 (String(m.player1Id) === playerKeyB && String(m.player2Id) === playerKeyA)
             )

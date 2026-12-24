@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { handleScheduled } from './index.js';
+import worker, { handleScheduled } from './index.js';
 import { createSqliteD1 } from './sqliteD1.js';
 import { readDraw, rememberTournaments } from './d1Store.js';
 import { warmWeekDraws } from './cronDraws.js';
@@ -235,6 +235,29 @@ describe('January draw finals', () => {
         expect(stored).toBeTruthy();
         expect(Date.parse(stored)).toBeGreaterThanOrEqual(fin);
         expect(Date.parse(stored)).toBeLessThanOrEqual(fin + 24 * 60 * 60 * 1000);
+    });
+
+    it('keeps every active event in the tour-wide schedule and score lists', async () => {
+        const events = [
+            { id: 700, name: 'Brisbane International', tier: 'ATP 250', date: '2027-01-04T00:00:00.000Z' },
+            { id: 701, name: 'Hong Kong Open', tier: 'ATP 250', date: '2027-01-04T00:00:00.000Z' },
+        ];
+        await rememberTournaments(env, 'ATP', events, { replace: true, year: '2027' });
+        tournamentResults.mockResolvedValue({ data: { singles: [] } });
+        tournamentFixtures.mockImplementation(async (_env, _tour, id) => ({
+            data: [{ ...match(9000 + Number(id), 6, Number(id), Number(id) + 50), date: '2027-01-05T10:00:00.000Z' }],
+        }));
+        const when = Date.parse('2027-01-05T00:00:00.000Z');
+        vi.setSystemTime(when);
+        await handleScheduled(env, { scheduledTime: when });
+        const keys = async path => {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env, { waitUntil() {} });
+            const body = await res.json();
+            return (Array.isArray(body) ? body : body.data).map(row => row.matchKey).sort();
+        };
+        expect(await keys('/api/fixtures?tour=ATP')).toEqual(['9700', '9701']);
+        expect(await keys('/api/livescore?tour=ATP')).toEqual(['9700', '9701']);
+        expect(await keys('/api/fixtures?tour=ATP&tournamentKey=700')).toEqual(['9700']);
     });
 
     it('stores a corrected final 90 minutes later and then stops calling', async () => {

@@ -223,9 +223,12 @@ export async function guardPublicGet(request, env, pathname) {
             if (pathname === '/api/player-vintage' || pathname === '/api/vintage-rank-by-age') {
                 if (!/^(?:s\d{1,10}|\d{1,10})$/i.test(key)) httpError(400, 'Invalid playerKey.');
                 if (/^s/i.test(key)) continue;
+            } else if (pathname === '/api/player-ranking-history') {
+                if (!/^(?:s\d{1,10}|\d{1,10})$/i.test(key)) httpError(400, 'Invalid playerKey.');
             } else if (!PLAYER_KEY_RE.test(key)) {
                 httpError(400, 'Invalid playerKey.');
             }
+            if (pathname === '/api/player-ranking-history') continue;
             if (!(await knownPlayer(env, tour, key))) {
                 return { empty: true, data: emptyFor(pathname) };
             }
