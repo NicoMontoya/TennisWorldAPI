@@ -86,7 +86,7 @@ function rowInRange(row, { dateStart, dateStop }) {
     return true;
 }
 
-async function pullFixtures(env, query) {
+export async function pullFixtures(env, query) {
     const { tour, tournamentKey, dateStart, dateStop } = query;
     if (tournamentKey) {
         const raw = await rapidAPI.tournamentFixtures(env, tour, tournamentKey);
@@ -426,4 +426,22 @@ async function deliverFixtures(env, query, rows) {
     if (asOf) tagAsOf(next, asOf);
     await writeMergedEdge(query, next, asOf);
     return next;
+}
+
+export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA']) {
+    const results = [];
+    for (const tour of tours) {
+        const cacheKey = ['fixtures5', tour, 'all', '', ''];
+        try {
+            const data = await pullFixtures(env, { tour, tournamentKey: null, dateStart: null, dateStop: null });
+            const live = data.filter(row => row?.matchKey);
+            if (!live.length) { results.push(`fixtures:${tour}:empty`); continue; }
+            try { await rememberFixtures(env, tour, live); } catch { /* last-good is best-effort */ }
+            try { await cache.set(env, TTL.fixtures, live, ...cacheKey); } catch { /* cache is fail-soft */ }
+            results.push(`fixtures:${tour}:ok:${live.length}`);
+        } catch (e) {
+            results.push(`fixtures:${tour}:err:${e.message}`);
+        }
+    }
+    return results;
 }

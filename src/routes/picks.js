@@ -13,17 +13,23 @@ import { fixtureTier } from '../transforms/fixtureTier.js';
 import { assertMember } from './auth.js';
 import { rateLimit } from '../security.js';
 import { picksNow } from '../picksClock.js';
-import { lockDecision } from '../picksLock.js';
 import { decideGrade, publicVoidReason } from '../picksGrade.js';
 import { listPicks, lockPick, readPick, saveGrade, upsertPick } from '../picksStore.js';
+import {
+    observeBoard, lockDueRows, freezeLockPairs, recordPlayedPairs, readLockRows, readLockRowsForMatch,
+    lockRowForPick, lockKeysFrom, rowLocked, plannedLock, unorderedPair, matchId, pickCounts,
+    SCHEDULE_MAX_AGE_MS,
+} from '../pickMatches.js';
 
 const KEY_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 const PICKS_PER_MINUTE = 60;
 // Reads regrade every pick, so the cap is per session member, not per IP.
 export const LEADERBOARD_PER_MINUTE = 60;
 
-function httpError(message, status) {
-    return Object.assign(new Error(message), { status });
+function httpError(message, status, code) {
+    const err = Object.assign(new Error(message), { status });
+    if (code) err.code = code;
+    return err;
 }
 
 function tierOf(row) {
@@ -57,9 +63,12 @@ async function loadBoard(env, nowMs) {
     const when = new Date(nowMs);
     const matches = [];
     const overlays = [];
+    const scheduleAt = {};
     for (const tour of ['ATP', 'WTA']) {
         let saved = null;
         try { saved = await readFixtures(env, { tour }); } catch { saved = null; }
+        let snap = Date.parse(saved?.asOf || '');
+        if (!Number.isFinite(snap)) snap = null;
         const byKey = new Map();
         for (const row of saved?.rows || []) {
             if (!row?.matchKey) continue;
@@ -67,6 +76,11 @@ async function loadBoard(env, nowMs) {
         }
         let cached = null;
         try { cached = await cache.get(env, 'fixtures5', tour, 'all', '', ''); } catch { cached = null; }
+        if (snap == null && Array.isArray(cached?.data)) {
+            const t = Date.parse(cached.cachedAt || cached.fetchedAt || '');
+            if (Number.isFinite(t)) snap = t;
+        }
+        scheduleAt[tour] = snap;
         for (const row of Array.isArray(cached?.data) ? cached.data : []) {
             if (!row?.matchKey || byKey.has(String(row.matchKey))) continue;
             byKey.set(String(row.matchKey), { ...row, tour: row.tour || tour });
@@ -77,7 +91,7 @@ async function loadBoard(env, nowMs) {
         }
         if (Array.isArray(board.overlays)) overlays.push(...board.overlays);
     }
-    return { matches, overlays };
+    return { matches, overlays, scheduleAt };
 }
 
 function gradeRow(schedule, overlays) {
@@ -128,31 +142,127 @@ function sameDecision(pick, decision) {
         && (pick.scoreless_status_as_of || '') === (decision.statusAsOf || '');
 }
 
-async function reconcileOne(env, pick, schedule, overlays, ranks, nowMs) {
-    if (pick.locked_at == null) {
-        const due = Number(pick.lock_at) <= nowMs
-            || (schedule && lockDecision(schedule, nowMs).locked);
-        if (due) {
-            const [p1, p2] = playerKeys(schedule || {});
-            const rankGap = rankGapFor(p1, p2, ranks);
-            await lockPick(env, {
-                lockedAt: nowMs,
-                player1Key: p1,
-                player2Key: p2,
-                rankGap,
-                memberId: pick.member_id,
-                matchKey: pick.match_key,
-            });
-            pick.locked_at = nowMs;
-            pick.player1_key = p1;
-            pick.player2_key = p2;
-            pick.rank_gap = rankGap;
-        }
+function tourOf(row) {
+    return row?.tour || 'unknown';
+}
+
+function scheduleIsOld(board, tour, nowMs) {
+    const snap = board.scheduleAt?.[tour];
+    if (snap == null) return true;
+    return nowMs - snap > SCHEDULE_MAX_AGE_MS;
+}
+
+function pausedToursOf(board, nowMs) {
+    return ['ATP', 'WTA'].filter(tour => scheduleIsOld(board, tour, nowMs));
+}
+
+async function reconcileList(env, picks, board, nowMs) {
+    const tourSingles = board.matches.filter(isTourSingles);
+    const all = picks.length === (await listPicks(env)).length ? picks : await listPicks(env);
+    let rows = await readLockRows(env, lockKeysFrom(tourSingles, all));
+    let wrote = await observeBoard(env, tourSingles, rows, nowMs);
+    wrote += await lockDueRows(env, nowMs);
+    if (wrote) rows = await readLockRows(env, lockKeysFrom(tourSingles, all));
+    const frozen = await freezeLockPairs(env, tourSingles, rows, nowMs);
+    if (frozen) rows = await readLockRows(env, lockKeysFrom(tourSingles, all));
+
+    const byKey = new Map();
+    for (const row of board.matches) byKey.set(matchId(tourOf(row), String(row.matchKey)), row);
+    const ranks = await loadRanks(env);
+
+    for (const pick of all) {
+        if (pick.locked_at != null) continue;
+        const lock = lockRowForPick(rows, pick);
+        const due = rowLocked(lock, nowMs) || (lock == null && Number(pick.lock_at) <= nowMs);
+        if (!due) continue;
+        const schedule = lock ? byKey.get(matchId(lock.tour, String(pick.match_key))) : null;
+        const [p1, p2] = lock?.lock_pair_lo ? [lock.lock_pair_lo, lock.lock_pair_hi] : playerKeys(schedule || {});
+        await lockPick(env, {
+            lockedAt: lock?.locked_at ?? nowMs,
+            player1Key: p1,
+            player2Key: p2,
+            rankGap: rankGapFor(p1, p2, ranks),
+            memberId: pick.member_id,
+            matchKey: pick.match_key,
+        });
     }
-    if (pick.locked_at == null || !schedule) return;
+
+    const fresh = await listPicks(env);
+    const graded = [];
+    for (const row of board.matches) {
+        const id = matchId(tourOf(row), String(row.matchKey));
+        if (rows.has(id)) graded.push({ tour: tourOf(row), matchKey: String(row.matchKey), row: gradeRow(row, board.overlays) });
+    }
+    const picksByMatch = new Map();
+    for (const p of fresh) {
+        const lock = lockRowForPick(rows, p);
+        if (!lock) continue;
+        const id = matchId(lock.tour, String(p.match_key));
+        if (!picksByMatch.has(id)) picksByMatch.set(id, []);
+        picksByMatch.get(id).push(p);
+    }
+    if (await recordPlayedPairs(env, graded, rows, picksByMatch, nowMs)) {
+        rows = await readLockRows(env, lockKeysFrom(tourSingles, fresh));
+    }
+
+    for (const pick of fresh) {
+        const lock = lockRowForPick(rows, pick);
+        const schedule = lock ? byKey.get(matchId(lock.tour, String(pick.match_key))) || null : null;
+        await gradeOne(env, pick, lock, schedule ? gradeRow(schedule, board.overlays) : null, nowMs);
+    }
+    if (!picks.length) return picks;
+    const ids = new Set(picks.map(p => p.member_id + '|' + p.match_key));
+    return (await listPicks(env)).filter(p => ids.has(p.member_id + '|' + p.match_key));
+}
+
+function savedPair(pick) {
+    if (pick.pick_player_lo && pick.pick_player_hi) return [pick.pick_player_lo, pick.pick_player_hi];
+    return unorderedPair(pick.player1_key, pick.player2_key);
+}
+
+async function setPick(env, pick, result, reason, extra = {}) {
+    if (pick.result === result && (pick.void_reason || '') === reason
+        && (extra.firstSeenAt === undefined || seenAt(pick.scoreless_first_seen_at) === seenAt(extra.firstSeenAt))
+        && (extra.statusAsOf === undefined || (pick.scoreless_status_as_of || '') === (extra.statusAsOf || ''))) return;
+    await saveGrade(env, {
+        result,
+        voidReason: reason,
+        firstSeenAt: extra.firstSeenAt === undefined ? pick.scoreless_first_seen_at : extra.firstSeenAt,
+        statusAsOf: extra.statusAsOf === undefined ? pick.scoreless_status_as_of : extra.statusAsOf,
+        memberId: pick.member_id,
+        matchKey: pick.match_key,
+    });
+    pick.result = result;
+    pick.void_reason = reason;
+}
+
+async function gradeOne(env, pick, lock, schedule, nowMs) {
+    const locked = pick.locked_at != null || rowLocked(lock, nowMs);
+    const saved = savedPair(pick);
+    if (!locked) {
+        if (!schedule || !saved[0]) return;
+        const now = unorderedPair(schedule.player1Key, schedule.player2Key);
+        if (now[0] && (now[0] !== saved[0] || now[1] !== saved[1])) {
+            await setPick(env, pick, 'void', 'player_changed');
+        }
+        return;
+    }
     if (pick.result === 'correct' || pick.result === 'wrong') return;
     if (pick.result === 'void' && (pick.void_reason === 'cancelled' || pick.void_reason === 'player_changed')) return;
-    const decision = decideGrade(gradeRow(schedule, overlays), pick, nowMs);
+    if (lock && lock.swap_seen_at != null && saved[0]) {
+        const played = [lock.played_lo, lock.played_hi];
+        const frozen = [lock.lock_pair_lo, lock.lock_pair_hi];
+        if ((played[0] && (played[0] !== saved[0] || played[1] !== saved[1]))
+            || (frozen[0] && (frozen[0] !== saved[0] || frozen[1] !== saved[1]))) {
+            await setPick(env, pick, 'void', 'player_changed');
+            return;
+        }
+    }
+    if (!schedule) return;
+    const basis = saved[0]
+        ? { ...pick, player1_key: saved[0], player2_key: saved[1] }
+        : pick;
+    const decision = decideGrade(schedule, basis, nowMs);
     if (sameDecision(pick, decision)) return;
     await saveGrade(env, {
         result: decision.result,
@@ -162,20 +272,6 @@ async function reconcileOne(env, pick, schedule, overlays, ranks, nowMs) {
         memberId: pick.member_id,
         matchKey: pick.match_key,
     });
-    pick.result = decision.result;
-    pick.void_reason = decision.voidReason || '';
-    pick.scoreless_first_seen_at = decision.firstSeenAt;
-    pick.scoreless_status_as_of = decision.statusAsOf || '';
-}
-
-async function reconcileList(env, picks, board, nowMs) {
-    if (!picks.length) return picks;
-    const byKey = new Map(board.matches.map(row => [String(row.matchKey), row]));
-    const ranks = await loadRanks(env);
-    for (const pick of picks) {
-        await reconcileOne(env, pick, byKey.get(String(pick.match_key)) || null, board.overlays, ranks, nowMs);
-    }
-    return picks;
 }
 
 function mineView(pick, match) {
@@ -261,18 +357,10 @@ export function readPicksCountPause(env) {
     return { countingPaused: true, pauseAll: false, fromMs };
 }
 
-function pickCountsOnLeaderboard(pick, pause) {
-    if (!pause.countingPaused) return true;
-    if (pause.pauseAll) return false;
-    const lockAt = Number(pick.lock_at);
-    return Number.isFinite(lockAt) && lockAt < pause.fromMs;
-}
-
-function leaderboardOf(picks, names, me, pause = { countingPaused: false, pauseAll: false, fromMs: null }) {
+function leaderboardOf(picks, names, me) {
     const sessionId = typeof me === 'string' ? me : '';
     const byMember = new Map();
     for (const pick of picks) {
-        if (!pickCountsOnLeaderboard(pick, pause)) continue;
         let row = byMember.get(pick.member_id);
         if (!row) {
             row = { points: 0, graded: 0, latestGraded: null };
@@ -332,15 +420,30 @@ export async function handlePicksOpen(request, env) {
     const board = await loadBoard(env, nowMs);
     const picks = await reconcileList(env, await listPicks(env, user.email), board, nowMs);
     const matches = board.matches;
-    const mine = new Map(picks.map(pick => [String(pick.match_key), pick]));
+    const locks = await readLockRows(env, lockKeysFrom(matches.filter(isTourSingles), picks));
+    const mine = new Map();
+    for (const pick of picks) {
+        const t = pick.pick_tour || pick.tour || '';
+        mine.set((t ? t + '|' : '') + String(pick.match_key), pick);
+    }
+    const mineFor = (match) => {
+        const k = String(match.matchKey);
+        const t = tourOf(match);
+        if (mine.has(t + '|' + k)) return mine.get(t + '|' + k);
+        const loose = mine.get(k);
+        if (!loose) return undefined;
+        return matches.filter(r => String(r.matchKey) === k && isTourSingles(r)).length === 1 ? loose : undefined;
+    };
     const open = [];
     for (const match of matches) {
         if (!isTourSingles(match)) continue;
         const [p1, p2] = playerKeys(match);
         if (!p1 || !p2 || p1 === p2) continue;
-        const decision = lockDecision(match, nowMs);
+        const decision = plannedLock(match, nowMs);
         if (decision.kind === 'unknown' || decision.locked) continue;
-        const pick = mine.get(String(match.matchKey));
+        if (rowLocked(locks.get(matchId(tourOf(match), String(match.matchKey))), nowMs)) continue;
+        if (scheduleIsOld(board, tourOf(match), nowMs)) continue;
+        const pick = mineFor(match);
         open.push({
             matchKey: String(match.matchKey),
             tournamentKey: String(match.tournamentKey || ''),
@@ -364,7 +467,7 @@ export async function handlePicksOpen(request, env) {
     open.sort((a, b) => (a.locksAtUtc || '').localeCompare(b.locksAtUtc || '')
         || a.tournamentName.localeCompare(b.tournamentName)
         || a.matchKey.localeCompare(b.matchKey));
-    return { matches: open };
+    return { matches: open, pausedTours: pausedToursOf(board, nowMs) };
 }
 
 export async function handlePicksSave(request, env) {
@@ -383,14 +486,52 @@ export async function handlePicksSave(request, env) {
         message: (seconds) => `Too many changes. Try again in ${seconds}s.`,
     });
     const nowMs = picksNow();
-    const { matches } = await loadBoard(env, nowMs);
-    const match = matches.find(row => String(row.matchKey) === matchKey);
-    if (!match || !isTourSingles(match)) throw httpError("That match isn't open for picks.", 400);
+    const board = await loadBoard(env, nowMs);
+    const matches = board.matches;
+    const wantTour = typeof body.tour === 'string' ? body.tour.trim().toUpperCase() : '';
+    if (wantTour && wantTour !== 'ATP' && wantTour !== 'WTA') throw httpError('tour must be ATP or WTA', 400);
+    const candidates = matches.filter(row => String(row.matchKey) === matchKey && isTourSingles(row)
+        && (!wantTour || tourOf(row) === wantTour));
+    if (candidates.length > 1) throw httpError('Say which tour this match is on.', 400, 'tour_required');
+    const match = candidates[0];
+    if (!match) {
+        const locks = await readLockRowsForMatch(env, matchKey, wantTour);
+        for (const row of locks.values()) {
+            if (rowLocked(row, nowMs)) throw httpError('That match is locked.', 409, 'locked');
+        }
+        throw httpError("That match isn't open for picks.", 400);
+    }
+    if (scheduleIsOld(board, tourOf(match), nowMs)) {
+        throw httpError('Picks are paused until the schedule updates.', 503, 'schedule_old');
+    }
     const [p1, p2] = playerKeys(match);
     if (!p1 || !p2 || p1 === p2) throw httpError("That match isn't open for picks.", 400);
     if (playerKey !== p1 && playerKey !== p2) throw httpError('Pick one of the two players.', 400);
-    const decision = lockDecision(match, nowMs);
+    const decision = plannedLock(match, nowMs);
     if (decision.kind === 'unknown') throw httpError("That match isn't open for picks.", 400);
+    const tour = tourOf(match);
+    const held = await readPick(env, user.email, matchKey);
+    const heldTour = held ? (held.pick_tour || held.tour || '') : '';
+    if (held && heldTour && heldTour !== tour) {
+        throw httpError('You already have a pick on the other tour with this match id.', 409, 'other_tour');
+    }
+    let locks = await readLockRowsForMatch(env, matchKey, tour);
+    if (await observeBoard(env, [match], locks, nowMs)) locks = await readLockRowsForMatch(env, matchKey, tour);
+    if (decision.locked || rowLocked(locks.get(matchId(tour, matchKey)), nowMs)) {
+        const lock = locks.get(matchId(tour, matchKey));
+        if (held) {
+            await lockPick(env, {
+                lockedAt: lock?.locked_at ?? nowMs,
+                player1Key: p1,
+                player2Key: p2,
+                rankGap: rankGapFor(p1, p2, await loadRanks(env)),
+                memberId: user.email,
+                matchKey,
+            });
+        }
+        throw httpError('That match is locked.', 409, 'locked');
+    }
+    const [pairLo, pairHi] = unorderedPair(p1, p2);
     const wrote = await upsertPick(env, {
         memberId: user.email,
         matchKey,
@@ -398,10 +539,24 @@ export async function handlePicksSave(request, env) {
         createdAt: nowMs,
         updatedAt: nowMs,
         lockAt: decision.lockAt,
-        tour: match.tour || '',
+        tour,
+        pairLo,
+        pairHi,
     }, nowMs);
     if (wrote !== 1) {
         const existing = await readPick(env, user.email, matchKey);
+        const unchanged = existing && String(existing.picked_player_key) === playerKey
+            && existing.locked_at == null && !(Number(existing.lock_at) <= nowMs)
+            && !(existing.result === 'void' && existing.void_reason !== 'player_changed');
+        if (unchanged) {
+            return {
+                matchKey,
+                pickedPlayerKey: playerKey,
+                result: existing.result || 'pending',
+                voidReason: null,
+                locksAtUtc: new Date(decision.lockAt).toISOString(),
+            };
+        }
         const storedLocked = existing && (existing.locked_at != null || Number(existing.lock_at) <= nowMs);
         if (decision.locked || storedLocked) {
             await lockPick(env, {
@@ -413,7 +568,7 @@ export async function handlePicksSave(request, env) {
                 matchKey,
             });
         }
-        throw httpError('That match is locked.', 409);
+        throw httpError('That match is locked.', 409, 'locked');
     }
     const saved = await readPick(env, user.email, matchKey);
     return {
@@ -430,11 +585,22 @@ export async function handlePicksMine(request, env) {
     const nowMs = picksNow();
     const board = await loadBoard(env, nowMs);
     const picks = await reconcileList(env, await listPicks(env, user.email), board, nowMs);
-    const byKey = new Map(board.matches.map(row => [String(row.matchKey), row]));
+    const locksForMine = await readLockRows(env, lockKeysFrom(board.matches.filter(isTourSingles), picks));
+    const pause = readPicksCountPause(env);
     const views = picks
         .slice()
         .sort((a, b) => Number(b.updated_at) - Number(a.updated_at) || String(b.match_key).localeCompare(String(a.match_key)))
-        .map(pick => mineView(pick, byKey.get(String(pick.match_key))));
+        .map(pick => {
+            const lock = lockRowForPick(locksForMine, pick);
+            const t = lock ? lock.tour : (pick.pick_tour || pick.tour || '');
+            const same = board.matches.filter(row => String(row.matchKey) === String(pick.match_key));
+            const match = t ? same.find(row => tourOf(row) === t) : (same.length === 1 ? same[0] : undefined);
+            const view = { ...mineView(pick, match), tour: t || (match ? tourOf(match) : '') };
+            if (pick.result === 'correct' || pick.result === 'wrong') {
+                view.counts = !pause.countingPaused && pickCounts(pick);
+            }
+            return view;
+        });
     return { picks: views };
 }
 
@@ -450,15 +616,19 @@ export async function handleLeaderboard(request, env) {
     });
     const nowMs = picksNow();
     const board = await loadBoard(env, nowMs);
+    const pause = readPicksCountPause(env);
     const picks = await reconcileList(env, await listPicks(env), board, nowMs);
+    if (pause.countingPaused) {
+        return { rows: [], countingPaused: true };
+    }
+    const counting = picks.filter(pickCounts);
     const names = new Map();
-    for (const pick of picks) {
+    for (const pick of counting) {
         if (names.has(pick.member_id)) continue;
         names.set(pick.member_id, await displayNameFor(env, pick.member_id));
     }
-    const pause = readPicksCountPause(env);
     return {
-        rows: leaderboardOf(picks, names, user.email, pause),
-        countingPaused: pause.countingPaused,
+        rows: leaderboardOf(counting, names, user.email),
+        countingPaused: false,
     };
 }

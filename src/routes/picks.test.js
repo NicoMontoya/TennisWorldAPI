@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import worker from '../index.js';
-import { createMemoryD1 } from '../d1Memory.js';
+import { createSqliteD1 } from '../d1Sqlite.js';
+const createMemoryD1 = () => createSqliteD1();
 import { rememberFixtures, rememberStandings } from '../d1Store.js';
 import { resetFixtureStatusMemoryForTests } from './fixtures.js';
 import { setPicksNowForTests } from '../picksClock.js';
@@ -187,25 +188,26 @@ describe('picks API', () => {
         expect(UPSERT_PICK_SQL).toMatch(/picks\.lock_at > \?/);
         expect(UPSERT_PICK_SQL).not.toMatch(/SELECT[\s\S]+FROM picks[\s\S]+UPDATE/i);
 
+        expect(UPSERT_PICK_SQL).toMatch(/NOT EXISTS \(SELECT 1 FROM pick_matches/);
+
         const future = Date.parse('2026-11-18T18:00:00.000Z');
-        await env.DB.prepare(UPSERT_PICK_SQL).bind(
-            'secret-ada@example.test', 'm1', '10', now, now, future, 'ATP', future, now, now, now,
-        ).run();
+        const { upsertPick } = await import('../picksStore.js');
+        const row = (playerKey, lockAt) => ({
+            memberId: 'secret-ada@example.test', matchKey: 'm1', playerKey, createdAt: now, updatedAt: now,
+            lockAt, tour: 'ATP', pairLo: '10', pairHi: '11',
+        });
+        expect(await upsertPick(env, row('10', future), now)).toBe(1);
         env.DB._tables.picks[0].locked_at = now;
-        const blocked = await env.DB.prepare(UPSERT_PICK_SQL).bind(
-            'secret-ada@example.test', 'm1', '11', now, now + 5, future, 'ATP', future, now, now, now,
-        ).run();
-        expect(blocked.meta.changes).toBe(0);
+        expect(await upsertPick(env, row('11', future), now + 5)).toBe(0);
         expect(env.DB._tables.picks[0].picked_player_key).toBe('10');
 
         env.DB._tables.picks[0].locked_at = null;
         env.DB._tables.picks[0].lock_at = now - 1;
-        const expired = await env.DB.prepare(UPSERT_PICK_SQL).bind(
-            'secret-ada@example.test', 'm1', '11', now, now + 5, future + 86_400_000, 'ATP',
-            future + 86_400_000, now, now, now,
-        ).run();
-        expect(expired.meta.changes).toBe(0);
+        expect(await upsertPick(env, row('11', future + 86_400_000), now)).toBe(0);
         expect(env.DB._tables.picks[0].picked_player_key).toBe('10');
+
+        env.DB._raw.prepare("INSERT INTO pick_matches (tour, match_key, lock_at, locked_at, lock_reason, created_at, updated_at) VALUES ('ATP', 'm2', ?, ?, 'time', ?, ?)").run(future, now, now, now);
+        expect(await upsertPick(env, { ...row('10', future), matchKey: 'm2' }, now)).toBe(0);
     });
 
     it('refuses a pick inside the same D1 statement when the match is Live, Delayed, Finished, Walkover, or Cancelled', async () => {
@@ -231,14 +233,14 @@ describe('picks API', () => {
         ]);
         const changed = await postPick(cookie, { matchKey: 'm1', playerKey: '11' });
         expect(changed.status).toBe(409);
-        expect(await changed.json()).toEqual({ ok: false, error: 'That match is locked.' });
+        expect(await changed.json()).toEqual({ ok: false, error: 'That match is locked.', code: 'locked' });
         expect(env.DB._tables.picks).toHaveLength(1);
         expect(env.DB._tables.picks[0].picked_player_key).toBe('10');
         expect(env.DB._tables.picks[0].locked_at).toBe(now);
         for (const status of statuses) {
             const res = await postPick(cookie, { matchKey: status.toLowerCase(), playerKey: '10' });
             expect(res.status, status).toBe(409);
-            expect(await res.json()).toEqual({ ok: false, error: 'That match is locked.' });
+            expect(await res.json()).toEqual({ ok: false, error: 'That match is locked.', code: 'locked' });
         }
         expect(env.DB._tables.picks).toHaveLength(1);
     });
@@ -284,7 +286,7 @@ describe('picks API', () => {
         now = Date.parse('2026-11-16T12:00:00.000Z');
         const empty = await postPick(cookie, { matchKey: 'dayof', playerKey: '10' });
         expect(empty.status).toBe(409);
-        expect(await empty.json()).toEqual({ ok: false, error: 'That match is locked.' });
+        expect(await empty.json()).toEqual({ ok: false, error: 'That match is locked.', code: 'locked' });
         putLivescore(env, [live({
             matchKey: 'stale',
             status: 'Not Started',
@@ -313,7 +315,7 @@ describe('picks API', () => {
             .toBe(Date.parse('2026-11-16T00:00:00.000Z'));
     });
 
-    it('a timed match on its match day stays pickable until startsAtUtc', async () => {
+    it('a timed match on its match day stays pickable until 15 minutes before startsAtUtc', async () => {
         const cookie = await member();
         await seed(env, [fixture({
             startsAtUtc: '2026-11-16T18:00:00.000Z',
@@ -325,16 +327,16 @@ describe('picks API', () => {
         const opened = await worker.fetch(call('/api/picks/open', { cookie }), env);
         const card = (await opened.json()).data.matches[0];
         expect(card.lockKind).toBe('start');
-        expect(card.locksAtUtc).toBe('2026-11-16T18:00:00.000Z');
+        expect(card.locksAtUtc).toBe('2026-11-16T17:45:00.000Z');
         expect((await postPick(cookie, { matchKey: 'm1', playerKey: '10' })).status).toBe(200);
-        now = Date.parse('2026-11-16T18:00:00.000Z');
+        now = Date.parse('2026-11-16T17:45:00.000Z');
         const res = await postPick(cookie, { matchKey: 'm1', playerKey: '11' });
         expect(res.status).toBe(409);
         expect(env.DB._tables.picks[0].picked_player_key).toBe('10');
-        expect(env.DB._tables.picks[0].lock_at).toBe(Date.parse('2026-11-16T18:00:00.000Z'));
+        expect(env.DB._tables.picks[0].lock_at).toBe(Date.parse('2026-11-16T17:45:00.000Z'));
     });
 
-    it('a slotted match locks at the order-of-play slot, earlier than startsAtUtc', async () => {
+    it('a slotted match locks 15 minutes before the order-of-play slot, earlier than startsAtUtc', async () => {
         const cookie = await member();
         await seed(env, [fixture({
             startsAtUtc: '2026-11-16T20:00:00.000Z',
@@ -347,13 +349,13 @@ describe('picks API', () => {
         const opened = await worker.fetch(call('/api/picks/open', { cookie }), env);
         const card = (await opened.json()).data.matches[0];
         expect(card.lockKind).toBe('slot');
-        expect(card.locksAtUtc).toBe('2026-11-16T15:00:00.000Z');
+        expect(card.locksAtUtc).toBe('2026-11-16T14:45:00.000Z');
         expect((await postPick(cookie, { matchKey: 'm1', playerKey: '10' })).status).toBe(200);
-        now = Date.parse('2026-11-16T15:00:00.000Z');
+        now = Date.parse('2026-11-16T14:45:00.000Z');
         const res = await postPick(cookie, { matchKey: 'm1', playerKey: '11' });
         expect(res.status).toBe(409);
         expect(env.DB._tables.picks[0].picked_player_key).toBe('10');
-        expect(env.DB._tables.picks[0].lock_at).toBe(Date.parse('2026-11-16T15:00:00.000Z'));
+        expect(env.DB._tables.picks[0].lock_at).toBe(Date.parse('2026-11-16T14:45:00.000Z'));
     });
 
     it('signed-out picks and leaderboard requests are 401', async () => {
@@ -636,6 +638,7 @@ describe('picks API', () => {
 
         const mine = await worker.fetch(call('/api/picks/mine', { cookie: ada }), env);
         const open = await worker.fetch(call('/api/picks/open', { cookie: ada }), env);
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const board = await worker.fetch(call('/api/leaderboard', { cookie: ada }), env);
         expect(mine.headers.get('Cache-Control')).toBe('private, no-store');
         expect(board.headers.get('Cache-Control')).toBe('private, no-store');
@@ -681,6 +684,7 @@ describe('picks API', () => {
             live({ matchKey: 'b', player1Key: '20', player2Key: '21', winner: '20', setScores: ['6-3', '6-2'] }),
         ], new Date(now).toISOString());
 
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const queried = '/api/leaderboard?email=secret-bea@example.test&memberId=secret-bea@example.test';
         const asAda = await worker.fetch(call(queried, { cookie: ada, ip: '203.0.113.11' }), env);
         expect(asAda.status).toBe(200);
@@ -748,6 +752,7 @@ describe('picks API', () => {
             live({ matchKey: 'w', player1Key: '40', player2Key: '41', status: 'Cancelled', statusText: 'Cancelled', winner: '', setScores: [] }),
         ], new Date(now).toISOString());
 
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const board = await worker.fetch(call('/api/leaderboard', { cookie: ada }), env);
         expect(board.status).toBe(200);
         const rows = (await board.json()).data;
@@ -792,6 +797,7 @@ describe('picks API', () => {
             live({ matchKey: 'w', player1Key: '40', player2Key: '41', status: 'Cancelled', statusText: 'Cancelled', winner: '', setScores: [] }),
             live({ matchKey: 'e', player1Key: '60', player2Key: '61', winner: '60', setScores: ['6-1', '6-2'] }),
         ], new Date(now).toISOString());
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const tied = await worker.fetch(call('/api/leaderboard', { cookie: early }), env);
         const tiedRows = (await tied.json()).data.filter(row => row.displayName === 'Member');
         expect(tiedRows).toEqual([

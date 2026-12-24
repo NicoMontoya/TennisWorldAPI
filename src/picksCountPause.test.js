@@ -1,9 +1,9 @@
 // Leaderboard counting pause on real SQLite. Fake D1 never runs the picks SQL.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import worker from './index.js';
+import { createSqliteD1 } from './d1Sqlite.js';
 import { rememberFixtures } from './d1Store.js';
 import { resetFixtureStatusMemoryForTests } from './routes/fixtures.js';
 import { setPicksNowForTests } from './picksClock.js';
@@ -13,35 +13,6 @@ const ORIGIN = 'https://example.test';
 const SECRET = 'test-admin-secret';
 const PAUSE_AT = '2026-11-18T18:00:00.000Z';
 const PAUSE_MS = Date.parse(PAUSE_AT);
-
-function migration(name) {
-    return readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8');
-}
-
-function createSqliteD1() {
-    const db = new DatabaseSync(':memory:');
-    db.exec(migration('0001_last_good.sql'));
-    db.exec(migration('0002_invites.sql'));
-    db.exec(migration('0003_picks.sql'));
-    function prepare(sql) {
-        const st = db.prepare(sql);
-        const ops = args => ({
-            async run() { return { meta: { changes: Number(st.run(...args).changes) } }; },
-            async first() { return st.get(...args) ?? null; },
-            async all() { return { results: st.all(...args) }; },
-        });
-        return { ...ops([]), bind: (...args) => ops(args) };
-    }
-    return {
-        prepare,
-        async batch(stmts) {
-            const out = [];
-            for (const stmt of stmts) out.push(await stmt.run());
-            return out;
-        },
-        _db: db,
-    };
-}
 
 function mockEnv(vars = {}) {
     const store = new Map();
@@ -232,6 +203,7 @@ describe('picks leaderboard counting pause', () => {
 
     it('missing or empty pauses every pick', async () => {
         const ada = await seedGradedPair();
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const unset = await board(ada);
         expect(unset.countingPaused).toBe(true);
         expect(unset.data).toEqual([]);
@@ -258,14 +230,12 @@ describe('picks leaderboard counting pause', () => {
 
         const paused = await board(ada);
         expect(paused.countingPaused).toBe(true);
-        expect(paused.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 1, graded: 1, isMe: true },
-        ]);
+        expect(paused.data).toEqual([]);
 
         const early = await readPick(env, 'pause-ada@example.test', 'early');
         const exact = await readPick(env, 'pause-ada@example.test', 'exact');
-        expect(early).toMatchObject({ result: 'correct', lock_at: Date.parse('2026-11-18T17:00:00.000Z') });
-        expect(exact).toMatchObject({ result: 'correct', lock_at: PAUSE_MS });
+        expect(early).toMatchObject({ result: 'correct', lock_at: Date.parse('2026-11-18T16:45:00.000Z') });
+        expect(exact).toMatchObject({ result: 'correct', lock_at: PAUSE_MS - 15 * 60 * 1000 });
         expect(early.locked_at).not.toBeNull();
         expect(exact.locked_at).not.toBeNull();
 
@@ -279,9 +249,10 @@ describe('picks leaderboard counting pause', () => {
         const ada = await seedGradedPair();
         env.PICKS_COUNT_PAUSED_FROM = PAUSE_AT;
         const paused = await board(ada);
-        expect(paused.data[0]).toMatchObject({ points: 1, graded: 1 });
+        expect(paused.countingPaused).toBe(true);
+        expect(paused.data).toEqual([]);
         const exact = await readPick(env, 'pause-ada@example.test', 'exact');
-        expect(exact.lock_at).toBe(PAUSE_MS);
+        expect(exact.lock_at).toBe(PAUSE_MS - 15 * 60 * 1000);
         expect(exact.result).toBe('correct');
     });
 
@@ -300,9 +271,10 @@ describe('picks leaderboard counting pause', () => {
     it('clearing the variable leaves counting paused', async () => {
         const ada = await seedGradedPair();
         env.PICKS_COUNT_PAUSED_FROM = PAUSE_AT;
-        expect((await board(ada)).data[0].graded).toBe(1);
+        expect((await board(ada)).data).toEqual([]);
 
         delete env.PICKS_COUNT_PAUSED_FROM;
+        env.DB._raw.prepare('UPDATE picks SET count_eligible = 1').run();
         const cleared = await board(ada);
         expect(cleared.countingPaused).toBe(true);
         expect(cleared.data).toEqual([]);
