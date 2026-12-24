@@ -44,7 +44,7 @@ import {
 
 // Bumped from matchup-v3. Empty 0-0 payloads written while D1 had no rows
 // were stored under the previous key for 48h. There is no public purge parameter.
-export const MATCHUP_CACHE_VERSION = 'matchup-v5';
+export const MATCHUP_CACHE_VERSION = 'matchup-v6';
 
 // Phones keep a non-empty pair for 5 minutes. s-maxage is the shared-cache
 // lifetime. The Workers Cache API entry is stored separately with max-age

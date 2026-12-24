@@ -8,12 +8,15 @@ import { MATCHUP_CACHE_VERSION, MATCHUP_HTTP_CACHE } from './matchup.js';
 import { RL_PER_MINUTE, rateLimitCacheUrl } from '../security.js';
 import {
     MATCHUP_FILTER_KEYS,
+    appendDistinctMeetings,
     buildFilters,
     classifySackmannRow,
+    countedMeetings,
     dateInWindow,
     linkRoster,
     monthOverlapsWindow,
     normMatchupSurface,
+    sameMeeting,
     sortPair,
 } from '../matchupStats.js';
 
@@ -368,7 +371,7 @@ describe('GET /api/matchup', () => {
         const edgeUrls = [...caches.default._store.keys()].map(String);
         expect(edgeUrls.some(url => url.includes(MATCHUP_CACHE_VERSION))).toBe(true);
         expect(edgeUrls.some(url => url.includes('matchup-v1') || url.includes('matchup-v2') || url.includes('matchup-v3'))).toBe(false);
-        expect(MATCHUP_CACHE_VERSION).toBe('matchup-v5');
+        expect(MATCHUP_CACHE_VERSION).toBe('matchup-v6');
     });
 
     it('does not store an empty 0-0 pair', async () => {
@@ -1299,6 +1302,197 @@ describe('GET /api/matchup', () => {
         expect(merged.meetings[0]).toMatchObject({ walkover: true, counted: false });
         expect(merged.record).toMatchObject({ a: 0, b: 0 });
         expect(fetchCalls).toEqual([]);
+    });
+
+    it('keeps nearby events apart when a walkover and a scored win share a round', async () => {
+        const cibulkova = '68001';
+        const azarenka = '68002';
+        const rome = {
+            date: '2012-05-14',
+            dateKind: 'eventStart',
+            event: 'Rome',
+            surface: 'clay',
+            round: 'R16',
+            score: 'W/O',
+            winnerId: cibulkova,
+            matchKey: '2012-rome-wo',
+            fromLog: true,
+        };
+        const rolandGarros = {
+            date: '2012-05-28',
+            dateKind: 'eventStart',
+            event: 'Roland Garros',
+            surface: 'clay',
+            round: 'R16',
+            score: '6-2 7-6(4)',
+            winnerId: cibulkova,
+            matchKey: '2012-rg-r16',
+            fromLog: true,
+        };
+        for (const [left, right] of [[rome, rolandGarros], [rolandGarros, rome]]) {
+            const merged = appendDistinctMeetings([left], [right]);
+            expect(merged).toHaveLength(2);
+            expect(countedMeetings(merged)).toHaveLength(1);
+            const rg = merged.find(meeting => meeting.event === 'Roland Garros');
+            expect(rg.score).toBe('6-2 7-6(4)');
+            expect(rg.walkover).not.toBe(true);
+            expect(sameMeeting(left, right)).toBe(false);
+        }
+
+        const feedRg = {
+            date: '2012-05-28',
+            event: 'Roland Garros',
+            surface: 'clay',
+            round: 'R16',
+            score: '6-2 7-6(4)',
+            winnerId: cibulkova,
+            matchKey: 'feed-rg-r16',
+        };
+        const mixed = appendDistinctMeetings([rome], [feedRg]);
+        expect(mixed).toHaveLength(2);
+        expect(countedMeetings(mixed)).toHaveLength(1);
+        expect(mixed.find(meeting => meeting.event === 'Roland Garros').score).toBe('6-2 7-6(4)');
+
+        const env = mockEnv();
+        await seedRoster(env, [
+            { id: azarenka, name: 'Victoria Azarenka', rank: 1 },
+            { id: cibulkova, name: 'Dominika Cibulkova', rank: 16 },
+        ]);
+        await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${cibulkova}`, JSON.stringify([
+            {
+                matchKey: rome.matchKey,
+                date: rome.date,
+                tournamentName: 'Rome',
+                surface: 'clay',
+                round: 'R16',
+                opponentKey: azarenka,
+                won: true,
+                score: 'W/O',
+            },
+            {
+                matchKey: rolandGarros.matchKey,
+                date: rolandGarros.date,
+                tournamentName: 'Roland Garros',
+                surface: 'clay',
+                round: 'R16',
+                opponentKey: azarenka,
+                won: true,
+                score: '6-2 7-6(4)',
+            },
+        ]));
+        const data = (await (await worker.fetch(get(`/api/matchup?a=${azarenka}&b=${cibulkova}`), env)).json()).data;
+        expect(data.meetings).toHaveLength(2);
+        expect(data.record.a + data.record.b).toBe(1);
+        const rgRow = data.meetings.find(meeting => meeting.event === 'Roland Garros');
+        expect(rgRow.score).toBe('6-2 7-6(4)');
+        expect(rgRow.walkover).not.toBe(true);
+        expect(fetchCalls).toEqual([]);
+    });
+
+    it('keeps same-round clay meetings a fortnight apart as two counted wins', async () => {
+        const pairs = [
+            {
+                a: '68011',
+                b: '68012',
+                winner: '68011',
+                rows: [
+                    { matchKey: '1990-rome', date: '1990-05-07', event: 'Rome', round: 'R16', score: '6-4 6-4' },
+                    { matchKey: '1990-rg', date: '1990-05-28', event: 'Roland Garros', round: 'R16', score: '7-5 6-3' },
+                ],
+            },
+            {
+                a: '68021',
+                b: '68022',
+                winner: '68021',
+                rows: [
+                    { matchKey: '1979-eastbourne', date: '1979-06-18', event: 'Eastbourne', round: 'SF', score: '6-4 6-7 6-2' },
+                    { matchKey: '1979-wim', date: '1979-06-25', event: 'Wimbledon', round: 'SF', score: '6-4 6-7 6-2' },
+                ],
+            },
+        ];
+        for (const pair of pairs) {
+            const meetings = pair.rows.map(row => ({
+                date: row.date,
+                dateKind: 'eventStart',
+                event: row.event,
+                surface: row.event === 'Wimbledon' || row.event === 'Eastbourne' ? 'grass' : 'clay',
+                round: row.round,
+                score: row.score,
+                winnerId: pair.winner,
+                matchKey: row.matchKey,
+                fromLog: true,
+            }));
+            for (const ordered of [meetings, [...meetings].reverse()]) {
+                const merged = appendDistinctMeetings([ordered[0]], [ordered[1]]);
+                expect(merged, pair.rows[0].event).toHaveLength(2);
+                expect(countedMeetings(merged), pair.rows[0].event).toHaveLength(2);
+            }
+        }
+    });
+
+    it('keeps the same score at two events as two meetings', async () => {
+        const cases = [
+            {
+                a: '68031',
+                b: '68032',
+                rows: [
+                    { matchKey: '2006-404-76', date: '2006-03-06', event: 'Indian Wells Masters', score: '6-3 6-4' },
+                    { matchKey: '2006-403-69', date: '2006-03-20', event: 'Miami Masters', score: '6-3 6-4' },
+                ],
+            },
+            {
+                a: '68041',
+                b: '68042',
+                rows: [
+                    { matchKey: '2006-canada', date: '2006-08-07', event: 'Canada', score: '6-4 6-3' },
+                    { matchKey: '2006-cincinnati', date: '2006-08-14', event: 'Cincinnati', score: '6-4 6-3' },
+                ],
+            },
+        ];
+        for (const item of cases) {
+            const meetings = item.rows.map(row => ({
+                date: row.date,
+                dateKind: 'eventStart',
+                event: row.event,
+                surface: 'hard',
+                round: 'R32',
+                score: row.score,
+                winnerId: item.a,
+                matchKey: row.matchKey,
+                fromLog: true,
+            }));
+            expect(sameMeeting(meetings[0], meetings[1])).toBe(false);
+            const merged = appendDistinctMeetings([meetings[0]], [meetings[1]]);
+            expect(merged).toHaveLength(2);
+            expect(countedMeetings(merged)).toHaveLength(2);
+
+            const env = mockEnv();
+            await seedRoster(env, [
+                { id: item.a, name: 'Player A', rank: 1 },
+                { id: item.b, name: 'Player B', rank: 2 },
+            ]);
+            await env.TENNIS_CACHE.put(`tw:matches:v1:ATP:${item.a}`, JSON.stringify(item.rows.map(row => ({
+                matchKey: row.matchKey,
+                date: row.date,
+                tournamentName: row.event,
+                surface: 'hard',
+                round: 'R32',
+                opponentKey: item.b,
+                won: true,
+                score: row.score,
+            }))));
+            const data = (await (await worker.fetch(get(`/api/matchup?a=${item.a}&b=${item.b}`), env)).json()).data;
+            expect(data.meetings).toHaveLength(2);
+            expect(data.record).toMatchObject({ a: 2, b: 0 });
+        }
+    });
+
+    it('still merges a log row with the feed row for the same final', () => {
+        const base = { winnerId: '68074', round: 'F', score: '6-3 6-4' };
+        expect(sameMeeting(
+            { ...base, date: '2026-05-24', event: 'Roland Garros', dateKind: 'eventStart' },
+            { ...base, date: '2026-06-07', event: 'French Open' },
+        )).toBe(true);
     });
 });
 
