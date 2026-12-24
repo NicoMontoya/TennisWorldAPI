@@ -43,7 +43,7 @@ function httpError(status, message) {
 
 function emptyFor(pathname) {
     if (pathname === '/api/standings' || pathname === '/api/fixtures' || pathname === '/api/livescore'
-        || pathname === '/api/calendar' || pathname === '/api/tournaments' || pathname === '/api/surface-standings') {
+        || pathname === '/api/calendar' || pathname === '/api/tournaments') {
         return [];
     }
     if (pathname === '/api/draws') {
@@ -182,7 +182,7 @@ export async function guardPublicGet(request, env, pathname) {
     if (params.has('tour') || pathname.startsWith('/api/')) {
         if (params.get('tour') != null || [
             '/api/standings', '/api/calendar', '/api/tournaments', '/api/hub', '/api/livescore',
-            '/api/fixtures', '/api/draws', '/api/vintage-roster', '/api/surface-standings',
+            '/api/fixtures', '/api/draws', '/api/vintage-roster',
             '/api/rankings-history',
         ].includes(pathname)) {
             parseTour(params.get('tour'));
@@ -190,13 +190,6 @@ export async function guardPublicGet(request, env, pathname) {
     }
 
     const tour = parseTour(params.get('tour'));
-
-    if (pathname === '/api/surface-standings') {
-        const surface = (params.get('surface') || 'hard').toLowerCase();
-        if (!['hard', 'clay', 'grass'].includes(surface)) {
-            httpError(400, 'Invalid surface. Expected hard, clay, or grass.');
-        }
-    }
 
     if (pathname === '/api/calendar' || pathname === '/api/fixtures') {
         const start = parseOptionalDay(params.get('dateStart'));

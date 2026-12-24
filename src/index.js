@@ -12,7 +12,6 @@ import { handlePlayer }           from './routes/players.js';
 import { handleH2H }              from './routes/h2h.js';
 import { handleMatchup, matchupResponseIsEmpty, MATCHUP_HTTP_CACHE } from './routes/matchup.js';
 import { handleTournaments }      from './routes/tournaments.js';
-import { handleSurfaceStandings } from './routes/surfaceStandings.js';
 import { handleHub }              from './routes/hub.js';
 import { handleDraws }            from './routes/draws.js';
 import { handleCalendar }         from './routes/calendar.js';
@@ -59,7 +58,6 @@ const GET_ROUTES = {
     '/api/h2h':               handleH2H,
     '/api/matchup':           handleMatchup,
     '/api/tournaments':       handleTournaments,
-    '/api/surface-standings': handleSurfaceStandings,
     '/api/hub':               handleHub,
     '/api/draws':             handleDraws,
     '/api/predict':           handlePredict,

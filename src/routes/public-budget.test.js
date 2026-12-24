@@ -17,7 +17,6 @@ const ROUTES = [
     '/api/players?tour=ATP&playerKey=',
     '/api/matchup?a=',
     '/api/tournaments?tour=ATP',
-    '/api/surface-standings?tour=ATP&surface=hard',
     '/api/hub?tour=ATP',
     '/api/draws?tour=ATP&tournamentKey=',
     '/api/calendar?tour=ATP',
@@ -36,7 +35,7 @@ function pathFor(base, i) {
     if (base.includes('tournamentKey=')) return `${base}${2000 + i}`;
     if (base.includes('matchup')) return `${base}${1000 + i}&b=${5000 + i}`;
     if (base.includes('calendar')) return `${base}&dateStart=2026-01-${String((i % 27) + 1).padStart(2, '0')}&dateStop=2026-01-${String((i % 27) + 1).padStart(2, '0')}`;
-    if (base.includes('standings?') || base.includes('hub?') || base.includes('tournaments?') || base.includes('vintage-roster') || base.includes('surface-standings') || base.includes('surface-form') || base.includes('rankings-history')) {
+    if (base.includes('standings?') || base.includes('hub?') || base.includes('tournaments?') || base.includes('vintage-roster') || base.includes('surface-form') || base.includes('rankings-history')) {
         return `${base}${base.includes('?') ? '&' : '?'}n=${i}`;
     }
     return base;
@@ -146,6 +145,8 @@ describe('public GET reserved budget', () => {
         expect(tally(env, 'rapidapi-live')).toBe(0);
         expect(tally(env, 'rapidapi-schedule')).toBe(0);
         expect(env.TENNIS_CACHE._puts.filter(key => key !== 'tw:quota:stop:v1')).toEqual([]);
+        expect(fetchCalls).toEqual([]);
+        expect(tally(env, 'api-tennis')).toBe(0);
     }, 60000);
 
     it('keeps the reserved share intact for valid stored parameters', async () => {
@@ -190,6 +191,8 @@ describe('public GET reserved budget', () => {
         expect(tally(env, 'rapidapi')).toBe(0);
         expect(tally(env, 'rapidapi-events')).toBe(0);
         expect(tally(env, 'rapidapi-live')).toBe(0);
+        expect(fetchCalls).toEqual([]);
+        expect(tally(env, 'api-tennis')).toBe(0);
     }, 60000);
 
     it('returns coverage none for an unknown id or date and spends nothing', async () => {
@@ -208,5 +211,32 @@ describe('public GET reserved budget', () => {
         expect(dated.status).toBe(200);
         expect((await dated.json()).coverage).toBe('none');
         expect(fetchCalls).toEqual([]);
+    });
+
+    it('serves stored tournaments, treats a blank-only list as empty, and returns 404 for surface standings', async () => {
+        const env = mockEnv();
+        await env.TENNIS_CACHE.put('tw:tournaments:ATP', JSON.stringify({
+            data: [{ tournamentKey: '', name: '' }],
+            cachedAt: new Date().toISOString(),
+            stale: false,
+        }));
+        const blank = await worker.fetch(new Request('https://example.test/api/tournaments?tour=ATP'), env);
+        expect(blank.status).toBe(200);
+        expect((await blank.json()).data).toEqual([]);
+
+        await env.TENNIS_CACHE.put('tw:tournaments:WTA', JSON.stringify({
+            data: [{ tournamentKey: '9', name: 'Stored Open' }],
+            cachedAt: new Date().toISOString(),
+            stale: false,
+        }));
+        const stored = await worker.fetch(new Request('https://example.test/api/tournaments?tour=WTA'), env);
+        expect((await stored.json()).data).toEqual([{ tournamentKey: '9', name: 'Stored Open' }]);
+
+        const live = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP'), env);
+        expect(live.status).toBe(200);
+        const missing = await worker.fetch(new Request('https://example.test/api/surface-standings?tour=ATP&surface=hard'), env);
+        expect(missing.status).toBe(404);
+        expect(fetchCalls).toEqual([]);
+        expect(fetchCalls.some(url => url.includes('api.api-tennis.com'))).toBe(false);
     });
 });
