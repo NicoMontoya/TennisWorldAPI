@@ -1,5 +1,6 @@
 // One Extend live call covers both tours. The live group spends that call
-// only inside the stored playing window, spaced across the day's 13 slots.
+// only inside playing sessions built from starts near now, spaced across
+// the day's live-score slots.
 
 import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
@@ -69,64 +70,139 @@ function slamActive(events) {
     return (events || []).some(event => /australian open|grand slam/i.test(event?.name || ''));
 }
 
-export async function playingWindow(env, now = new Date()) {
+function utcDayStart(now) {
+    return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+}
+
+function mergeSessions(windows) {
+    const sorted = windows.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+    const merged = [];
+    for (const window of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && window.start <= last.end) last.end = Math.max(last.end, window.end);
+        else merged.push({ start: window.start, end: window.end });
+    }
+    return merged;
+}
+
+export async function playingSessions(env, now = new Date()) {
     const events = await listActiveTourEvents(env, now);
     const rows = [
         ...(await storedRows(env, 'ATP')),
         ...(await storedRows(env, 'WTA')),
     ].filter(unfinished);
 
-    const starts = rows.map(startMs).filter(ms => ms != null);
-    if (starts.length) {
-        const start = Math.min(...starts);
-        const end = Math.max(...starts) + MATCH_MS;
-        return { start, end, fallback: false, unfinished: rows.length };
+    const dayStart = utcDayStart(now);
+    const dayEnd = dayStart + 24 * HOUR_MS;
+    const windows = [];
+    for (const row of rows) {
+        const start = startMs(row);
+        if (start == null) continue;
+        // Later days wait. A start from an earlier day counts only while its
+        // own match window still reaches today.
+        if (start >= dayEnd) continue;
+        const end = start + MATCH_MS;
+        if (end <= dayStart) continue;
+        windows.push({ start, end });
     }
-    if (!rows.length && !events.length) return null;
+    if (windows.length) return mergeSessions(windows);
 
+    if (!rows.length && !events.length) return [];
     const slam = slamActive(events);
-    const day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     if (slam) {
         const start = now.getUTCHours() < FALLBACK_SLAM_END_HOUR
-            ? day - (24 - FALLBACK_SLAM_START_HOUR) * HOUR_MS
-            : day + FALLBACK_SLAM_START_HOUR * HOUR_MS;
+            ? dayStart - (24 - FALLBACK_SLAM_START_HOUR) * HOUR_MS
+            : dayStart + FALLBACK_SLAM_START_HOUR * HOUR_MS;
         const end = start + (24 - FALLBACK_SLAM_START_HOUR + FALLBACK_SLAM_END_HOUR) * HOUR_MS;
-        return { start, end, fallback: true, unfinished: rows.length };
+        return [{ start, end }];
     }
-    return {
-        start: day + FALLBACK_TOUR_START_HOUR * HOUR_MS,
-        end: day + FALLBACK_TOUR_END_HOUR * HOUR_MS,
-        fallback: true,
-        unfinished: rows.length,
-    };
+    return [{
+        start: dayStart + FALLBACK_TOUR_START_HOUR * HOUR_MS,
+        end: dayStart + FALLBACK_TOUR_END_HOUR * HOUR_MS,
+    }];
 }
 
-function daySlice(window, now) {
-    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+function daySlices(sessions, now) {
+    const dayStart = utcDayStart(now);
     const dayEnd = dayStart + 24 * HOUR_MS;
-    const start = Math.max(window.start, dayStart);
-    const end = Math.min(window.end, dayEnd);
-    if (!(end > start)) return null;
-    return { start, end };
+    const slices = [];
+    for (const session of sessions || []) {
+        const start = Math.max(session.start, dayStart);
+        const end = Math.min(session.end, dayEnd);
+        if (end > start) slices.push({ start, end });
+    }
+    return slices;
 }
 
-export async function liveRefreshDue(env, now = new Date()) {
-    const window = await playingWindow(env, now);
-    if (!window) return false;
-    if (now.getTime() < window.start || now.getTime() > window.end) return false;
-    const slice = daySlice(window, now);
-    if (!slice) return false;
-    const span = slice.end - slice.start;
-    const gap = Math.max(1, Math.floor(span / LIVE_SCORES_CAP));
+export function planLiveSlots(slices, cap) {
+    const limit = Math.max(0, Math.floor(Number(cap) || 0));
+    const play = (slices || []).filter(slice => slice.end > slice.start);
+    if (!limit || !play.length) return [];
+    const total = play.reduce((sum, slice) => sum + (slice.end - slice.start), 0);
+    const counts = play.map(() => 1);
+    let left = Math.max(0, limit - play.length);
+    if (play.length > limit) {
+        counts.fill(0);
+        for (let i = 0; i < limit; i++) counts[i] = 1;
+        left = 0;
+    }
+    while (left > 0) {
+        let best = 0;
+        let bestScore = -1;
+        for (let i = 0; i < play.length; i++) {
+            const span = play[i].end - play[i].start;
+            const score = span / counts[i];
+            if (score > bestScore) {
+                bestScore = score;
+                best = i;
+            }
+        }
+        counts[best] += 1;
+        left -= 1;
+    }
+    const slots = [];
+    for (let i = 0; i < play.length; i++) {
+        const n = counts[i];
+        if (n <= 0) continue;
+        const span = play[i].end - play[i].start;
+        if (n === 1) {
+            slots.push(play[i].start);
+            continue;
+        }
+        for (let k = 0; k < n; k++) {
+            slots.push(play[i].start + Math.round((span * k) / (n - 1)));
+        }
+    }
+    return slots.sort((a, b) => a - b).slice(0, limit);
+}
+
+async function liveCallsToday(env, now) {
+    const day = now.toISOString().slice(0, 10);
+    try {
+        const res = await env.DB.prepare(
+            'SELECT count FROM call_tally WHERE provider = ? AND utc_day = ?',
+        ).bind('rapidapi-live', day).all();
+        return Number(res?.results?.[0]?.count || 0);
+    } catch {
+        return 0;
+    }
+}
+
+export async function liveRefreshDue(env, now = new Date(), cap = LIVE_SCORES_CAP) {
+    const sessions = await playingSessions(env, now);
+    const slices = daySlices(sessions, now);
+    if (!slices.length) return false;
+    const t = now.getTime();
+    if (!slices.some(slice => t >= slice.start && t <= slice.end)) return false;
+    const used = await liveCallsToday(env, now);
+    if (used >= cap) return false;
+    const slots = planLiveSlots(slices, cap);
     let last = 0;
     try {
         const mark = await cache.get(env, ...LAST_LIVE_KEY);
         last = Date.parse(mark?.data?.at || '') || 0;
     } catch { /* first slot */ }
-    if (last && now.getTime() - last < gap * 0.8) return false;
-    const slot = Math.min(LIVE_SCORES_CAP - 1, Math.floor((now.getTime() - slice.start) / gap));
-    const slotStart = slice.start + slot * gap;
-    return now.getTime() >= slotStart;
+    return slots.some(slot => slot <= t && last < slot);
 }
 
 async function readBoard(env, tour) {

@@ -129,6 +129,39 @@ describe('live score refresh', () => {
         expect(times.some(ms => ms >= Date.UTC(2026, 0, 19))).toBe(true);
     });
 
+    it('calls only inside each playing session and reaches the end of play', async () => {
+        const env = mockEnv();
+        await rememberTournaments(env, 'ATP', [{
+            id: 580, name: 'Australian Open', tier: 'Grand Slam', date: '2026-01-18T00:00:00.000Z',
+        }], { replace: true });
+        await seedMatch(env, 'ATP', '2026-01-18T23:00:00.000Z', 1);
+        await seedMatch(env, 'ATP', '2026-01-19T08:00:00.000Z', 2);
+        await seedMatch(env, 'ATP', '2026-01-21T08:00:00.000Z', 3);
+
+        const times = [];
+        for (let minute = 0; minute < 24 * 60; minute += 15) {
+            const when = new Date(Date.UTC(2026, 0, 19, 0, 0, 0) + minute * 60_000);
+            const result = await refreshLiveScores(env, when);
+            if (result.called) times.push(when.toISOString());
+        }
+        expect(times).toEqual([
+            '2026-01-19T00:00:00.000Z',
+            '2026-01-19T00:45:00.000Z',
+            '2026-01-19T01:15:00.000Z',
+            '2026-01-19T02:00:00.000Z',
+            '2026-01-19T02:30:00.000Z',
+            '2026-01-19T03:00:00.000Z',
+            '2026-01-19T08:00:00.000Z',
+            '2026-01-19T08:45:00.000Z',
+            '2026-01-19T09:30:00.000Z',
+            '2026-01-19T10:00:00.000Z',
+            '2026-01-19T10:45:00.000Z',
+            '2026-01-19T11:30:00.000Z',
+            '2026-01-19T12:00:00.000Z',
+        ]);
+        expect(times).toHaveLength(13);
+    });
+
     it('makes zero live calls on a quiet day with no matches', async () => {
         const env = mockEnv();
         const result = await refreshLiveScores(env, new Date('2026-01-19T04:00:00.000Z'));
