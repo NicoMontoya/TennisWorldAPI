@@ -73,7 +73,7 @@ function tally(env, provider) {
     return Number(row?.count || 0);
 }
 
-async function seedMatch(env, tour, start, id) {
+async function seedMatch(env, tour, start, id, extra = {}) {
     await rememberFixtures(env, tour, [{
         matchKey: String(id),
         tournamentKey: tour === 'WTA' ? '581' : '580',
@@ -82,8 +82,11 @@ async function seedMatch(env, tour, start, id) {
         winner: '',
         startsAtUtc: start,
         date: start.slice(0, 10),
-        player1Name: 'A',
-        player2Name: 'B',
+        player1Name: extra.player1Name || 'A',
+        player2Name: extra.player2Name || 'B',
+        player1Key: extra.player1Key || '11',
+        player2Key: extra.player2Key || '22',
+        roundId: extra.roundId || 12,
     }]);
 }
 
@@ -141,7 +144,16 @@ describe('live score refresh', () => {
         await seedMatch(env, 'WTA', '2026-01-19T01:00:00.000Z', 9);
         liveEvents.mockImplementation(async (envArg) => {
             await claimRapidSlot(envArg);
-            return [{ id: '9', tourType: 'WTA', status: 'InPlay', participant1: 'A', participant2: 'B' }];
+            return [{
+            id: '9001',
+            tourType: 'WTA',
+            status: 'InPlay',
+            participant1: 'A',
+            participant2: 'B',
+            matchId: '11-22-581-12',
+            score: '6-4, 1-0',
+            league: 'Australian Open',
+        }];
         });
         const result = await refreshLiveScores(env, new Date('2026-01-19T01:05:00.000Z'));
         expect(result.ok).toBe(true);
@@ -169,6 +181,97 @@ describe('live score refresh', () => {
             headers: { Origin: 'https://example.test' },
         }), env);
         expect(after.headers.get('X-Fetched-At')).toBe(stamp);
+    });
+
+    it('maps the real live event onto the stored match and keeps set scores', async () => {
+        const env = mockEnv();
+        const start = '2026-01-19T01:00:00.000Z';
+        await rememberTournaments(env, 'ATP', [{
+            id: 580, name: 'Australian Open', tier: 'Grand Slam', date: '2026-01-18T00:00:00.000Z',
+        }], { replace: true });
+        await seedMatch(env, 'ATP', start, 555, {
+            player1Key: '47275',
+            player2Key: '68074',
+            player1Name: 'J. Sinner',
+            player2Name: 'C. Alcaraz',
+            roundId: 12,
+        });
+        const event = {
+            id: '3815731',
+            participant1: 'J. Sinner',
+            participant2: 'C. Alcaraz',
+            league: 'Australian Open',
+            score: '6-4, 3-2',
+            status: 'InPlay',
+            points: '30-15',
+            tourType: 'ATP',
+            matchId: '47275-68074-580-12',
+        };
+        liveEvents.mockImplementation(async (envArg) => {
+            await claimRapidSlot(envArg);
+            return [event];
+        });
+        const refreshed = await refreshLiveScores(env, new Date('2026-01-19T01:05:00.000Z'));
+        expect(refreshed.ok).toBe(true);
+
+        const live = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP'), env);
+        const liveBody = await live.json();
+        expect(liveBody.data).toHaveLength(1);
+        expect(liveBody.data[0]).toMatchObject({
+            matchKey: '555',
+            setScores: ['6-4', '3-2'],
+            isLive: true,
+            player1Key: '47275',
+            player2Key: '68074',
+            tournamentKey: '580',
+        });
+        expect(liveBody.data.some(row => String(row.matchKey) === '3815731')).toBe(false);
+
+        const fixtures = await worker.fetch(new Request('https://example.test/api/fixtures?tour=ATP&dateStart=2026-01-19&dateStop=2026-01-19'), env);
+        const fixtureBody = await fixtures.json();
+        const overlay = fixtureBody.data.find(row => String(row.matchKey) === '555');
+        expect(overlay).toMatchObject({ status: 'Live', isLive: true });
+
+        liveEvents.mockImplementation(async (envArg) => {
+            await claimRapidSlot(envArg);
+            return [{ ...event, matchId: '68074-47275-580-12', participant1: 'C. Alcaraz', participant2: 'J. Sinner' }];
+        });
+        await refreshLiveScores(env, new Date('2026-01-19T02:05:00.000Z'));
+        const swapped = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP'), env);
+        const swappedBody = await swapped.json();
+        expect(swappedBody.data.filter(row => String(row.matchKey) === '555')).toHaveLength(1);
+        expect(swappedBody.data.find(row => String(row.matchKey) === '555').isLive).toBe(true);
+
+        liveEvents.mockImplementation(async (envArg) => {
+            await claimRapidSlot(envArg);
+            return [{
+                ...event,
+                id: '3815999',
+                matchId: '100-200-580-12',
+                participant1: 'Other A',
+                participant2: 'Other B',
+            }];
+        });
+        await refreshLiveScores(env, new Date('2026-01-19T03:05:00.000Z'));
+        const missing = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP'), env);
+        const missingBody = await missing.json();
+        const extra = missingBody.data.find(row => row.player1Key === '100' && row.player2Key === '200');
+        expect(extra).toBeTruthy();
+        expect(String(extra.matchKey)).not.toBe('3815999');
+        expect(extra.setScores).toEqual(['6-4', '3-2']);
+
+        liveEvents.mockImplementation(async (envArg) => {
+            await claimRapidSlot(envArg);
+            return [];
+        });
+        await refreshLiveScores(env, new Date('2026-01-19T04:05:00.000Z'));
+        const left = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP'), env);
+        const leftBody = await left.json();
+        const kept = leftBody.data.find(row => String(row.matchKey) === '555');
+        expect(kept.isLive).toBe(true);
+        expect(kept.status).toBe('Live');
+        expect(kept.winner || '').toBe('');
+        expect(kept.setScores).toEqual(['6-4', '3-2']);
     });
 
     it('never lets overlapping live jobs spend more than 13 calls', async () => {

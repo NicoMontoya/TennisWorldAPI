@@ -4,9 +4,21 @@
 import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
 import { TTL } from './config.js';
-import { readFixtures } from './d1Store.js';
+import { readDraw, readFixtures } from './d1Store.js';
 import { LIVE_SCORES_CAP, GROUP_LIVE } from './feedBudget.js';
-import { applyStickyCompletions, snapshotSeenLive, stripStickyFlag } from './transforms/matchstatLive.js';
+import {
+    applyStickyCompletions,
+    dedupeBoardByPair,
+    filterLiveEvents,
+    indexCoreMatches,
+    mapLiveEvent,
+    mergeLiveOverBoard,
+    pairRoundKey,
+    parseMatchId,
+    snapshotSeenLive,
+    stripStickyFlag,
+    unwrapLiveEvents,
+} from './transforms/matchstatLive.js';
 import { listActiveTourEvents } from './eventRefresh.js';
 
 const HOUR_MS = 3_600_000;
@@ -117,13 +129,6 @@ export async function liveRefreshDue(env, now = new Date()) {
     return now.getTime() >= slotStart;
 }
 
-function tourOf(event) {
-    const raw = String(event?.tourType || event?.tour || '').toUpperCase();
-    if (raw.includes('WTA')) return 'WTA';
-    if (raw.includes('ATP')) return 'ATP';
-    return '';
-}
-
 async function readBoard(env, tour) {
     try {
         const cached = await cache.get(env, 'livescore3', tour, 'all');
@@ -132,6 +137,101 @@ async function readBoard(env, tour) {
         }
     } catch { /* stored copy only */ }
     return { rows: [], fetchedAt: null };
+}
+
+function coreFromStored(row) {
+    if (!row || typeof row !== 'object') return null;
+    const player1Id = row.player1Id ?? row.player1Key;
+    const player2Id = row.player2Id ?? row.player2Key;
+    const id = row.id ?? row.matchKey;
+    if (player1Id == null || player1Id === '' || player2Id == null || player2Id === '' || row.roundId == null || row.roundId === '') {
+        return null;
+    }
+    if (id == null || id === '') return null;
+    return {
+        id: String(id),
+        player1Id: String(player1Id),
+        player2Id: String(player2Id),
+        roundId: Number(row.roundId),
+        player1: { name: row.player1Name || row.player1?.name || '' },
+        player2: { name: row.player2Name || row.player2?.name || '' },
+        seed1: row.seed1 || row.player1Seed,
+        seed2: row.seed2 || row.player2Seed,
+        tournamentId: String(row.tournamentKey || row.tournamentId || ''),
+    };
+}
+
+function boardFromStored(row, tour) {
+    const core = coreFromStored(row);
+    if (!core) return null;
+    const finished = row.status === 'Finished' || !!row.winner;
+    return {
+        matchKey: core.id,
+        player1Key: core.player1Id,
+        player2Key: core.player2Id,
+        player1Name: core.player1.name,
+        player2Name: core.player2.name,
+        tournamentKey: core.tournamentId,
+        tournamentName: row.tournamentName || '',
+        roundId: core.roundId,
+        round: row.round || '',
+        status: finished ? 'Finished' : (row.status || 'Not Started'),
+        isLive: !!row.isLive && !finished,
+        setScores: Array.isArray(row.setScores) ? row.setScores.slice() : [],
+        winner: row.winner || '',
+        currentGame: row.currentGame ?? null,
+        date: row.date || row.startsAtUtc || null,
+        tour,
+    };
+}
+
+async function storedSchedule(env, tour, now) {
+    const fixtures = [];
+    const results = [];
+    try {
+        const saved = await readFixtures(env, { tour });
+        for (const row of saved?.rows || []) {
+            if (row?.winner || row?.status === 'Finished') results.push(row);
+            else fixtures.push(row);
+        }
+    } catch { /* stored copy only */ }
+    try {
+        const events = await listActiveTourEvents(env, now);
+        for (const event of events.filter(item => item.tour === tour)) {
+            const draw = await readDraw(env, tour, event.id);
+            for (const round of draw?.payload?.rounds || []) {
+                for (const match of round.matches || []) {
+                    if (!match || match.synthetic) continue;
+                    const row = { ...match, tournamentKey: match.tournamentKey || event.id, roundId: match.roundId ?? round.roundId };
+                    if (row.winner || row.status === 'Finished') results.push(row);
+                    else fixtures.push(row);
+                }
+            }
+        }
+    } catch { /* stored copy only */ }
+    return { fixtures, results };
+}
+
+function indexStored(fixtures, results) {
+    const fixturesByTid = new Map();
+    const resultsByTid = new Map();
+    const add = (map, row) => {
+        const core = coreFromStored(row);
+        if (!core?.tournamentId) return;
+        const list = map.get(core.tournamentId) || [];
+        list.push(core);
+        map.set(core.tournamentId, list);
+    };
+    for (const row of fixtures) add(fixturesByTid, row);
+    for (const row of results) add(resultsByTid, row);
+    return indexCoreMatches(fixturesByTid, resultsByTid);
+}
+
+function withoutLiveEventIds(rows, liveIds) {
+    return (rows || []).filter(row => {
+        const key = row?.matchKey == null ? '' : String(row.matchKey);
+        return key && !liveIds.has(key);
+    });
 }
 
 export async function refreshLiveScores(env, now = new Date()) {
@@ -149,28 +249,40 @@ export async function refreshLiveScores(env, now = new Date()) {
         return { called: true, ok: false };
     }
     const fetchedAt = now.toISOString();
-    const events = Array.isArray(liveRaw) ? liveRaw : [];
+    const events = unwrapLiveEvents(liveRaw);
+    const liveIds = new Set(events.map(event => String(event?.id || '')).filter(Boolean));
+    const todayStr = now.toISOString().slice(0, 10);
     for (const tour of ['ATP', 'WTA']) {
         const previous = await readBoard(env, tour);
-        const liveRows = events
-            .filter(event => tourOf(event) === tour)
-            .map(event => ({
-                matchKey: String(event.matchKey || event.id || ''),
-                player1Name: event.participant1 || event.player1Name || '',
-                player2Name: event.participant2 || event.player2Name || '',
-                isLive: String(event.status || '') === 'InPlay' || event.isLive === true,
-                status: String(event.status || '') === 'InPlay' ? 'Live' : (event.status || 'Live'),
-                setScores: Array.isArray(event.setScores) ? event.setScores : [],
-                tour,
-            }));
-        let board = previous.rows.map(row => ({ ...row }));
-        for (const live of liveRows) {
-            const hit = board.find(row => String(row.matchKey) === String(live.matchKey));
-            if (hit) Object.assign(hit, live);
-            else if (live.isLive) board.push(live);
+        const schedule = await storedSchedule(env, tour, now);
+        const coreIndex = indexStored(schedule.fixtures, schedule.results);
+        const liveFiltered = filterLiveEvents(events, { tour });
+        const liveRows = liveFiltered
+            .map(event => {
+                const parsed = parseMatchId(event.matchId);
+                const core = parsed
+                    ? coreIndex.get(pairRoundKey(parsed.player1Id, parsed.player2Id, parsed.roundId, parsed.tournamentId))
+                    : null;
+                return mapLiveEvent(event, core, {
+                    todayStr,
+                    tour,
+                    tournamentName: event.league || '',
+                });
+            })
+            .filter(row => row && row.matchKey && !liveIds.has(String(row.matchKey)));
+
+        let board = withoutLiveEventIds(previous.rows, liveIds).map(row => ({ ...row }));
+        const seen = new Set(board.map(row => String(row.matchKey || '')));
+        for (const row of [...schedule.fixtures, ...schedule.results]) {
+            const mapped = boardFromStored(row, tour);
+            if (!mapped || seen.has(mapped.matchKey) || liveIds.has(mapped.matchKey)) continue;
+            board.push(mapped);
+            seen.add(mapped.matchKey);
         }
+        board = dedupeBoardByPair(board);
+        board = mergeLiveOverBoard(board, liveRows);
         board = applyStickyCompletions(board, snapshotSeenLive(previous.rows), liveRows);
-        board = board.map(stripStickyFlag);
+        board = withoutLiveEventIds(board, liveIds).map(stripStickyFlag);
         try {
             await cache.set(env, TTL.livescoreSeen, board, 'livescore3', tour, 'all', { fetchedAt });
         } catch { /* scheduled write is best-effort */ }
