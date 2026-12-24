@@ -1,45 +1,76 @@
 import { cache }                from '../cache.js';
-import { apiTennis }            from '../apiClient.js';
-import { transformTournaments } from '../transforms/index.js';
-import { TTL, EVENT_TYPES }     from '../config.js';
+import { usableTournaments }    from '../transforms/index.js';
+import { EVENT_TYPES }          from '../config.js';
 import { tagAsOf } from '../asOf.js';
-import { readApiTennisList, rememberApiTennisList } from '../d1Store.js';
+import { parseTour } from '../security.js';
+import { readApiTennisList, readTournaments } from '../d1Store.js';
 
-function usableTournaments(rows) {
-    return (Array.isArray(rows) ? rows : []).filter(row => {
-        const key = String(row?.tournamentKey || '').trim();
-        const name = String(row?.name || '').trim();
-        return key && name;
-    });
+function parseSurface(courtName) {
+    if (!courtName) return '';
+    const c = String(courtName).toLowerCase();
+    if (c.includes('clay'))  return 'Clay';
+    if (c.includes('grass')) return 'Grass';
+    if (c.includes('carpet')) return 'Carpet';
+    if (c.includes('hard')) return 'Hard';
+    return String(courtName);
 }
 
-// GET /api/tournaments?tour=ATP|WTA
-export async function handleTournaments(request, env) {
-    const { searchParams } = new URL(request.url);
-    const tour = (searchParams.get('tour') || 'ATP').toUpperCase();
+function mapStoredCalendarRow(row, tour) {
+    if (!row || typeof row !== 'object') return null;
+    const key = row.tournamentKey ?? row.id;
+    const name = String(row.name || '').trim();
+    if (key == null || String(key).trim() === '' || !name) return null;
+    return {
+        tournamentKey: String(key).trim(),
+        name,
+        eventTypeKey:  EVENT_TYPES[tour] || '',
+        eventType:     tour,
+        surface:       parseSurface(row.court?.name || row.surface),
+    };
+}
 
-    const cached = await cache.get(env, 'tournaments', tour);
-    const cachedRows = usableTournaments(cached?.data);
-    if (cachedRows.length) return cachedRows;
+function calendarYearRows(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (Array.isArray(payload?.data)) return payload.data;
+    return [];
+}
 
-    if (env?.PUBLIC_READ) return serveStoredTournaments(env, tour);
-
-    try {
-        const raw  = await apiTennis.tournaments(env, EVENT_TYPES[tour]);
-        const data = usableTournaments(transformTournaments(raw));
-        if (!data.length) return serveStoredTournaments(env, tour);
-        try { await rememberApiTennisList(env, 'tournaments', tour, data); } catch { /* last-good is best-effort */ }
-        await cache.set(env, TTL.tournaments, data, 'tournaments', tour);
-        return data;
-    } catch {
-        return serveStoredTournaments(env, tour);
+async function readStoredCalendarTournaments(env, tour) {
+    const saved = await readTournaments(env, tour);
+    if (saved?.rows?.length) {
+        const rows = usableTournaments(saved.rows.map(row => mapStoredCalendarRow(row, tour)).filter(Boolean));
+        if (rows.length) return { rows, asOf: saved.asOf };
     }
+    const year = String(new Date().getUTCFullYear());
+    try {
+        const cached = await cache.get(env, 'calendar-year', tour, year);
+        const mapped = usableTournaments(
+            calendarYearRows(cached?.data).map(row => mapStoredCalendarRow(row, tour)).filter(Boolean),
+        );
+        if (mapped.length) {
+            return { rows: mapped, asOf: cached.cachedAt || cached.fetchedAt || '' };
+        }
+    } catch { /* D1 miss already handled */ }
+    try {
+        const stale = await cache.getStale(env, 'calendar-year', tour, year);
+        const mapped = usableTournaments(
+            calendarYearRows(stale?.data).map(row => mapStoredCalendarRow(row, tour)).filter(Boolean),
+        );
+        if (mapped.length) {
+            return { rows: mapped, asOf: stale.cachedAt || stale.fetchedAt || '' };
+        }
+    } catch { /* empty below */ }
+    return null;
 }
 
 async function serveStoredTournaments(env, tour) {
     const saved = await readApiTennisList(env, 'tournaments', tour);
-    const savedRows = usableTournaments(saved?.rows);
-    if (savedRows.length) return tagAsOf(savedRows, saved.asOf);
+    const lastGood = usableTournaments(saved?.rows);
+    if (lastGood.length) return tagAsOf(lastGood, saved.asOf);
+
+    const calendar = await readStoredCalendarTournaments(env, tour);
+    if (calendar?.rows?.length) return tagAsOf(calendar.rows, calendar.asOf);
+
     try {
         const stale = await cache.getStale(env, 'tournaments', tour);
         const staleRows = usableTournaments(stale?.data);
@@ -48,4 +79,23 @@ async function serveStoredTournaments(env, tour) {
         }
     } catch { /* empty list below */ }
     return [];
+}
+
+async function cachedTournaments(env, tour) {
+    const cached = await cache.get(env, 'tournaments', tour);
+    if (!cached) return null;
+    const rows = usableTournaments(cached.data);
+    return rows.length ? rows : null;
+}
+
+// GET /api/tournaments?tour=ATP|WTA
+// A visit reads the stored list or the stored calendar. It does not call API-Tennis.
+export async function handleTournaments(request, env) {
+    const { searchParams } = new URL(request.url);
+    const tour = parseTour(searchParams.get('tour'));
+
+    const cached = await cachedTournaments(env, tour);
+    if (cached) return cached;
+
+    return serveStoredTournaments(env, tour);
 }
