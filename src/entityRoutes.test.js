@@ -76,7 +76,14 @@ describe('player and tournament shell routes', () => {
         expect(entityShellPath('/today')).toBeNull();
         expect(entityShellPath('/p')).toBe('invalid');
         expect(entityShellPath('/p/atp')).toBe('invalid');
-        expect(entityShellPath('/p/ATP/47275')).toBe('invalid');
+        expect(entityShellPath('/p/ATP/47275')).toBe('shell');
+        expect(entityShellPath('/p/Atp/47275')).toBe('shell');
+        expect(entityShellPath('/p/WTA/36558')).toBe('shell');
+        expect(entityShellPath('/t/ATP/21364')).toBe('shell');
+        expect(entityShellPath('/t/Atp/21364')).toBe('shell');
+        expect(entityShellPath('/t/Wta/17465')).toBe('shell');
+        expect(entityShellPath('/p/ITF/47275')).toBe('invalid');
+        expect(entityShellPath('/t/CHALLENGER/1')).toBe('invalid');
         expect(entityShellPath('/p/itf/47275')).toBe('invalid');
         expect(entityShellPath('/p/atp/47275/extra')).toBe('invalid');
         expect(entityShellPath('/p/atp/12345678901')).toBe('invalid');
@@ -90,6 +97,40 @@ describe('player and tournament shell routes', () => {
         expect(entityShellPath('/p/atp%2F47275')).toBe('invalid');
     });
 
+    it('serves the same page when the tour is capitalised', async () => {
+        const { env, kv, d1 } = assetsEnv();
+        const paths = [
+            '/p/ATP/47275',
+            '/p/Atp/47275',
+            '/p/WTA/36558',
+            '/t/ATP/21364',
+            '/t/Atp/21364',
+            '/t/WTA/17465',
+            '/t/Wta/17465',
+        ];
+        for (const path of paths) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env);
+            expect(res.status, path).toBe(200);
+            expect(await res.text(), path).toBe(HTML_WITH_META);
+            expect(entityShellPath(path), path).toBe('shell');
+        }
+        for (const path of ['/p/ITF/47275', '/t/Challenger/1', '/p/ATPX/47275']) {
+            const res = await worker.fetch(new Request(`https://example.test${path}`), env);
+            const text = await res.text();
+            expect(res.status, path).toBe(404);
+            expect(text, path).toContain('This page is not available.');
+            expect(text, path).not.toContain(path);
+            expect(text, path).not.toContain('47275');
+            expect(text, path).not.toContain('ITF');
+            expect(text, path).not.toContain('Challenger');
+            expect(text, path).not.toContain('ATPX');
+            expect(entityShellPath(path), path).toBe('invalid');
+        }
+        expect(kv.get).toBe(0);
+        expect(kv.put).toBe(0);
+        expect(d1.prepare).toBe(0);
+    });
+
     it('serves the shell for new and legacy links without storage or upstream', async () => {
         const fetchSpy = vi.fn(async () => {
             throw new Error('upstream must not run');
@@ -101,6 +142,12 @@ describe('player and tournament shell routes', () => {
             '/p/wta/36558',
             '/t/atp/21364',
             '/t/wta/99/',
+            '/p/ATP/47275',
+            '/p/Atp/47275',
+            '/p/WTA/36558',
+            '/t/ATP/21364',
+            '/t/Atp/21364',
+            '/t/Wta/17465',
             '/p/88766',
             '/t/21364',
             '/p/88766?tour=WTA',
@@ -143,7 +190,8 @@ describe('player and tournament shell routes', () => {
             '/p/atp/47275.',
             `/p/atp/${'9'.repeat(40)}`,
             '/p/itf/47275',
-            '/p/ATP/47275',
+            '/p/ITF/47275',
+            '/t/WTAEXTRA/1',
             '/p/atp/%3Cscript%3Ealert(1)%3C/script%3E',
             '/t/atp/21364%00',
             '/p/atp/%3Cscript%3E',
