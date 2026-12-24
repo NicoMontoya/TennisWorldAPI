@@ -51,11 +51,12 @@ npm run dev                  # serves UI + API at http://localhost:8787
 ## Tests
 
 ```bash
-npx vitest run                          # transforms suite
-node --test src/predict/model.test.js   # prediction model suite
+npm test                                # vitest, prediction model, and release-script tests
 # UI repo:
 cd ../TennisWorldUI && npx vitest run && node --test components/BracketPicks.test.js
 ```
+
+Pull requests run `npm test`. A merge to `master` releases the Worker. Owner setup is in [docs/github-actions-setup.md](docs/github-actions-setup.md).
 
 ## Deploy runbook
 

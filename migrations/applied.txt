@@ -1,0 +1,14 @@
+# Applied D1 migrations. A release refuses to deploy if migrations/ contains
+# a .sql file that is not listed here. This workflow never runs migrations.
+#
+# After you apply a new migration yourself, add its filename to this list
+# in the same change that ships the file.
+#
+# Confirm the remote database already has 0001-0004 (read-only):
+#   npx wrangler d1 migrations list tennisworld --remote
+# Expect no unapplied migrations.
+
+0001_last_good.sql
+0002_invites.sql
+0003_picks.sql
+0004_matchup.sql
