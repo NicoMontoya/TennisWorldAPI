@@ -9,6 +9,8 @@ import { readDraw, readTournaments, rememberDraw, rememberFixtures } from './d1S
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { normalizeFixturesFeed } from './transforms/fixturesFeed.js';
 import { GROUP_EVENTS, GROUP_LIVE } from './feedBudget.js';
+import { drawFinalDone } from './drawBuild.js';
+import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
 
 const DAY_MS = 86_400_000;
 const ROUND_NAME = {
@@ -205,13 +207,27 @@ export async function refreshActiveEvents(env, now = new Date(), { live = false 
     const group = live ? GROUP_LIVE : GROUP_EVENTS;
     const callEnv = { ...env, UPSTREAM_CLASS: 'scheduled', UPSTREAM_GROUP: group, UPSTREAM_NOW: now };
     const events = await listActiveTourEvents(env, now);
+    const seen = new Set(events.map(event => `${event.tour}:${event.id}`));
+    for (const tour of ['ATP', 'WTA']) {
+        for (const item of await storedCalendar(env, tour, now)) {
+            const id = String(item?.id ?? item?.tournamentKey ?? '');
+            if (!id || seen.has(`${tour}:${id}`) || !isTourEvent(item)) continue;
+            const saved = await readDraw(env, tour, id);
+            const follow = await followUpState(env, tour, id, saved?.payload, now);
+            if (!follow.pending) continue;
+            seen.add(`${tour}:${id}`);
+            events.push({ tour, id, name: item.name || item.tournamentName || '' });
+        }
+    }
     const ranked = [];
     for (const event of events) {
         const saved = await readDraw(env, event.tour, event.id);
-        if (saved?.payload && drawHasFinal(saved.payload)) continue;
+        const follow = await followUpState(env, event.tour, event.id, saved?.payload, now);
+        if (saved?.payload && (drawHasFinal(saved.payload) || drawFinalDone(saved.payload.rounds)) && !follow.pending) continue;
+        if (follow.pending && !follow.due) continue;
         const fixtures = await storedFixtures(env, event.tour, event.id);
-        if (!hasScheduledPlay(saved?.payload, fixtures, now)) continue;
-        ranked.push({ ...event, waited: await lastRefreshAt(env, event.tour, event.id) });
+        if (!follow.pending && !hasScheduledPlay(saved?.payload, fixtures, now)) continue;
+        ranked.push({ ...event, followUp: !!(follow.pending && follow.due), waited: await lastRefreshAt(env, event.tour, event.id) });
     }
     ranked.sort((a, b) => a.waited - b.waited || a.tour.localeCompare(b.tour) || a.id.localeCompare(b.id));
 
@@ -228,6 +244,8 @@ export async function refreshActiveEvents(env, now = new Date(), { live = false 
         const draw = shapeDraw(event.tour, event.id, event.name, resultsData, fixturesData);
         const { fixtures, board } = boardFromPull(event.tour, event, resultsData, fixturesData, now);
         try { await rememberDraw(env, event.tour, event.id, draw); } catch { /* last-good is best-effort */ }
+        await noteFinalStored(env, event.tour, event.id, draw, now);
+        if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
         try { await rememberFixtures(env, event.tour, fixtures); } catch { /* last-good is best-effort */ }
         const pulledAt = now.toISOString();
         try { await cache.set(env, TTL.fixtures, draw, DRAWS_CACHE_RESOURCE, event.id, event.tour, { fetchedAt: pulledAt }); } catch { /* cache is fail-soft */ }

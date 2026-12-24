@@ -231,8 +231,12 @@ describe('scheduled feed budget', () => {
 
         const again = calls;
         await handleScheduled(env, { scheduledTime: now + 30 * 60 * 60 * 1000 });
-        expect(tournamentResults.mock.calls.filter(args => String(args[2]) === '22340')).toHaveLength(1);
-        expect(calls).toBe(again);
+        expect(tournamentResults.mock.calls.filter(args => String(args[2]) === '22340')).toHaveLength(2);
+        const afterFollowUp = calls;
+        await handleScheduled(env, { scheduledTime: now + 36 * 60 * 60 * 1000 });
+        expect(tournamentResults.mock.calls.filter(args => String(args[2]) === '22340')).toHaveLength(2);
+        expect(calls).toBe(afterFollowUp);
+        expect(again).toBeGreaterThan(0);
     });
 
     it('keeps January 2027 scheduled calendar, rankings, and draws within 25 calls', async () => {

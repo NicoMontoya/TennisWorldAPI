@@ -5,6 +5,7 @@ import { readDraw, readTournaments, rememberFixtures } from './d1Store.js';
 import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
+import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
 import { FEED_LIMITS, markFetched } from './feedBudget.js';
 
 const DAY_MS = 86_400_000;
@@ -155,14 +156,31 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     let used = 0;
     const queue = [];
     for (const tour of ['ATP', 'WTA']) {
-        const events = weekTourEvents(await storedCalendar(env, tour, now), now);
-        for (const event of events) {
+        const calendar = await storedCalendar(env, tour, now);
+        const inWindow = weekTourEvents(calendar, now);
+        const byId = new Map(inWindow.map(event => [event.id, event]));
+        for (const item of calendar) {
+            const id = String(item?.id ?? item?.tournamentKey ?? '');
+            if (!id || byId.has(id) || !isTourEvent(item)) continue;
+            const saved = await readDraw(env, tour, id);
+            const follow = await followUpState(env, tour, id, saved?.payload, now);
+            if (!follow.pending) continue;
+            byId.set(id, {
+                id,
+                name: item.name || item.tournamentName || '',
+                lastDay: 0,
+                finalDue: true,
+            });
+        }
+        for (const event of byId.values()) {
             const saved = await readDraw(env, tour, event.id);
-            const finalStored = !!(saved?.payload && drawFinalDone(saved.payload.rounds));
-            if (finalStored) continue;
+            const follow = await followUpState(env, tour, event.id, saved?.payload, now);
+            if (saved?.payload && drawFinalDone(saved.payload.rounds) && !follow.pending) continue;
+            if (follow.pending && !follow.due) continue;
             queue.push({
                 tour,
                 ...event,
+                followUp: !!(follow.pending && follow.due),
                 last: await lastRefreshAt(env, tour, event.id),
                 info: await cachedInfo(env, tour, event.id),
             });
@@ -182,7 +200,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         const againToday = await refreshedToday(env, event.tour, event.id, now);
         const repeatFinal = event.finalDue && againToday && hour >= 18;
         if (!event.finalDue && left - cost < reserve) continue;
-        if (againToday && !repeatFinal) continue;
+        if (againToday && !repeatFinal && !event.followUp) continue;
 
         let resultsData;
         let fixturesData;
@@ -221,7 +239,9 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             infoData: infoData || { data: { name: event.name } },
             rankMap,
         });
-        await storeBuiltDraw(env, event.tour, event.id, payload);
+        const stored = await storeBuiltDraw(env, event.tour, event.id, payload);
+        await noteFinalStored(env, event.tour, event.id, stored, now);
+        if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
         const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
         try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
         try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }

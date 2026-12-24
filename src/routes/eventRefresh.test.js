@@ -174,4 +174,38 @@ describe('scheduled event refresh', () => {
         expect(refreshed.some(n => n >= 1)).toBe(true);
         expect(Math.max(...refreshed) - Math.min(...refreshed)).toBeLessThanOrEqual(1);
     });
+
+    it('updates a stored final once after 60 minutes, including past the end date', async () => {
+        const env = mockEnv();
+        await rememberTournaments(env, 'ATP', [{
+            id: 580, name: 'Australian Open', tier: 'Grand Slam', date: '2026-01-01T00:00:00.000Z',
+        }], { replace: true });
+        let score = '6-4 6-4';
+        tournamentResults.mockImplementation(async (callEnv) => {
+            await claimRapidSlot(callEnv);
+            return { data: { singles: [{ ...resultRow(11), roundId: 12, result: score }] } };
+        });
+        tournamentFixtures.mockImplementation(async (callEnv) => {
+            await claimRapidSlot(callEnv);
+            return { data: [] };
+        });
+
+        const first = new Date('2026-01-14T12:00:00.000Z');
+        await refreshActiveEvents(env, first, { live: false });
+        const stored = await readDraw(env, 'ATP', '580');
+        expect(stored?.payload?.rounds?.some(round => (round.matches || []).some(row => row.winner))).toBe(true);
+
+        score = '7-6 6-4';
+        const later = new Date('2026-01-20T12:00:00.000Z');
+        const before = tournamentResults.mock.calls.length;
+        await refreshActiveEvents(env, later, { live: false });
+        expect(tournamentResults.mock.calls.length).toBe(before + 1);
+        const corrected = await readDraw(env, 'ATP', '580');
+        const final = (corrected.payload.rounds || []).flatMap(round => round.matches || [])[0];
+        expect(final.setScores.join(' ')).toContain('7-6');
+
+        const after = tournamentResults.mock.calls.length;
+        await refreshActiveEvents(env, new Date(later.getTime() + 6 * 60 * 60 * 1000), { live: false });
+        expect(tournamentResults.mock.calls.length).toBe(after);
+    });
 });

@@ -237,6 +237,55 @@ describe('January draw finals', () => {
         expect(Date.parse(stored)).toBeLessThanOrEqual(fin + 24 * 60 * 60 * 1000);
     });
 
+    it('stores a corrected final 90 minutes later and then stops calling', async () => {
+        await rememberTournaments(env, 'ATP', [{
+            id: 88, name: 'Harbour Open', tier: 'ATP 250', date: '2027-01-07T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        let score = '6-4 6-3';
+        tournamentResults.mockImplementation(async () => ({
+            data: { singles: [{ ...match(2, 12, 101, 202, 101), result: score }] },
+        }));
+        const first = Date.parse('2027-01-18T16:00:00.000Z');
+        vi.setSystemTime(first);
+        await warmWeekDraws(env, new Date(first), 9);
+        const stored = await readDraw(env, 'ATP', '88');
+        expect(stored.payload.rounds.some(round => Number(round.roundId) === 12 && round.matches.some(row => row.winner))).toBe(true);
+
+        score = '7-6 6-4';
+        const later = first + 90 * 60 * 1000;
+        vi.setSystemTime(later);
+        const before = tournamentResults.mock.calls.length;
+        await warmWeekDraws(env, new Date(later), 9);
+        expect(tournamentResults.mock.calls.length).toBe(before + 1);
+        const corrected = await readDraw(env, 'ATP', '88');
+        const final = corrected.payload.rounds.flatMap(round => round.matches || []).find(row => Number(row.roundId) === 12);
+        expect(final.setScores).toEqual(['7-6', '6-4']);
+
+        const after = tournamentResults.mock.calls.length;
+        vi.setSystemTime(later + 6 * 60 * 60 * 1000);
+        await warmWeekDraws(env, new Date(later + 6 * 60 * 60 * 1000), 9);
+        expect(tournamentResults.mock.calls.length).toBe(after);
+    });
+
+    it('runs the extra final update after the event end date', async () => {
+        await rememberTournaments(env, 'ATP', [{
+            id: 89, name: 'Harbour Open', tier: 'ATP 250', date: '2027-01-01T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        tournamentResults.mockImplementation(async () => ({
+            data: { singles: [match(2, 12, 101, 202, 101)] },
+        }));
+        const first = Date.parse('2027-01-12T12:00:00.000Z');
+        vi.setSystemTime(first);
+        await warmWeekDraws(env, new Date(first), 9);
+        expect((await readDraw(env, 'ATP', '89'))?.payload).toBeTruthy();
+
+        const later = Date.parse('2027-01-20T12:00:00.000Z');
+        vi.setSystemTime(later);
+        const before = tournamentResults.mock.calls.length;
+        await warmWeekDraws(env, new Date(later), 9);
+        expect(tournamentResults.mock.calls.length).toBe(before + 1);
+    });
+
     it('adds three rounds of results to an official draw without changing its order', async () => {
         const slots = [['101', '102'], ['103', '104'], ['105', '106'], ['107', '108']];
         const built = buildOfficialRecord({
