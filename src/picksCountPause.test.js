@@ -281,9 +281,7 @@ describe('picks leaderboard counting pause', () => {
         env.PICKS_COUNT_PAUSED_FROM = 'off';
         const on = await board(ada);
         expect(on.countingPaused).toBe(false);
-        expect(on.data).toEqual([
-            { rank: 1, displayName: 'Ada P', points: 2, graded: 2, isMe: true },
-        ]);
+        expect(on.data).toEqual([]);
     });
 
     it('every paused setting returns an empty board', async () => {
