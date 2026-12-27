@@ -364,4 +364,37 @@ describe('per-match schedule age', () => {
             'wta/fixtures/tournament/202',
         ]);
     });
+
+        const ageCalendar = days => env.DB._raw.prepare('UPDATE tournaments SET fetched_at = ?').run(iso(Date.now() - days * DAY));
+        const store = (id, startDays, extra = {}) => rememberTournaments(env, 'ATP', [{
+            id, name: `Event ${id}`, date: iso(Date.now() + startDays * DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2, ...extra,
+        }]);
+
+        it('an event between rounds is still asked for its next round when the stored calendar is 3 days old', async () => {
+            await store(101, -4);
+            ageCalendar(3);
+            feed(() => [otherRow]);
+            await refreshFixturesSchedule(env);
+            expect(calls).toContain('atp/fixtures/tournament/101');
+        });
+
+        it('an old calendar row for an event past its start plus lookback is not refreshed', async () => {
+            await store(101, -4);
+            await store(102, -10); // tour lookback is 8 days
+            ageCalendar(3);
+            feed(() => [otherRow]);
+            await refreshFixturesSchedule(env);
+            expect(calls).toContain('atp/fixtures/tournament/101');
+            expect(calls).not.toContain('atp/fixtures/tournament/102');
+        });
+
+        it('an old calendar row for an event marked finished is not refreshed', async () => {
+            await store(101, -4);
+            await store(103, -3, { status: 'Finished' });
+            ageCalendar(3);
+            feed(() => [otherRow]);
+            await refreshFixturesSchedule(env);
+            expect(calls).toContain('atp/fixtures/tournament/101');
+            expect(calls).not.toContain('atp/fixtures/tournament/103');
+        });
 });

@@ -58,11 +58,15 @@ function calendarCopyFresh(iso, now) {
 
 // Calendar rows already on hand, and only from a copy younger than 48h.
 // Does not call RapidAPI. A missing timestamp is not fresh.
-async function storedCalendarItems(env, tour, now) {
+async function storedCalendarItems(env, tour, now, { anyAge = false } = {}) {
     const items = [];
     try {
         const saved = await readTournaments(env, tour);
-        if (saved?.hadRows && calendarCopyFresh(saved.asOf, now)) items.push(...saved.rows);
+        // The schedule refresh (anyAge) uses the stored D1 calendar whatever its age:
+        // the calendar is refreshed once a week per tour, so it is older than 48 h on
+        // most days, and dropping it hid events between rounds. activeTourEvents still
+        // bounds events by start date and lookback and skips finished events.
+        if (saved?.hadRows && (anyAge || calendarCopyFresh(saved.asOf, now))) items.push(...saved.rows);
     } catch { /* D1 miss is not a reason to fetch */ }
 
     const year = now.getUTCFullYear();
@@ -452,7 +456,7 @@ const REFRESH_AHEAD_DAYS = 2;
 
 async function eventsToRefresh(env, tour, now) {
     const nowMs = now.getTime();
-    const items = await storedCalendarItems(env, tour, now);
+    const items = await storedCalendarItems(env, tour, now, { anyAge: true });
     const events = new Map(activeTourEvents(items, now, REFRESH_AHEAD_DAYS)
         .map(event => [event.id, { ...event, tour, nextMs: Infinity }]));
     let saved = null;
