@@ -5,7 +5,6 @@ import { rememberApiTennisList, rememberTournaments } from '../d1Store.js';
 import { resetApiTennisStopStateForTests } from '../apiTennisStop.js';
 import { resetQuotaStopStateForTests } from '../quotaStop.js';
 import { transformTournaments } from '../transforms/index.js';
-import { TTL } from '../config.js';
 import blankUpstream from '../fixtures/tournaments/blank-upstream.json';
 
 const TENNIS_KEY = 'super-secret-tennis-key';
@@ -293,17 +292,15 @@ describe('/api/tournaments blank rows', () => {
             ? calendarRow(22333, 'Next Gen ATP Finals - Reggio Calabria', 'Hard')
             : calendarRow(16755, 'Chennai Open - Chennai', 'Hard');
         await seedCalendar(env, tour, [stored]);
-        const calls = installFetch((url) => {
-            expect(url).toContain('api.api-tennis.com');
-            expect(url).not.toContain('rapidapi');
-            return jsonRes(blankUpstream);
+        const calls = installFetch(() => {
+            throw new Error('fetch must not be called');
         });
 
         const body = await getTournaments(env, tour);
         assertUsable(body.data);
         expect(body.data.some(row => row.name === stored.name)).toBe(true);
         expect(body.data).not.toEqual([BLANK_ROW]);
-        expect(calls.every(url => !url.includes('rapidapi'))).toBe(true);
+        expect(calls).toHaveLength(0);
 
         const cached = cachedTournamentRows(env, tour);
         if (cached) assertUsable(cached);
@@ -320,12 +317,14 @@ describe('/api/tournaments blank rows', () => {
             : calendarRow(16721, 'Mutua Madrid Open - Madrid', 'Clay');
         await seedCalendar(env, tour, [stored]);
         poisonKv(env, tour);
-        const calls = installFetch(() => jsonRes(blankUpstream));
+        const calls = installFetch(() => {
+            throw new Error('fetch must not be called');
+        });
 
         const body = await getTournaments(env, tour);
         assertUsable(body.data);
         expect(body.data.some(row => row.tournamentKey === String(stored.id) && row.name === stored.name)).toBe(true);
-        expect(calls.every(url => !url.includes('rapidapi'))).toBe(true);
+        expect(calls).toHaveLength(0);
 
         expect(body.data).not.toEqual([BLANK_ROW]);
     });
@@ -353,15 +352,18 @@ describe('/api/tournaments blank rows', () => {
         const env = cacheEnv();
         poisonKv(env, tour);
         poisonLastGood(env, tour);
-        installFetch(() => jsonRes(blankUpstream));
+        const calls = installFetch(() => {
+            throw new Error('fetch must not be called');
+        });
 
         const body = await getTournaments(env, tour);
+        expect(calls).toHaveLength(0);
         expect(body.data).toEqual([]);
         expect(body.data).not.toEqual([BLANK_ROW]);
     });
 });
 
-describe('/api/tournaments call cost and tour allowlist', () => {
+describe('/api/tournaments stored reads and tour allowlist', () => {
     beforeEach(() => {
         resetApiTennisStopStateForTests();
         resetQuotaStopStateForTests();
@@ -373,197 +375,19 @@ describe('/api/tournaments call cost and tour allowlist', () => {
         vi.restoreAllMocks();
     });
 
-    it.each(['ATP', 'WTA'])('a blank %s answer costs one upstream call across repeated requests', async (tour) => {
+    it.each(['ATP', 'WTA'])('repeated %s visits read stored tournaments and make no API-Tennis call', async (tour) => {
         const env = cacheEnv();
         await seedCalendar(env, tour, [calendarRow(tour === 'ATP' ? 22333 : 16755, 'Stored Open', 'Hard')]);
-        const calls = installFetch(() => jsonRes(blankUpstream));
+        const calls = installFetch(() => {
+            throw new Error('fetch must not be called');
+        });
 
         for (let i = 0; i < 4; i++) {
             const body = await getTournaments(env, tour);
             assertUsable(body.data);
+            expect(body.data.some(row => row.name === 'Stored Open')).toBe(true);
         }
-
-        expect(tennisCalls(calls)).toHaveLength(1);
-        expect(calls.every(url => !url.includes('rapidapi'))).toBe(true);
-        expect(holdEntry(env, tour)?.data).toEqual({ hold: 'blank' });
-        expect(env.TENNIS_CACHE._store.get(`tw:tournaments-hold:${tour}`)?.opts?.expirationTtl).toBe(TTL.tournaments);
-        const cached = cachedTournamentRows(env, tour);
-        if (cached) assertUsable(cached);
-    });
-
-    it('a blank answer is held in shared KV so a second location does not call upstream again', async () => {
-        const sharedKv = cacheEnv().TENNIS_CACHE;
-        const db = createMemoryD1();
-        const locationA = cacheEnv({ TENNIS_CACHE: sharedKv, DB: db });
-        const locationB = cacheEnv({ TENNIS_CACHE: sharedKv, DB: db });
-        await seedCalendar(locationA, 'ATP', [calendarRow(22333, 'Next Gen ATP Finals - Reggio Calabria', 'Hard')]);
-        const calls = installFetch(() => jsonRes(blankUpstream));
-
-        const first = await getTournaments(locationA, 'ATP');
-        assertUsable(first.data);
-        expect(tennisCalls(calls)).toHaveLength(1);
-
-        installCaches();
-        const second = await getTournaments(locationB, 'ATP');
-        assertUsable(second.data);
-        expect(tennisCalls(calls)).toHaveLength(1);
-        expect(second.data.some(row => row.name === 'Next Gen ATP Finals - Reggio Calabria')).toBe(true);
-    });
-
-    it('a later good answer replaces a blank hold and is then served from cache', async () => {
-        const env = cacheEnv();
-        await seedCalendar(env, 'WTA', [calendarRow(16755, 'Chennai Open - Chennai', 'Hard')]);
-        const calls = installFetch(() => jsonRes(blankUpstream));
-
-        const blank = await getTournaments(env, 'WTA');
-        expect(blank.data.some(row => row.name === 'Chennai Open - Chennai')).toBe(true);
-        expect(tennisCalls(calls)).toHaveLength(1);
-
-        env.TENNIS_CACHE._store.delete('tw:tournaments-hold:WTA');
-        installCaches();
-        const goodCalls = installFetch(() => jsonRes({
-            success: 1,
-            result: [{
-                tournament_key: '9001',
-                tournament_name: 'WTA Finals',
-                event_type_key: '2',
-                event_type_type: 'WTA',
-                tournament_sourface: 'Hard',
-            }],
-        }));
-
-        const good = await getTournaments(env, 'WTA');
-        expect(good.data).toEqual([expect.objectContaining({
-            tournamentKey: '9001',
-            name: 'WTA Finals',
-        })]);
-        expect(cachedTournamentRows(env, 'WTA')).toEqual([expect.objectContaining({
-            tournamentKey: '9001',
-            name: 'WTA Finals',
-        })]);
-
-        const again = await getTournaments(env, 'WTA');
-        expect(again.data[0].tournamentKey).toBe('9001');
-    });
-
-    it('a temporary upstream error is held for less time than a blank answer, and retries stay bounded', async () => {
-        const env = cacheEnv();
-        await seedCalendar(env, 'ATP', [calendarRow(21325, 'Mutua Madrid Open - Madrid', 'Clay')]);
-        const calls = installFetch(() => {
-            throw new TypeError('Failed to fetch');
-        });
-
-        const first = await getTournaments(env, 'ATP');
-        assertUsable(first.data);
-        const afterFirst = tennisCalls(calls).length;
-        expect(afterFirst).toBeGreaterThan(0);
-
-        await getTournaments(env, 'ATP');
-        await getTournaments(env, 'ATP');
-        expect(tennisCalls(calls)).toHaveLength(afterFirst);
-        expect(holdEntry(env, 'ATP')).toBeNull();
-        const edge = await caches.default.match('https://tennisworld-cache.internal/tw:tournaments-hold:ATP');
-        expect(edge).toBeTruthy();
-        expect((await edge.json()).data).toEqual({ hold: 'error' });
-        expect(TTL.tournamentsError).toBeLessThan(TTL.tournaments);
-    });
-
-    it.each(['blank', 'error'])('repeat visits during a %s hold spend no KV puts or deletes', async (kind) => {
-        const env = cacheEnv();
-        await seedCalendar(env, 'ATP', [calendarRow(22333, 'Next Gen ATP Finals - Reggio Calabria', 'Hard')]);
-        poisonKv(env, 'ATP');
-        installFetch(() => {
-            if (kind === 'error') throw new TypeError('Failed to fetch');
-            return jsonRes(blankUpstream);
-        });
-
-        const first = await getTournaments(env, 'ATP');
-        assertUsable(first.data);
-        if (kind === 'blank') expect(holdEntry(env, 'ATP')?.data).toEqual({ hold: 'blank' });
-        else {
-            expect(holdEntry(env, 'ATP')).toBeNull();
-            const edge = await caches.default.match('https://tennisworld-cache.internal/tw:tournaments-hold:ATP');
-            expect((await edge.json()).data).toEqual({ hold: 'error' });
-        }
-
-        resetKvOps(env);
-        for (let i = 0; i < 4; i++) {
-            const body = await getTournaments(env, 'ATP');
-            assertUsable(body.data);
-            expect(body.data.some(row => row.name === 'Next Gen ATP Finals - Reggio Calabria')).toBe(true);
-        }
-        expect(env.TENNIS_CACHE._kvOps.puts).toEqual([]);
-        expect(env.TENNIS_CACHE._kvOps.deletes).toEqual([]);
-    });
-
-    it.each(['down', 'blank', 'good', 'stopped'])('one day of visits with feed %s stays within the daily call cap', async (state) => {
-        const start = Date.parse('2026-12-24T00:00:00.000Z');
-        let now = start;
-        const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now);
-        const realTimeout = globalThis.setTimeout;
-        globalThis.setTimeout = (fn, _ms, ...args) => realTimeout(fn, 0, ...args);
-
-        const kv = expiringKv(() => now);
-        const env = cacheEnv({
-            TENNIS_CACHE: kv,
-            API_TENNIS_DAILY_CAP: '100',
-            API_TENNIS_HARD_STOP: state === 'stopped' ? 'force' : 'on',
-        });
-        installExpiringCaches(() => now);
-        await seedCalendar(env, 'ATP', [calendarRow(22333, 'Next Gen ATP Finals - Reggio Calabria', 'Hard')]);
-        await seedCalendar(env, 'WTA', [calendarRow(16755, 'Chennai Open - Chennai', 'Hard')]);
-        if (state === 'stopped') {
-            await rememberApiTennisList(env, 'tournaments', 'ATP', [{
-                tournamentKey: '2004', name: 'Madrid', eventTypeKey: '1', eventType: 'ATP', surface: 'Clay',
-            }]);
-            await rememberApiTennisList(env, 'tournaments', 'WTA', [{
-                tournamentKey: '2005', name: 'Rome', eventTypeKey: '2', eventType: 'WTA', surface: 'Clay',
-            }]);
-        }
-
-        const calls = installFetch(() => {
-            if (state === 'down' || state === 'stopped') throw new TypeError('Failed to fetch');
-            if (state === 'blank') return jsonRes(blankUpstream);
-            return jsonRes({
-                success: 1,
-                result: [{
-                    tournament_key: '9001',
-                    tournament_name: 'Open',
-                    event_type_key: '1',
-                    event_type_type: 'ATP',
-                    tournament_sourface: 'Hard',
-                }],
-            });
-        });
-
-        try {
-            for (let minute = 0; minute < 24 * 60; minute += 10) {
-                now = start + minute * 60_000;
-                for (const tour of ['ATP', 'WTA']) {
-                    const body = await getTournaments(env, tour);
-                    if (state === 'good') {
-                        expect(body.data[0]).toEqual(expect.objectContaining({
-                            tournamentKey: '9001',
-                            name: 'Open',
-                        }));
-                    } else {
-                        assertUsable(body.data);
-                    }
-                }
-            }
-
-            const markerPuts = kv.puts.filter(key => String(key).includes('tournaments-hold') && String(kv.store.get(key)?.value || '').includes('"error"'));
-            expect(markerPuts).toEqual([]);
-            expect(tennisCalls(calls).length).toBeLessThanOrEqual(100);
-            if (state === 'good') {
-                expect(cachedTournamentRows(env, 'ATP')?.[0]?.name).toBe('Open');
-                expect(cachedTournamentRows(env, 'WTA')?.[0]?.name).toBe('Open');
-            }
-            if (state === 'stopped') expect(tennisCalls(calls)).toHaveLength(0);
-        } finally {
-            dateNow.mockRestore();
-            globalThis.setTimeout = realTimeout;
-        }
+        expect(calls).toHaveLength(0);
     });
 
     it.each(['ITF', 'CHALLENGER', 'foo', 'ATP WTA', '../ATP'])('rejects tour=%s with no upstream call or cache write', async (tour) => {

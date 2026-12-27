@@ -112,12 +112,15 @@ describe('upstream key and backfill caps', () => {
             throw new TypeError(`Failed to fetch ${url}`);
         });
         await expect(apiTennis.tournaments(env, '1')).rejects.toThrow('Upstream request failed');
+        const beforePublic = calls.length;
         const res = await worker.fetch(new Request('https://example.test/api/tournaments?tour=ATP'), env);
         const text = await res.text();
         assertNoSecret(text);
         assertNoSecret(logs.join('\n'));
-        expect(calls.length).toBeGreaterThan(0);
+        expect(calls.length).toBe(beforePublic);
         expect(calls.some(call => call.url.includes(TENNIS_KEY))).toBe(true);
+        expect(res.status).toBe(200);
+        expect(JSON.parse(text).data).toEqual([]);
     });
 
     it('after a 429 trips the stop, saved routes serve D1 and make no further outbound call', async () => {
@@ -158,7 +161,7 @@ describe('upstream key and backfill caps', () => {
         expect(tripped.status).toBe(200);
         expect(trippedBody.data[0].matchKey).toBe('88001');
         expect(trippedBody.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
 
         const paths = [
             '/api/fixtures?tour=ATP',
@@ -176,7 +179,7 @@ describe('upstream key and backfill caps', () => {
             expect(body.data).toBeTruthy();
             assertNoSecret(text);
         }
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
         assertNoSecret(logs.join('\n'));
     });
 

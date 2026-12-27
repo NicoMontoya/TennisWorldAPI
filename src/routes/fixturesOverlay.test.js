@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
-import { rememberFixtures } from '../d1Store.js';
+import { rememberFixtures, rememberTournaments } from '../d1Store.js';
 import { resetQuotaStopStateForTests } from '../quotaStop.js';
 import { normalizeFixturesFeed } from '../transforms/fixturesFeed.js';
 import { MAX_FIXTURE_DRAW_READS, resetFixtureStatusMemoryForTests } from './fixtures.js';
@@ -48,7 +48,7 @@ function expiringKv() {
 }
 
 function cacheEnv() {
-    return {
+    const env = {
         CORS_ORIGIN: '*',
         RAPIDAPI_KEY: 'super-secret-rapid-key',
         DEMO_MODE: 'false',
@@ -58,6 +58,11 @@ function cacheEnv() {
         DB: createMemoryD1(),
         TENNIS_CACHE: expiringKv(),
     };
+    env._seedTournaments = rememberTournaments(env, 'ATP', [
+        { id: 21362, name: 'Paris' },
+        { id: 3001, name: 'Other' },
+    ]);
+    return env;
 }
 
 function installFetch(body) {
@@ -77,6 +82,15 @@ function installFetch(body) {
 
 function extraUpstream(calls) {
     return calls.filter(url => /events\/live|tournament\/results/i.test(url));
+}
+
+async function seedFixtures(env, rows = null) {
+    const data = rows || normalizeFixturesFeed({ data: [timedRow] }, { tour: 'ATP' });
+    await env.TENNIS_CACHE.put('tw:fixtures5:ATP:21362::', JSON.stringify({
+        data,
+        cachedAt: '2026-11-16T11:00:00.000Z',
+        stale: false,
+    }));
 }
 
 async function seedLivescore(env, data, cachedAt = '2026-11-16T11:49:00.000Z') {
@@ -116,6 +130,8 @@ describe('fixture overlay security', () => {
 
     it('empty cache adds zero RapidAPI calls', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env);
         const calls = installFetch({ data: [timedRow], hasNextPage: false });
 
         const first = await worker.fetch(new Request(BOARD), env);
@@ -138,14 +154,15 @@ describe('fixture overlay security', () => {
         expect(again.data).toEqual(body.data);
 
         expect(extraUpstream(calls)).toEqual([]);
-        expect(calls).toHaveLength(1);
-        expect(calls[0]).toContain('/atp/fixtures/tournament/21362');
+        expect(calls).toHaveLength(0);
         expect(livescoreCalls).toHaveLength(0);
         expect(env.TENNIS_CACHE.puts.some(put => put.key === QUOTA_STOP_KEY)).toBe(false);
     });
 
     it('Live never snaps back to Not Started', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env, normalizeFixturesFeed({ data: [{ ...timedRow, date: '2026-11-16' }] }, { tour: 'ATP' }));
         const nowMs = Date.now();
         const startTimestamp = Math.floor(nowMs / 1000);
         const calls = installFetch({
@@ -201,12 +218,14 @@ describe('fixture overlay security', () => {
         expect(stuck.data[0].startsAtUtc).toBe(live.data[0].startsAtUtc);
         expect(stuck.data[0].status).not.toBe('Not Started');
         expect(extraUpstream(calls)).toEqual([]);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
         expect(livescoreCalls).toHaveLength(0);
     });
 
     it('fixtures response has no session or member fields', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env);
         installFetch({ data: [timedRow], hasNextPage: false });
         await seedLivescore(env, [{
             matchKey: '88001',
@@ -282,6 +301,8 @@ describe('fixture overlay on /api/fixtures', () => {
 
     it('rejects a cached startTimestamp outside the 14 day window and fills one inside it', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env, normalizeFixturesFeed({ data: [{ ...timedRow, date: '2026-11-16' }] }, { tour: 'ATP' }));
         const calls = installFetch({
             data: [{ ...timedRow, date: '2026-11-16' }],
             hasNextPage: false,
@@ -321,11 +342,13 @@ describe('fixture overlay on /api/fixtures', () => {
         expect(acceptedBody.data[0].startsAtUtc).toBe(new Date(near * 1000).toISOString());
         expect(acceptedBody.data[0].time).toBe('');
         expect(accepted.headers.get('Cache-Control')).toBeNull();
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
     });
 
     it('overlays a cached draw result by composite key without a results fetch', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env);
         const calls = installFetch({ data: [timedRow], hasNextPage: false });
         await env.TENNIS_CACHE.put('tw:draws14:21362:ATP', JSON.stringify({
             data: {
@@ -362,6 +385,7 @@ describe('fixture overlay on /api/fixtures', () => {
 
     it('keeps last-good asOf and an empty statusAsOf when the overlay cache is empty', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
         await rememberFixtures(env, 'ATP', [{
             matchKey: '42',
             tournamentKey: '21362',
@@ -395,6 +419,8 @@ describe('fixture overlay on /api/fixtures', () => {
 
     it('upgrades an inferred walkover once either cache gains set scores', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env);
         const calls = installFetch({ data: [timedRow], hasNextPage: false });
         const scoreless = {
             matchKey: '88001',
@@ -426,6 +452,8 @@ describe('fixture overlay on /api/fixtures', () => {
 
     it('resolves a scoreless cache and a scored cache to Finished in either order', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
+        await seedFixtures(env);
         const calls = installFetch({ data: [timedRow], hasNextPage: false });
         await seedLivescore(env, [{
             matchKey: '88001',
@@ -463,6 +491,8 @@ describe('fixture overlay on /api/fixtures', () => {
 
         resetFixtureStatusMemoryForTests();
         const other = cacheEnv();
+        await other._seedTournaments;
+        await seedFixtures(other);
         installFetch({ data: [timedRow], hasNextPage: false });
         await seedLivescore(other, [{
             matchKey: '88001',
@@ -570,6 +600,7 @@ describe('fixture overlay cache budget', () => {
 
     it('caps draw cache reads at 5 and serves the next view from the edge', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
         const calls = installFetch({ data: [] });
         const { edge, store } = installEdgeCache();
         const kv = [];
@@ -642,6 +673,7 @@ describe('fixture overlay cache budget', () => {
 
     it('still reads a requested non-tour tournamentKey and stops at 5 draw reads', async () => {
         const env = cacheEnv();
+        await env._seedTournaments;
         const calls = installFetch({ data: [] });
         installEdgeCache();
         const kv = [];

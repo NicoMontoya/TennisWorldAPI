@@ -125,6 +125,11 @@ describe('player surface splits', () => {
     });
 
     function installUpstream({ tourPath, playerKey, matches, calendars = {} }) {
+        const tour = String(tourPath || '').toUpperCase() === 'WTA' || String(playerKey) === SABALENKA ? 'WTA' : 'ATP';
+        env.TENNIS_CACHE._store.set(
+            `tw:player-past-matches-200:${tour}:${playerKey}`,
+            JSON.stringify({ data: matches, cachedAt: new Date().toISOString(), stale: false }),
+        );
         globalThis.fetch = vi.fn(async (url) => {
             const u = String(url);
             fetchCalls.push(u);

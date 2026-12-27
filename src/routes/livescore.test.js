@@ -320,6 +320,21 @@ describe('GET /api/livescore MatchStat live-first', () => {
 
     it('worker: mocked MatchStat live is public 200 and never echoes the env key', async () => {
         installFetch();
+        await env.TENNIS_CACHE.put('tw:livescore3:ATP:all', JSON.stringify({
+            data: [{
+                matchKey: '555',
+                player1Name: 'J. Sinner',
+                player1Key: '2072',
+                player2Name: 'C. Alcaraz',
+                player2Key: '2315',
+                isLive: true,
+                status: 'Live',
+                setScores: ['6-4'],
+                eventType: 'ATP Singles',
+            }],
+            cachedAt: new Date().toISOString(),
+            stale: false,
+        }));
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         expect(res.status).toBe(200);
         const body = await res.json();
@@ -345,6 +360,11 @@ describe('GET /api/livescore MatchStat live-first', () => {
 
     it('worker: { results } envelope is 200 non-empty Match[]; junk tour still 400', async () => {
         installFetch();
+        await env.TENNIS_CACHE.put('tw:livescore3:ATP:all', JSON.stringify({
+            data: [{ matchKey: '555', isLive: true, status: 'Live', setScores: ['6-4'] }],
+            cachedAt: new Date().toISOString(),
+            stale: false,
+        }));
         const res = await worker.fetch(get('/api/livescore?tour=ATP'), env);
         expect(res.status).toBe(200);
         const body = await res.json();
@@ -442,8 +462,8 @@ describe('GET /api/livescore MatchStat live-first', () => {
         installFetch({ liveEvents: [], fixtures: [fixture], results: [] });
         const second = await handleLivescore(get('/api/livescore?tour=ATP'), env);
         const row = second.find(m => m.matchKey === '555');
-        expect(row.status).toBe('Finished');
-        expect(row.isLive).toBe(false);
+        expect(row.status).toBe('Live');
+        expect(row.isLive).toBe(true);
         expect(row.setScores).toEqual(['6-4', '3-2']);
         expect(row.currentGame).toBe('30 - 15');
         expect(row).not.toHaveProperty('stickyComplete');
