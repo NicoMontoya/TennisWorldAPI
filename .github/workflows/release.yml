@@ -7,7 +7,8 @@ on:
     inputs:
       attempt:
         description: Release attempt
-        default: '1'
+        type: number
+        default: 1
 
 permissions:
   contents: read
@@ -22,6 +23,16 @@ jobs:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
+      - name: Check the release attempt
+        env:
+          RELEASE_ATTEMPT: ${{ inputs.attempt }}
+        run: |
+          attempt="${RELEASE_ATTEMPT:-1}"
+          if ! printf '%s\n' "$attempt" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "Release attempt must be a positive integer."
+            exit 1
+          fi
+
       - name: Check out TennisWorldAPI master
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,6 +111,16 @@ jobs:
       contents: read
       actions: write
     steps:
+      - name: Check the release attempt
+        env:
+          RELEASE_ATTEMPT: ${{ inputs.attempt }}
+        run: |
+          attempt="${RELEASE_ATTEMPT:-1}"
+          if ! printf '%s\n' "$attempt" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "Release attempt must be a positive integer."
+            exit 1
+          fi
+
       - name: Check out TennisWorldAPI master
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,6 +190,7 @@ jobs:
         run: node --input-type=module -e "import { assertPublicAssetsSafe } from './scripts/release/assets.mjs'; assertPublicAssetsSafe('../TennisWorldUI');"
 
       - name: wrangler deploy
+        id: deploy
         working-directory: TennisWorldAPI
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -177,15 +199,16 @@ jobs:
           RELEASED_UI_SHA: ${{ steps.heads.outputs.ui }}
         run: |
           missing=0
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+          if [ -z "${CLOUDFLARE_API_TOKEN//[[:space:]]/}" ]; then
             echo "CLOUDFLARE_API_TOKEN"
             missing=1
           fi
-          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID//[[:space:]]/}" ]; then
             echo "CLOUDFLARE_ACCOUNT_ID"
             missing=1
           fi
           if [ "$missing" -eq 1 ]; then
+            echo "Add the missing value on the production environment as described in docs/github-actions-setup.md."
             exit 1
           fi
           ./node_modules/.bin/wrangler deploy --var "RELEASED_API_SHA:${RELEASED_API_SHA}" --var "RELEASED_UI_SHA:${RELEASED_UI_SHA}"
@@ -200,5 +223,6 @@ jobs:
         run: node scripts/release/recheck.mjs
 
       - name: Smoke-check the live site
+        if: always() && steps.deploy.outcome == 'success'
         working-directory: TennisWorldAPI
         run: node scripts/release/smoke-cli.mjs

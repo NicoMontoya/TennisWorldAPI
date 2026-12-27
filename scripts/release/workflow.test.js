@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -101,5 +102,58 @@ describe('release workflow token placement', () => {
         assert.ok(recordAt < testAt);
         assert.match(deploy, /git -C "\$API_DIR" rev-parse HEAD/);
         assert.match(deploy, /git -C "\$UI_DIR" rev-parse HEAD/);
+    });
+
+    it('stops a bad release attempt before the deploy', () => {
+        const release = load('release.yml');
+        assert.match(release, /attempt:\n(?:        .*\n)*        type: number/);
+
+        const jobs = [
+            release.split(/^  deploy:/m)[0],
+            release.split(/^  deploy:/m)[1],
+        ];
+        for (const job of jobs) {
+            const attemptAt = job.indexOf('Check the release attempt');
+            const installAt = job.indexOf('Install API dependencies from the lockfile');
+            const deployAt = job.indexOf('name: wrangler deploy');
+            assert.ok(attemptAt > 0);
+            assert.ok(attemptAt < installAt);
+            if (deployAt > 0) assert.ok(attemptAt < deployAt);
+        }
+
+        const steps = stepBlocks(release);
+        const checks = steps.filter((step) => step.name === 'Check the release attempt');
+        assert.equal(checks.length, 2);
+        for (const step of checks) {
+            const script = runScript(step.text);
+            assert.equal(script.includes('${{'), false);
+            assert.match(step.text, /RELEASE_ATTEMPT: \$\{\{ inputs\.attempt \}\}/);
+            for (const bad of ['abc', '0', '-1', '1.5']) {
+                const result = spawnSync('bash', ['-c', script], {
+                    encoding: 'utf8',
+                    env: { ...process.env, RELEASE_ATTEMPT: bad },
+                });
+                assert.equal(result.status, 1, `${bad} should stop`);
+            }
+            const ok = spawnSync('bash', ['-c', script], {
+                encoding: 'utf8',
+                env: { ...process.env, RELEASE_ATTEMPT: '1' },
+            });
+            assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+        }
+    });
+
+    it('runs the smoke check after a successful deploy even if the recheck fails', () => {
+        const release = load('release.yml');
+        const deploy = release.split(/^  deploy:/m)[1];
+        const steps = stepBlocks(release);
+        const deployStep = steps.find((step) => step.name === 'wrangler deploy');
+        const smokeStep = steps.find((step) => step.name === 'Smoke-check the live site');
+        assert.ok(deployStep);
+        assert.ok(smokeStep);
+        assert.match(deployStep.text, /^\s+id: deploy$/m);
+        assert.match(smokeStep.text, /^\s+if: always\(\) && steps\.deploy\.outcome == 'success'$/m);
+        assert.ok(deploy.indexOf('name: wrangler deploy') < deploy.indexOf('name: Recheck both master heads'));
+        assert.ok(deploy.indexOf('name: Recheck both master heads') < deploy.indexOf('name: Smoke-check the live site'));
     });
 });

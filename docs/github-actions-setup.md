@@ -2,7 +2,7 @@
 
 The owner does this setup. Merging either workflow pull request does not create environments, secrets, rulesets, or tokens. Later changes to `.github/workflows/` or `wrangler.toml` need a Security pass.
 
-Merge PR #46 first. It adds `scripts/db/check-db.mjs`, which this setup uses to confirm migrations.
+Confirm migrations with `scripts/db/check-db.mjs`.
 
 Do the steps in this order. The ruleset comes before the tokens.
 
@@ -60,3 +60,5 @@ A failed smoke check fails the run.
 cd TennisWorldAPI
 ./node_modules/.bin/wrangler rollback --name tennisworld-api --yes --message "manual rollback after failed smoke"
 ```
+
+`wrangler rollback` with no version ID goes to the previous version. It does not undo D1 database changes.
