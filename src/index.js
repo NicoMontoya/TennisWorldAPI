@@ -360,10 +360,15 @@ export async function handleScheduled(env, event) {
 // ── Main fetch handler ────────────────────────────────────────────────────────
 export default {
     async scheduled(event, env) {
-        try {
-            await refreshFixturesSchedule(env);
-        } catch (e) {
-            console.warn('[cron] fixtures refresh failed:', e.message);
+        const cron = typeof event?.cron === 'string' ? event.cron : '';
+        // The 15-minute cron stays on live scores. The fixtures refresh runs
+        // first on the 6-hour cron, and when a caller omits the cron name.
+        if (cron === '' || cron === '0 */6 * * *') {
+            try {
+                await refreshFixturesSchedule(env);
+            } catch (e) {
+                console.warn('[cron] fixtures refresh failed:', e.message);
+            }
         }
         await handleScheduled(env, event);
     },
