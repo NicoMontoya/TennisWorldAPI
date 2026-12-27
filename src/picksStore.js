@@ -3,18 +3,42 @@
 const COLUMNS = `member_id, match_key, picked_player_key, created_at, updated_at, locked_at, lock_at,
     result, rank_gap, player1_key, player2_key, scoreless_first_seen_at, scoreless_status_as_of, void_reason, tour`;
 
-export const UPSERT_PICK_SQL = `INSERT INTO picks (${COLUMNS})
-SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?
+const GUARD = `NOT EXISTS (SELECT 1 FROM pick_matches m
+        WHERE m.match_key = ? AND (m.tour = ? OR ? = '')
+          AND (m.locked_at IS NOT NULL OR (m.lock_at IS NOT NULL AND m.lock_at <= ?)))`;
+
+export const UPSERT_PICK_SQL = `INSERT INTO picks (${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock)
+SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?, ?, ?, ?, ?, 1
 WHERE ? > ?
+  AND ${GUARD}
 ON CONFLICT(member_id, match_key) DO UPDATE SET
     picked_player_key = excluded.picked_player_key,
     updated_at = CASE
         WHEN picks.picked_player_key = excluded.picked_player_key THEN picks.updated_at
         ELSE excluded.updated_at
     END,
+    picked_at = CASE
+        WHEN picks.picked_player_key = excluded.picked_player_key AND picks.result <> 'void' THEN picks.picked_at
+        ELSE excluded.picked_at
+    END,
     lock_at = excluded.lock_at,
-    tour = excluded.tour
-WHERE picks.locked_at IS NULL AND excluded.lock_at > ? AND picks.lock_at > ?`;
+    tour = excluded.tour,
+    pick_tour = excluded.pick_tour,
+    pick_player_lo = excluded.pick_player_lo,
+    pick_player_hi = excluded.pick_player_hi,
+    under_match_lock = 1,
+    result = CASE WHEN picks.result = 'void' AND picks.void_reason = 'player_changed' THEN 'pending' ELSE picks.result END,
+    void_reason = CASE WHEN picks.result = 'void' AND picks.void_reason = 'player_changed' THEN '' ELSE picks.void_reason END
+WHERE picks.locked_at IS NULL AND excluded.lock_at > ?
+  AND (picks.lock_at > ? OR (picks.result = 'void' AND picks.void_reason = 'player_changed'))
+  AND (picks.picked_player_key <> excluded.picked_player_key
+       OR picks.lock_at IS NOT excluded.lock_at
+       OR picks.pick_tour <> excluded.pick_tour
+       OR picks.pick_player_lo <> excluded.pick_player_lo
+       OR picks.pick_player_hi <> excluded.pick_player_hi
+       OR picks.under_match_lock <> 1
+       OR (picks.result = 'void' AND picks.void_reason = 'player_changed'))
+  AND ${GUARD}`;
 
 const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
 WHERE member_id = ? AND match_key = ? AND locked_at IS NULL`;
@@ -23,7 +47,7 @@ const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first
 WHERE member_id = ? AND match_key = ?
 AND (result != ? OR void_reason != ? OR IFNULL(scoreless_first_seen_at, -1) != IFNULL(?, -1) OR scoreless_status_as_of != ?)`;
 
-const SELECT_SQL = `SELECT ${COLUMNS} FROM picks`;
+const SELECT_SQL = `SELECT ${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock, count_eligible FROM picks`;
 
 function db(env) {
     if (!env?.DB || typeof env.DB.prepare !== 'function') {
@@ -38,6 +62,8 @@ function changesOf(result) {
 }
 
 export async function upsertPick(env, row, nowMs) {
+    const tour = row.tour || '';
+    const guard = [row.matchKey, tour, tour, nowMs];
     const result = await db(env).prepare(UPSERT_PICK_SQL).bind(
         row.memberId,
         row.matchKey,
@@ -45,11 +71,17 @@ export async function upsertPick(env, row, nowMs) {
         row.createdAt,
         row.updatedAt,
         row.lockAt,
-        row.tour,
+        tour,
+        tour,
+        row.pairLo || '',
+        row.pairHi || '',
+        nowMs,
         row.lockAt,
         nowMs,
+        ...guard,
         nowMs,
         nowMs,
+        ...guard,
     ).run();
     return changesOf(result);
 }

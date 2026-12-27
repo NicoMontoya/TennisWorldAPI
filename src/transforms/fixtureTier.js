@@ -135,6 +135,25 @@ function overlapsQuery(startMs, query) {
     return true;
 }
 
+/** Every live tour event, or one starting within `aheadDays`. Finished ones are skipped. */
+export function activeTourEvents(items, now = new Date(), aheadDays = 2) {
+    const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const out = new Map();
+    for (const item of items || []) {
+        const id = String(item?.id ?? item?.tournamentKey ?? '').trim();
+        if (!/^\d{1,20}$/.test(id) || out.has(id) || isFinishedEvent(item)) continue;
+        const name = String(item?.name || item?.tournamentName || '').trim();
+        const rankName = String(item?.tier || item?.rank?.name || '').trim();
+        const rankId = item?.rankId ?? item?.rank?.id;
+        if (fixtureTier({ tournamentName: name, rankName, rankId }) !== 'tour') continue;
+        const back = isSlamEvent(name, rankName, rankId) ? SLAM_LOOKBACK_DAYS : TOUR_LOOKBACK_DAYS;
+        const start = eventStartMs(item);
+        if (!Number.isFinite(start) || start < todayUtc - back * DAY_MS || start >= todayUtc + (aheadDays + 1) * DAY_MS) continue;
+        out.set(id, { id, name, startMs: start });
+    }
+    return [...out.values()];
+}
+
 /**
  * One live/upcoming tour event to spend the first fixtures call on.
  * Finals beat a Slam, Masters, 500, team event, or 250 happening in the
