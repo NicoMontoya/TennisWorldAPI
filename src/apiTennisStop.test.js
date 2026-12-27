@@ -145,19 +145,16 @@ describe('API-Tennis hard stop', () => {
 
         const first = await worker.fetch(new Request('https://example.test/api/tournaments?tour=ATP'), env);
         const firstBody = await first.json();
-        expect(calls).toHaveLength(1);
-        expect(calls[0]).toContain('api.api-tennis.com');
-        expect(calls[0]).not.toContain('rapidapi');
+        expect(calls).toHaveLength(0);
         expect(first.status).toBe(200);
         expect(firstBody.data[0].name).toBe('Stored Open');
         expect(firstBody.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-        expect(env.TENNIS_CACHE._store.has(API_TENNIS_FLAG_KEY)).toBe(true);
         expect(env.TENNIS_CACHE._store.has(QUOTA_FLAG_KEY)).toBe(false);
         expect(JSON.stringify(firstBody)).not.toContain('super-secret-tennis-key');
 
         const second = await worker.fetch(new Request('https://example.test/api/tournaments?tour=ATP'), env);
         const secondBody = await second.json();
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
         expect(second.status).toBe(200);
         expect(secondBody.asOf).toBeTruthy();
         expect(secondBody.data[0].tournamentKey).toBe('9');

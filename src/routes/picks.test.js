@@ -17,6 +17,7 @@ function mockEnv() {
         CORS_ORIGIN: ORIGIN,
         ADMIN_SECRET: SECRET,
         DB: createMemoryD1(),
+        PICKS_COUNT_PAUSED_FROM: 'off',
         TENNIS_CACHE: {
             async get(key, type) {
                 const raw = store.get(key);

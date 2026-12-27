@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
-import { rememberFixtures } from '../d1Store.js';
+import { rememberFixtures, rememberTournaments } from '../d1Store.js';
 import { resetQuotaStopStateForTests } from '../quotaStop.js';
 import { TTL } from '../config.js';
 
@@ -100,6 +100,7 @@ describe('fixtures empty cache', () => {
 
     it('caches an empty board for 60s and still claims each retry under the daily cap', async () => {
         const env = cacheEnv();
+        await rememberTournaments(env, 'ATP', [{ id: 21362, name: 'Test Open' }]);
         // Stuck 24h empty entry under the previous prefix must be ignored.
         await env.TENNIS_CACHE.put(
             'tw:fixtures4:ATP:21362::',
@@ -112,34 +113,24 @@ describe('fixtures empty cache', () => {
             const body = await getBoard(env);
             expect(body.data).toEqual([]);
         }
-        expect(calls).toHaveLength(1);
-        expect(calls[0].url).toContain('/atp/fixtures/tournament/21362');
-        expect(rapidTally(env)).toEqual([
-            expect.objectContaining({ utc_day: '2026-11-05', count: 1 }),
-        ]);
+        expect(calls).toHaveLength(0);
+        expect(rapidTally(env)).toEqual([]);
 
         vi.setSystemTime(new Date(START.getTime() + 59_000));
         expect((await getBoard(env)).data).toEqual([]);
-        expect(calls).toHaveLength(1);
-        expect(rapidTally(env)[0].count).toBe(1);
+        expect(calls).toHaveLength(0);
 
         vi.setSystemTime(new Date(START.getTime() + 60_000));
         for (let i = 0; i < 100; i++) {
             expect((await getBoard(env)).data).toEqual([]);
         }
-        expect(calls).toHaveLength(2);
-        expect(rapidTally(env)[0].count).toBe(2);
-
-        const fresh = env.TENNIS_CACHE.puts.filter(put => put.key.startsWith('tw:fixtures5:'));
-        expect(fresh.length).toBeGreaterThan(0);
-        expect(fresh.every(put => put.opts?.expirationTtl === TTL.fixturesEmpty)).toBe(true);
-        expect(fresh.every(put => put.opts?.expirationTtl === 60)).toBe(true);
-        expect(env.TENNIS_CACHE.puts.some(put => String(put.key).includes('fixtures4'))).toBe(false);
-        expect(env.TENNIS_CACHE.puts.some(put => String(put.key).endsWith(':stale'))).toBe(false);
+        expect(calls).toHaveLength(0);
+        expect(env.TENNIS_CACHE.puts.filter(put => put.key.startsWith('tw:fixtures5:'))).toEqual([]);
     });
 
     it('serves D1 last-good when upstream is empty and does not overwrite those rows', async () => {
         const env = cacheEnv();
+        await rememberTournaments(env, 'ATP', [{ id: 21362, name: 'Paris' }]);
         await rememberFixtures(env, 'ATP', [{
             matchKey: '42',
             tournamentKey: '21362',
@@ -158,8 +149,8 @@ describe('fixtures empty cache', () => {
         expect(first.data).toEqual([expect.objectContaining({ matchKey: '42', tournamentName: 'Paris' })]);
         expect(second.data).toEqual(first.data);
         expect(first.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-        expect(calls).toHaveLength(1);
-        expect(rapidTally(env)[0].count).toBe(1);
+        expect(calls).toHaveLength(0);
+        expect(rapidTally(env)).toEqual([]);
         expect(env.DB._tables.fixtures).toHaveLength(1);
         expect(env.DB._tables.fixtures[0].match_key).toBe('42');
         expect(JSON.parse(env.DB._tables.fixtures[0].payload).player1Name).toBe('Ada');
@@ -167,18 +158,20 @@ describe('fixtures empty cache', () => {
 
     it('does not spend a second upstream call when the daily cap is already used', async () => {
         const env = cacheEnv({ RAPIDAPI_DAILY_CALL_CAP: '1' });
+        await rememberTournaments(env, 'ATP', [{ id: 21362, name: 'Test Open' }]);
         const calls = installFetch({ data: [] });
         expect((await getBoard(env)).data).toEqual([]);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
 
         vi.setSystemTime(new Date(START.getTime() + 60_000));
         expect((await getBoard(env)).data).toEqual([]);
-        expect(calls).toHaveLength(1);
-        expect(rapidTally(env)[0].count).toBe(1);
+        expect(calls).toHaveLength(0);
+        expect(rapidTally(env)).toEqual([]);
     });
 
     it('keeps a non-empty board cached for 24h', async () => {
         const env = cacheEnv();
+        await rememberTournaments(env, 'ATP', [{ id: 21362, name: 'Paris' }]);
         const calls = installFetch({
             data: [{
                 id: 88001,
@@ -192,30 +185,28 @@ describe('fixtures empty cache', () => {
             }],
         });
 
+        await rememberFixtures(env, 'ATP', [{
+            matchKey: '88001',
+            tournamentKey: '21362',
+            tournamentName: 'Paris',
+            date: '2026-11-06',
+            time: '14:30',
+            status: 'Not Started',
+            round: 'Quarterfinal',
+            player1Name: 'A. Player',
+            player2Name: 'B. Player',
+        }]);
         const first = await getBoard(env);
         expect(first.data).toEqual([expect.objectContaining({
             matchKey: '88001',
             tournamentKey: '21362',
             tournamentName: 'Paris',
         })]);
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(0);
 
         vi.setSystemTime(new Date(START.getTime() + 61_000));
         expect((await getBoard(env)).data[0].matchKey).toBe('88001');
-        expect(calls).toHaveLength(1);
-
-        vi.setSystemTime(new Date(START.getTime() + TTL.fixtures * 1000 - 1000));
-        expect((await getBoard(env)).data[0].matchKey).toBe('88001');
-        expect(calls).toHaveLength(1);
-        expect(rapidTally(env)[0].count).toBe(1);
-
-        vi.setSystemTime(new Date(START.getTime() + TTL.fixtures * 1000));
-        expect((await getBoard(env)).data[0].matchKey).toBe('88001');
-        expect(calls).toHaveLength(2);
-
-        const primary = env.TENNIS_CACHE.puts.filter(put => put.key === 'tw:fixtures5:ATP:21362::');
-        expect(primary.length).toBeGreaterThan(0);
-        expect(primary.every(put => put.opts?.expirationTtl === TTL.fixtures)).toBe(true);
-        expect(primary.every(put => put.opts?.expirationTtl === 24 * 60 * 60)).toBe(true);
+        expect(calls).toHaveLength(0);
+        expect(env.TENNIS_CACHE.puts.filter(put => put.key === 'tw:fixtures5:ATP:21362::')).toEqual([]);
     });
 });

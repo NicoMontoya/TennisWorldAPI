@@ -1,23 +1,25 @@
 import { cache }    from '../cache.js';
-import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { calendarYearFor } from '../calendarYear.js';
+import { parseTour, rateLimit } from '../security.js';
 import { readMatchLog, mergeMatches } from './playerMatches.js';
+import { readPairMatches } from '../matchupStore.js';
+import { sortPair } from '../matchupStats.js';
+import {
+    parsePlayerKey,
+    parseRoundParam,
+    parseSurfaceParam,
+    requireKnownPlayers,
+} from '../storedPlayers.js';
 
-// Ordered-pair Cache API/KV namespace. Bump when H2H computation or match-log
+// Ordered-pair Cache API namespace. Bump when H2H computation or match-log
 // coverage changes so both A→B and B→A miss stale pre-import entries.
 export const H2H_CACHE_VERSION = 'h2h-v11';
 
 // GET /api/h2h?playerKeyA=47275&playerKeyB=33648&tour=ATP
 //
-// Uses the new RapidAPI (matching ID namespace used by /api/standings).
-// Strategy:
-//   - Fetch player A's last 200 matches, filter for matches vs player B
-//   - Fetch H2H surface summary from rapidAPI.h2h
-//   - Fetch current-year tournament calendar to get names + surfaces
-//   - All three results are independently cached to minimise upstream calls
-
-const TTL_CALENDAR = 24 * 60 * 60; // 24 hr — tournament names don't change
+// Public reads use stored or cached data only: H2H KV, match logs, matchup
+// rows, and already-cached past matches / tournament maps. An anonymous
+// request never calls RapidAPI.
 
 // Round ID → display label (from API research)
 const ROUND_LABELS = {
@@ -34,44 +36,82 @@ function roundLabel(id) {
 // ── Surface normalisation ──────────────────────────────────────────────────────
 
 function normSurface(court) {
-    if (!court) return 'hard';
-    const c = court.toLowerCase();
+    if (!court) return null;
+    const c = String(court).toLowerCase();
     if (c.includes('clay'))  return 'clay';
     if (c.includes('grass')) return 'grass';
-    return 'hard';
+    if (c.includes('hard'))  return 'hard';
+    return null;
 }
 
-// ── Tournament calendar (ID → {name, surface}) ─────────────────────────────────
-// Fetches current + previous year so recent H2H history has names.
+// Tournament map is shared with player-stats. Public H2H only reads a copy
+// that is already stored; a miss leaves names empty rather than fetching.
+async function readStoredTournamentMap(env, tour) {
+    try {
+        const cached = await cache.get(env, 'tournament-map-v6', tour);
+        if (cached?.data && typeof cached.data === 'object') return cached.data;
+    } catch { /* stored copy only */ }
+    try {
+        const stale = await cache.getStale(env, 'tournament-map-v6', tour);
+        if (stale?.data && typeof stale.data === 'object') return stale.data;
+    } catch { /* stored copy only */ }
+    return {};
+}
 
-// v6: bumped after fixing calendar() pagination (was truncating to ~201 of
-// ~900 tournaments/year, dropping most Slams/Masters from the map).
-async function getTournamentMap(env, tour) {
-    const ckey = ['tournament-map-v6', tour];
-    const cached = await cache.get(env, ...ckey);
-    if (cached) return cached.data;
+async function readCachedPastMatches(env, tour, playerKey) {
+    try {
+        const cached = await cache.get(env, 'player-past-matches-200', tour, playerKey);
+        if (Array.isArray(cached?.data)) return cached.data;
+    } catch { /* stored copy only */ }
+    try {
+        const stale = await cache.getStale(env, 'player-past-matches-200', tour, playerKey);
+        if (Array.isArray(stale?.data)) return stale.data;
+    } catch { /* stored copy only */ }
+    return null;
+}
 
-    const year = new Date().getFullYear();
-    const years = [year, year - 1, year - 2, year - 3, year - 4];
+function meetingFromMatchupRow(row, playerKeyA, playerKeyB) {
+    const date = String(row.match_date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+    const winnerId = String(row.winner_id || '');
+    if (winnerId !== String(playerKeyA) && winnerId !== String(playerKeyB)) return null;
+    return {
+        matchKey:       String(row.match_key || ''),
+        tournamentKey:  '',
+        tournamentName: row.event || '',
+        surface:        row.surface || null,
+        date,
+        round:          row.round || '',
+        player1Key:     String(playerKeyA),
+        player1Name:    '',
+        player2Key:     String(playerKeyB),
+        player2Name:    '',
+        winner:         winnerId === String(playerKeyA) ? 'First Player' : 'Second Player',
+        finalResult:    row.score || '',
+        setScores:      parseScore(row.score),
+        status:         'Finished',
+    };
+}
 
-    const results = await Promise.allSettled(
-        years.map(y => calendarYearFor(env, tour, y))
-    );
-
-    const map = {};
-    for (const res of results) {
-        if (res.status !== 'fulfilled') continue;
-        for (const t of (res.value?.data || [])) {
-            if (t.id) map[t.id] = { name: t.name || '', surface: normSurface(t.court?.name) };
-        }
+async function readMatchupMeetings(env, playerKeyA, playerKeyB) {
+    try {
+        const [lo, hi] = sortPair(playerKeyA, playerKeyB);
+        const rows = await readPairMatches(env, lo, hi);
+        return (rows || [])
+            .map(row => meetingFromMatchupRow(row, playerKeyA, playerKeyB))
+            .filter(Boolean);
+    } catch {
+        // Matchup tables may be missing or empty until the import is run.
+        return [];
     }
+}
 
-    // Same shared key as player stats / history. Don't persist an empty map
-    // when every year failed (hard stop or upstream down).
-    if (!results.some(r => r.status === 'fulfilled')) return {};
-
-    await cache.set(env, TTL_CALENDAR, map, ...ckey);
-    return map;
+function noDataH2H() {
+    return {
+        h2hMatches: [],
+        surfaceSplits: { all: { p1wins: 0, p2wins: 0 } },
+        noData: true,
+    };
 }
 
 // ── Score string parser ────────────────────────────────────────────────────────
@@ -106,7 +146,10 @@ function transformMatch(m, tournamentMap) {
 
     // Prefer map lookup; fall back to inline tournament object from the match
     const tournamentName = t.name   || m.tournament?.name || '';
-    const surface        = t.surface || normSurface(m.tournament?.court?.name) || null;
+    const mapped         = typeof t.surface === 'string' ? t.surface.toLowerCase() : '';
+    const surface        = (mapped === 'hard' || mapped === 'clay' || mapped === 'grass')
+        ? mapped
+        : normSurface(m.tournament?.court?.name);
 
     return {
         matchKey:       String(m.id || ''),
@@ -136,6 +179,11 @@ function transformSurface(data) {
         const surf = normSurface(row.court);
         const p1   = Number(row.player1wins) || 0;
         const p2   = Number(row.player2wins) || 0;
+        if (!surf) {
+            out.all.p1wins += p1;
+            out.all.p2wins += p2;
+            continue;
+        }
         // Accumulate — multiple API rows can map to the same surface (e.g. Hard + I.hard → hard)
         if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
         out[surf].p1wins += p1;
@@ -192,57 +240,50 @@ function computeSplits(matches, playerKeyA) {
     const keyA = String(playerKeyA);
     const out  = { all: { p1wins: 0, p2wins: 0 } };
     for (const m of matches) {
-        const surf = m.surface || 'hard';
-        if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+        const raw = m.surface ? String(m.surface).toLowerCase() : '';
+        const surf = (raw === 'hard' || raw === 'clay' || raw === 'grass') ? raw : null;
         const aIsP1 = m.player1Key === keyA;
         const aWon  = aIsP1 ? m.winner === 'First Player' : m.winner === 'Second Player';
-        out[surf][aWon ? 'p1wins' : 'p2wins']++;
+        if (surf) {
+            if (!out[surf]) out[surf] = { p1wins: 0, p2wins: 0 };
+            out[surf][aWon ? 'p1wins' : 'p2wins']++;
+        }
         out.all[aWon ? 'p1wins' : 'p2wins']++;
     }
     return out;
 }
 
-// ── Route handler ──────────────────────────────────────────────────────────────
-
-export async function handleH2H(request, env) {
-    const { searchParams } = new URL(request.url);
-    const playerKeyA = searchParams.get('playerKeyA');
-    const playerKeyB = searchParams.get('playerKeyB');
-    const tour       = (searchParams.get('tour') || 'ATP').toUpperCase();
-
-    if (!playerKeyA || !playerKeyB) throw new Error('playerKeyA and playerKeyB are required');
-
-    // Cache key preserves A→B order so p1/p2 orientation is always consistent.
-    // v11: drop stale ordered-pair entries after Sackmann match-log import
-    // (Alcaraz→Sinner recomputed; Sinner→Alcaraz was still serving a pre-import hit).
+// Stored H2H for a validated, known pair. Used by /api/h2h and /api/predict.
+// Does not rate-limit (the public handler does) and never calls upstream.
+export async function readStoredH2H(env, tour, playerKeyA, playerKeyB) {
     const cacheArgs = [H2H_CACHE_VERSION, tour, playerKeyA, playerKeyB];
 
-    const cached = await cache.get(env, ...cacheArgs);
+    const cached = await cache.getEdge(...cacheArgs);
     if (cached) return cached.data;
 
-    const pIdA = Number(playerKeyA);
-    const pIdB = Number(playerKeyB);
+    const pIdA = /^\d{1,10}$/.test(playerKeyA) ? Number(playerKeyA) : null;
+    const pIdB = /^\d{1,10}$/.test(playerKeyB) ? Number(playerKeyB) : null;
 
     try {
-        // KV log is the complete career (incl. retired opponents); the live API tops
-        // up the in-progress season. Each source degrades independently.
-        const [kvLog, pastResult, tMap] = await Promise.all([
+        const [kvLog, kvLogB, pastA, pastB, tMap, matchupMeetings] = await Promise.all([
             readMatchLog(env, tour, playerKeyA).catch(() => []),
-            rapidAPI.playerPastMatches(env, tour, playerKeyA, 200).catch(() => null),
-            getTournamentMap(env, tour).catch(() => ({})),
+            readMatchLog(env, tour, playerKeyB).catch(() => []),
+            readCachedPastMatches(env, tour, playerKeyA),
+            readCachedPastMatches(env, tour, playerKeyB),
+            readStoredTournamentMap(env, tour),
+            readMatchupMeetings(env, playerKeyA, playerKeyB),
         ]);
 
-        // ── Complete history from KV (Sackmann-backed) ───────────────────────────
+        const logAPresent = await matchLogStored(env, tour, playerKeyA);
+        const logBPresent = await matchLogStored(env, tour, playerKeyB);
+        const hadStoredSource = logAPresent || logBPresent
+            || pastA != null || pastB != null
+            || matchupMeetings.length > 0;
+
         let kvOpp = (kvLog || []).filter(m => String(m.opponentKey) === String(playerKeyB));
-        // A's most recent stored match date — the boundary past which we trust live.
         let cutoff = (kvLog || []).reduce((mx, m) => (m.date > mx ? m.date : mx), '');
 
-        // If A's match log is empty or has no meetings vs B, union B's log
-        // (flipped onto A's perspective) so one missed import can't truncate.
-        // TODO: also union when A has some meetings vs B but B has a longer
-        // series (partial/truncated A log); skipped to keep this change small.
         if (!(kvLog || []).length || !kvOpp.length) {
-            const kvLogB = await readMatchLog(env, tour, playerKeyB).catch(() => []);
             const fromB = (kvLogB || [])
                 .filter(m => String(m.opponentKey) === String(playerKeyA))
                 .map(m => ({
@@ -256,32 +297,77 @@ export async function handleH2H(request, env) {
         }
 
         const kvMatches = kvOpp.map(m => transformKVMatch(m, playerKeyA, playerKeyB));
+        const seen = new Set(kvMatches.map(m => m.matchKey).filter(Boolean));
 
-        // ── Live API — only matches newer than the Sackmann cutoff (no overlap) ──
-        const allMatches = pastResult?.data || [];
-        const liveMatches = allMatches
+        const storedMeetings = [];
+        for (const meeting of matchupMeetings) {
+            if (meeting.matchKey && seen.has(meeting.matchKey)) continue;
+            storedMeetings.push(meeting);
+            if (meeting.matchKey) seen.add(meeting.matchKey);
+        }
+
+        const liveSource = pastA || pastB || [];
+        const liveMatches = liveSource
             .filter(m =>
-                (m.player1Id === pIdA && m.player2Id === pIdB) ||
-                (m.player1Id === pIdB && m.player2Id === pIdA)
+                (pIdA != null && pIdB != null && m.player1Id === pIdA && m.player2Id === pIdB) ||
+                (pIdA != null && pIdB != null && m.player1Id === pIdB && m.player2Id === pIdA) ||
+                (String(m.player1Id) === playerKeyA && String(m.player2Id) === playerKeyB) ||
+                (String(m.player1Id) === playerKeyB && String(m.player2Id) === playerKeyA)
             )
             .map(m => transformMatch(m, tMap || {}))
-            .filter(m => !cutoff || m.date > cutoff);
+            .filter(m => !cutoff || m.date > cutoff)
+            .filter(m => !m.matchKey || !seen.has(m.matchKey));
 
-        const h2hMatches = [...kvMatches, ...liveMatches];
+        const h2hMatches = [...kvMatches, ...storedMeetings, ...liveMatches];
+
+        if (!hadStoredSource) {
+            return noDataH2H();
+        }
 
         const data = {
             h2hMatches,
             surfaceSplits: computeSplits(h2hMatches, playerKeyA),
+            noData: false,
         };
 
-        // pastResult is null when the live call failed (including a hard stop).
-        // Return the KV-backed or empty result without pinning it for 48h.
-        if (pastResult) await cache.set(env, TTL.h2h, data, ...cacheArgs);
+        await cache.setEdge(TTL.h2h, data, ...cacheArgs);
         return data;
-
     } catch (err) {
-        const stale = await cache.getStale(env, ...cacheArgs);
-        if (stale) return stale.data;
+        const edge = await cache.getEdge(...cacheArgs);
+        if (edge) return edge.data;
         throw err;
     }
+}
+
+async function matchLogStored(env, tour, playerKey) {
+    if (!env?.TENNIS_CACHE || typeof env.TENNIS_CACHE.get !== 'function') return false;
+    try {
+        const raw = await env.TENNIS_CACHE.get(`tw:matches:v1:${tour}:${playerKey}`, { type: 'json' });
+        return Array.isArray(raw);
+    } catch {
+        return false;
+    }
+}
+
+// ── Route handler ──────────────────────────────────────────────────────────────
+
+export async function handleH2H(request, env) {
+    await rateLimit(env, request, 'h2h', {
+        retryAfter: true,
+        message: (seconds) => `Too many requests. Try again in ${seconds}s.`,
+    });
+
+    const { searchParams } = new URL(request.url);
+    const tour = parseTour(searchParams.get('tour'));
+    const playerKeyA = parsePlayerKey(searchParams.get('playerKeyA'), 'playerKeyA');
+    const playerKeyB = parsePlayerKey(searchParams.get('playerKeyB'), 'playerKeyB');
+    parseSurfaceParam(searchParams.get('surface'));
+    parseRoundParam(searchParams.get('round'));
+
+    if (playerKeyA === playerKeyB) {
+        throw Object.assign(new Error('playerKeyA and playerKeyB must be different'), { status: 400 });
+    }
+
+    await requireKnownPlayers(env, tour, playerKeyA, playerKeyB);
+    return readStoredH2H(env, tour, playerKeyA, playerKeyB);
 }

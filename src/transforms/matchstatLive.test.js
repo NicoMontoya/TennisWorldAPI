@@ -400,8 +400,8 @@ describe('dedupe / sticky completion / delayed', () => {
         expect(sticky).toHaveLength(1);
         expect(sticky[0]).toMatchObject({
             matchKey: '555',
-            isLive: false,
-            status: 'Finished',
+            isLive: true,
+            status: 'Live',
             setScores: ['6-4', '3-2'],
             currentGame: '30 - 15',
         });

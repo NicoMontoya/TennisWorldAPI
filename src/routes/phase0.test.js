@@ -5,7 +5,7 @@ import { rememberDraw, rememberFixtures, rememberStandings, rememberTournaments 
 import { handleCalendar } from './calendar.js';
 import { handleDraws } from './draws.js';
 import { handleFixtures } from './fixtures.js';
-import { handleStandings } from './standings.js';
+import { handleStandings, refreshStandings } from './standings.js';
 import { QuotaStopError } from '../quotaStop.js';
 import { readAsOf } from '../asOf.js';
 
@@ -143,7 +143,7 @@ describe('phase 0 fixtures + last-good', () => {
         fixturesFeed.mockRejectedValue(new QuotaStopError());
         const empty = await worker.fetch(new Request('https://example.test/api/fixtures?tour=WTA'), emptyEnv);
         const emptyBody = await empty.json();
-        expect(emptyBody).toEqual({ ok: true, data: [] });
+        expect(emptyBody).toEqual({ ok: true, data: [], coverage: 'none' });
     });
 
     it('serves a stored calendar and draw when upstream fails', async () => {
