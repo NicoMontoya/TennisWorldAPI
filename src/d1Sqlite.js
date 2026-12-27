@@ -21,7 +21,11 @@ export function createSqliteD1({ migrations = migrationFiles() } = {}) {
     function statement(sql, args = []) {
         return {
             sql, args,
-            bind(...more) { return statement(sql, more.map(norm)); },
+            bind(...more) {
+                // Same limit as D1, so a list that grows past it fails here too.
+                if (more.length > 100) throw new Error('D1_ERROR: too many SQL variables');
+                return statement(sql, more.map(norm));
+            },
             async run() {
                 const r = db.prepare(sql).run(...args);
                 if (!/^\s*SELECT/i.test(sql)) stats.written += Number(r.changes);

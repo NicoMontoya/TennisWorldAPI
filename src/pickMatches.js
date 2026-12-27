@@ -40,14 +40,21 @@ function mapRows(rows) {
     return map;
 }
 
+// D1 refuses a statement with more than 100 bound values.
+const LOCK_KEYS_PER_QUERY = 90;
+
 export async function readLockRows(env, keys) {
     const list = Array.isArray(keys) ? keys.filter(item => item?.matchKey) : [];
     if (!list.length) return new Map();
     const matchKeys = [...new Set(list.map(item => String(item.matchKey)))];
-    const placeholders = matchKeys.map(() => '?').join(', ');
-    const rows = (await env.DB.prepare(
-        `SELECT * FROM pick_matches WHERE match_key IN (${placeholders})`,
-    ).bind(...matchKeys).all()).results || [];
+    const rows = [];
+    for (let i = 0; i < matchKeys.length; i += LOCK_KEYS_PER_QUERY) {
+        const part = matchKeys.slice(i, i + LOCK_KEYS_PER_QUERY);
+        const found = await env.DB.prepare(
+            `SELECT * FROM pick_matches WHERE match_key IN (${part.map(() => '?').join(', ')})`,
+        ).bind(...part).all();
+        rows.push(...(found.results || []));
+    }
     const wanted = new Set(list.map(item => matchId(item.tour || '', String(item.matchKey))));
     const loose = new Set(list.filter(item => !item.tour).map(item => String(item.matchKey)));
     return mapRows(rows.filter(row =>

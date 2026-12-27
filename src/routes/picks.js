@@ -171,13 +171,16 @@ function matchScheduleOld(match, nowMs) {
     return nowMs - snap > SCHEDULE_MAX_AGE_MS;
 }
 
-function pausedToursOf(board, nowMs) {
+export function pausedToursOf(board, nowMs) {
     const paused = [];
     for (const tour of ['ATP', 'WTA']) {
+        const refresh = board.refreshAt?.[tour];
+        // An old tour refresh can't show that the tour has no upcoming matches,
+        // so it pauses the tour before the empty check (spec 3.4).
+        if (refresh != null && nowMs - refresh > SCHEDULE_MAX_AGE_MS) { paused.push(tour); continue; }
         const upcoming = (board.matches || []).filter(match =>
             tourOf(match) === tour && isTourSingles(match) && !plannedLock(match, nowMs).locked);
         if (!upcoming.length) continue;
-        const refresh = board.refreshAt?.[tour];
         const noneFresh = upcoming.every(match => matchScheduleOld(match, nowMs));
         const refreshOld = refresh == null ? noneFresh : nowMs - refresh > SCHEDULE_MAX_AGE_MS;
         if (refreshOld || noneFresh) paused.push(tour);
@@ -197,7 +200,8 @@ async function reconcileList(env, picks, board, nowMs) {
 
     const byKey = new Map();
     for (const row of board.matches) byKey.set(matchId(tourOf(row), String(row.matchKey)), row);
-    const ranks = await loadRanks(env);
+    // Both rankings lists are a few thousand rows. Read them only to lock a pick.
+    let ranks = null;
 
     for (const pick of all) {
         if (pick.locked_at != null) continue;
@@ -206,6 +210,7 @@ async function reconcileList(env, picks, board, nowMs) {
         if (!due) continue;
         const schedule = lock ? byKey.get(matchId(lock.tour, String(pick.match_key))) : null;
         const [p1, p2] = lock?.lock_pair_lo ? [lock.lock_pair_lo, lock.lock_pair_hi] : playerKeys(schedule || {});
+        if (!ranks) ranks = await loadRanks(env);
         await lockPick(env, {
             lockedAt: lock?.locked_at ?? nowMs,
             player1Key: p1,

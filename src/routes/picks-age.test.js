@@ -154,6 +154,19 @@ describe('per-match schedule age', () => {
         };
     }
 
+    it('picks pages load with more than 100 matches stored, finished ones included', async () => {
+        const cookie = await member(env, 'a@example.com', 'Ada', '203.0.113.9');
+        const rows = (from, count, start, extra) => Array.from({ length: count }, (_, i) => card({
+            matchKey: `m${from + i}`, player1Key: String(1000 + i), player2Key: String(5000 + i), ...extra,
+        }, start));
+        await rememberFixtures(env, 'ATP', rows(0, 130, Date.now() - 9 * DAY, { status: 'Finished', winner: '1' }));
+        await rememberFixtures(env, 'WTA', rows(200, 128, Date.now() + 20 * HOUR, { eventType: 'WTA Singles' }));
+        expect((await openData(cookie)).matches).toHaveLength(128);
+        for (const path of ['/api/picks/mine', '/api/leaderboard']) {
+            expect((await worker.fetch(call(path, { cookie }), env)).status).toBe(200);
+        }
+    });
+
     it('a date query that returns another match does not refresh an old match', async () => {
         const cookie = await member(env, 'age-a@example.test', 'Ada', '203.0.113.70');
         const now = Date.now();

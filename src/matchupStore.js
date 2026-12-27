@@ -4,7 +4,7 @@
 
 import { reserveD1Writes } from './d1Store.js';
 
-const SELECT_ROSTER = `SELECT tour, player_key, payload FROM standings WHERE player_key = ? OR player_key = ?`;
+const SELECT_ROSTER = `SELECT tour, player_key, payload FROM standings WHERE tour IN ('ATP', 'WTA') AND player_key IN (?, ?)`;
 const SELECT_MAP = `SELECT tour, sackmann_id, player_id, name FROM matchup_id_map WHERE player_id = ? OR player_id = ?`;
 const SELECT_META = `SELECT value FROM matchup_meta WHERE key = ?`;
 const SELECT_MATCHES = `SELECT * FROM matchup_matches WHERE player_lo = ? AND player_hi = ?`;

@@ -197,10 +197,11 @@ export function createMemoryD1() {
             const row = tables.matchup_meta.find(item => item.key === args[0]);
             return row ? [{ value: row.value }] : [];
         }
-        if (sql.includes('FROM standings') && sql.includes('player_key = ?')) {
-            const ids = new Set(args.map(value => String(value)));
+        if (sql.includes('FROM standings') && /player_key (=|IN)/.test(sql)) {
+            const oneTour = sql.includes('tour = ?');
+            const wanted = (oneTour ? args.slice(1) : args).map(String);
             return tables.standings
-                .filter(row => ids.has(String(row.player_key)))
+                .filter(row => (!oneTour || row.tour === args[0]) && wanted.includes(String(row.player_key)))
                 .map(row => ({ ...row }));
         }
         if (sql.includes('FROM picks')) {
