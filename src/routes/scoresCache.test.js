@@ -250,6 +250,8 @@ describe('hub/livescore cache freshness + fail-soft', () => {
         env = mockEnv({ kvPutThrows: true });
         env.CORS_ORIGIN = '*';
         seedHubUpstream();
+        const today = new Date().toISOString().slice(0, 10);
+        await cache.set(env, 300, { data: [{ id: 99, name: 'Test Open', tier: 'ATP 250', date: today }] }, 'calendar-year', 'ATP', String(new Date().getFullYear()));
         const res = await worker.fetch(get('/api/hub?tour=ATP'), env);
         expect(res.status).toBe(200);
         const body = await res.json();
@@ -551,6 +553,8 @@ describe('hub/livescore cache freshness + fail-soft', () => {
     it('maps hub Cache API put failure to HTTP 200 { ok:true, data }', async () => {
         env.CORS_ORIGIN = '*';
         seedHubUpstream();
+        const today = new Date().toISOString().slice(0, 10);
+        await cache.set(env, 300, { data: [{ id: 99, name: 'Test Open', tier: 'ATP 250', date: today }] }, 'calendar-year', 'ATP', String(new Date().getFullYear()));
         throwOnPayloadEdgePut();
         const res = await worker.fetch(get('/api/hub?tour=ATP'), env);
         expect(res.status).toBe(200);

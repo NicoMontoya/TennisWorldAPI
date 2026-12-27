@@ -163,6 +163,14 @@ export function createMemoryD1() {
             tables[table] = tables[table].filter(row => !(row.tour === tour && row.fetched_at < fetchedAt));
             return { meta: { changes: before - tables[table].length } };
         }
+        const delKey = sql.match(/^DELETE FROM (\w+) WHERE tour = \? AND tournament_key = \?/i);
+        if (delKey) {
+            const table = delKey[1];
+            const [tour, tournamentKey] = args;
+            const before = tables[table].length;
+            tables[table] = tables[table].filter(row => !(row.tour === tour && row.tournament_key === tournamentKey));
+            return { meta: { changes: before - tables[table].length } };
+        }
         const insert = sql.match(/^INSERT INTO (\w+) \(([^)]+)\) VALUES/i);
         if (insert) {
             const table = insert[1];
@@ -197,11 +205,19 @@ export function createMemoryD1() {
             const row = tables.matchup_meta.find(item => item.key === args[0]);
             return row ? [{ value: row.value }] : [];
         }
-        if (sql.includes('FROM standings') && sql.includes('player_key = ?')) {
-            const ids = new Set(args.map(value => String(value)));
+        if (sql.includes('FROM standings') && /player_key (=|IN)/.test(sql)) {
+            const oneTour = sql.includes('tour = ?');
+            const tourPair = sql.includes("tour IN ('ATP', 'WTA')");
+            const wanted = (oneTour ? args.slice(1) : args).map(String);
             return tables.standings
-                .filter(row => ids.has(String(row.player_key)))
+                .filter(row => (!oneTour || row.tour === args[0])
+                    && (!tourPair || row.tour === 'ATP' || row.tour === 'WTA')
+                    && wanted.includes(String(row.player_key)))
                 .map(row => ({ ...row }));
+        }
+        if (sql.includes('FROM call_tally')) {
+            const row = tables.call_tally.find(item => item.provider === args[0] && item.utc_day === args[1]);
+            return row ? [{ count: row.count }] : [];
         }
         if (sql.includes('FROM picks')) {
             let rows = tables.picks;

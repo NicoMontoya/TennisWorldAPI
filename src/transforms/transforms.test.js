@@ -4,6 +4,7 @@ import {
     transformFixtures,
     transformPlayer,
     transformH2H,
+    transformTournaments,
 } from './index.js';
 
 // ── transformStandings ─────────────────────────────────────────────────────────
@@ -35,6 +36,40 @@ describe('transformStandings', () => {
         expect(transformStandings(null)).toEqual([]);
         expect(transformStandings(undefined)).toEqual([]);
         expect(transformStandings('string')).toEqual([]);
+    });
+});
+
+// ── transformTournaments ───────────────────────────────────────────────────────
+describe('transformTournaments', () => {
+    it('maps classic api-tennis fields and drops a blank row', () => {
+        const rows = transformTournaments([
+            {
+                tournament_key: '2004',
+                tournament_name: ' Madrid ',
+                event_type_key: '1',
+                event_type_type: 'ATP',
+                tournament_sourface: 'Clay',
+            },
+            {},
+        ]);
+        expect(rows).toEqual([{
+            tournamentKey: '2004',
+            name: 'Madrid',
+            eventTypeKey: '1',
+            eventType: 'ATP',
+            surface: 'Clay',
+        }]);
+    });
+
+    it('unwraps a nested list and maps id/name rows', () => {
+        const rows = transformTournaments([[
+            { id: 21325, name: 'Mutua Madrid Open - Madrid', court: { name: 'Clay' } },
+        ]]);
+        expect(rows).toEqual([expect.objectContaining({
+            tournamentKey: '21325',
+            name: 'Mutua Madrid Open - Madrid',
+            surface: 'Clay',
+        })]);
     });
 });
 

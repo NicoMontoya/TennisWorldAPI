@@ -80,7 +80,7 @@ async function readStoredPlayerStats(env, tour, playerKey) {
     if (!stored) return null;
     // A walkover was not played, so it is not form on any surface.
     const matches = stored.filter(m => !isWalkoverScore(m?.result));
-    const pid = Number(playerKey);
+    const pid = /^\d{1,10}$/.test(playerKey) ? Number(playerKey) : null;
     const tMap = await readStoredTournamentMap(env, tour);
     const currentYear = new Date().getFullYear();
     const seasonMatches = matches.filter(m =>

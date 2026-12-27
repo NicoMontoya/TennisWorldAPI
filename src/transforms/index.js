@@ -20,16 +20,56 @@ export function transformStandings(raw) {
 }
 
 // ── Tournaments ───────────────────────────────────────────────────────────────
-// Raw fields: tournament_key, tournament_name, event_type_key, event_type_type, tournament_sourface (API typo)
+// Classic api-tennis rows use tournament_key / tournament_name / event_type_key /
+// event_type_type / tournament_sourface (API typo). A feed that wraps the list,
+// or that uses id/name (or tournament_id), used to map to one blank row and
+// that blank list was then cached. Unwrap first, accept the known aliases, and
+// drop any row that still has no key or no name.
+
+function tournamentSourceRows(raw) {
+    if (Array.isArray(raw)) {
+        if (raw.length === 1 && Array.isArray(raw[0])) return raw[0];
+        if (raw.length === 1 && raw[0] && typeof raw[0] === 'object') {
+            const nested = raw[0].data ?? raw[0].result ?? raw[0].tournaments;
+            if (Array.isArray(nested)) return nested;
+        }
+        return raw;
+    }
+    if (Array.isArray(raw?.data)) return raw.data;
+    if (Array.isArray(raw?.result)) return raw.result;
+    if (Array.isArray(raw?.tournaments)) return raw.tournaments;
+    return [];
+}
+
+function tournamentSurface(row) {
+    return row?.tournament_sourface
+        || row?.tournament_surface
+        || row?.surface
+        || row?.court?.name
+        || '';
+}
+
+export function isUsableTournament(row) {
+    return !!(row && String(row.tournamentKey || '').trim() && String(row.name || '').trim());
+}
+
+export function usableTournaments(rows) {
+    return (Array.isArray(rows) ? rows : []).filter(isUsableTournament);
+}
+
 export function transformTournaments(raw) {
-    if (!Array.isArray(raw)) return [];
-    return raw.map(r => ({
-        tournamentKey: String(r.tournament_key  || ''),
-        name:          (r.tournament_name       || '').trim(),
-        eventTypeKey:  String(r.event_type_key  || ''),
-        eventType:     r.event_type_type        || '',
-        surface:       r.tournament_sourface    || '',  // note: API has typo "sourface"
-    }));
+    return tournamentSourceRows(raw).map(r => {
+        const row = r && typeof r === 'object' ? r : {};
+        const key = row.tournament_key ?? row.tournamentKey ?? row.tournament_id ?? row.id ?? '';
+        const name = String(row.tournament_name ?? row.name ?? '').trim();
+        return {
+            tournamentKey: String(key || '').trim(),
+            name,
+            eventTypeKey:  String(row.event_type_key ?? row.eventTypeKey ?? row.event_type_id ?? ''),
+            eventType:     row.event_type_type ?? row.eventType ?? row.event_type ?? '',
+            surface:       tournamentSurface(row),
+        };
+    }).filter(isUsableTournament);
 }
 
 // ── Set score helpers ─────────────────────────────────────────────────────────

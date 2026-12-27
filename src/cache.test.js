@@ -143,23 +143,23 @@ describe('cache.invalidatePrefix', () => {
 
     it('deletes KV primary and :stale keys under the prefix, not siblings', async () => {
         const env = kvEnv();
-        await cache.set(env, 300, { n: 10 }, 'h2h-v11', 'ATP', '47275', '68074');
-        await cache.set(env, 300, { n: 17 }, 'h2h-v11', 'ATP', '68074', '47275');
-        await cache.set(env, 300, { n: 1 }, 'h2h-v11', 'ATP', '472750', '1');
+        await cache.set(env, 300, { n: 10 }, 'h2h-v13', 'ATP', '47275', '68074');
+        await cache.set(env, 300, { n: 17 }, 'h2h-v13', 'ATP', '68074', '47275');
+        await cache.set(env, 300, { n: 1 }, 'h2h-v13', 'ATP', '472750', '1');
 
-        await cache.invalidatePrefix(env, 'h2h-v11', 'ATP', '47275');
+        await cache.invalidatePrefix(env, 'h2h-v13', 'ATP', '47275');
 
-        expect(await cache.get(env, 'h2h-v11', 'ATP', '47275', '68074')).toBeNull();
-        expect(await cache.getStale(env, 'h2h-v11', 'ATP', '47275', '68074')).toBeNull();
-        expect((await cache.get(env, 'h2h-v11', 'ATP', '68074', '47275')).data).toEqual({ n: 17 });
-        expect((await cache.get(env, 'h2h-v11', 'ATP', '472750', '1')).data).toEqual({ n: 1 });
+        expect(await cache.get(env, 'h2h-v13', 'ATP', '47275', '68074')).toBeNull();
+        expect(await cache.getStale(env, 'h2h-v13', 'ATP', '47275', '68074')).toBeNull();
+        expect((await cache.get(env, 'h2h-v13', 'ATP', '68074', '47275')).data).toEqual({ n: 17 });
+        expect((await cache.get(env, 'h2h-v13', 'ATP', '472750', '1')).data).toEqual({ n: 1 });
     });
 
     it('is a no-op when KV list is unavailable', async () => {
         const env = kvEnv();
-        await cache.set(env, 300, { n: 10 }, 'h2h-v11', 'ATP', '47275', '68074');
+        await cache.set(env, 300, { n: 10 }, 'h2h-v13', 'ATP', '47275', '68074');
         delete env.TENNIS_CACHE.list;
-        await expect(cache.invalidatePrefix(env, 'h2h-v11', 'ATP', '47275')).resolves.toBeUndefined();
-        expect((await cache.get(env, 'h2h-v11', 'ATP', '47275', '68074')).data).toEqual({ n: 10 });
+        await expect(cache.invalidatePrefix(env, 'h2h-v13', 'ATP', '47275')).resolves.toBeUndefined();
+        expect((await cache.get(env, 'h2h-v13', 'ATP', '47275', '68074')).data).toEqual({ n: 10 });
     });
 });

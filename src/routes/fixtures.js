@@ -10,10 +10,12 @@ import {
     walkoverKindOf,
     withTrustedStart,
 } from '../transforms/fixturesFeed.js';
-import { dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } from '../transforms/fixtureTier.js';
+import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } from '../transforms/fixtureTier.js';
 import { readAsOf, tagAsOf } from '../asOf.js';
+import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
 // fixtures read only when a live tour event is already in a calendar copy
@@ -56,11 +58,15 @@ function calendarCopyFresh(iso, now) {
 
 // Calendar rows already on hand, and only from a copy younger than 48h.
 // Does not call RapidAPI. A missing timestamp is not fresh.
-async function storedCalendarItems(env, tour, now) {
+async function storedCalendarItems(env, tour, now, { anyAge = false } = {}) {
     const items = [];
     try {
         const saved = await readTournaments(env, tour);
-        if (saved?.hadRows && calendarCopyFresh(saved.asOf, now)) items.push(...saved.rows);
+        // The schedule refresh (anyAge) uses the stored D1 calendar whatever its age:
+        // the calendar is refreshed once a week per tour, so it is older than 48 h on
+        // most days, and dropping it hid events between rounds. activeTourEvents still
+        // bounds events by start date and lookback and skips finished events.
+        if (saved?.hadRows && (anyAge || calendarCopyFresh(saved.asOf, now))) items.push(...saved.rows);
     } catch { /* D1 miss is not a reason to fetch */ }
 
     const year = now.getUTCFullYear();
@@ -86,7 +92,7 @@ function rowInRange(row, { dateStart, dateStop }) {
     return true;
 }
 
-async function pullFixtures(env, query) {
+export async function pullFixtures(env, query) {
     const { tour, tournamentKey, dateStart, dateStop } = query;
     if (tournamentKey) {
         const raw = await rapidAPI.tournamentFixtures(env, tour, tournamentKey);
@@ -152,6 +158,10 @@ export async function handleFixtures(request, env) {
         // Short-TTL empty. Do not pay for another pull until it expires,
         // and do not hide D1 last-good behind that [].
         if (cached.data.length === 0) return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
+    }
+
+    if (env?.PUBLIC_READ) {
+        return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
     }
 
     try {
@@ -319,10 +329,10 @@ async function readMergedEdge(query) {
     try {
         const hit = await cache.getEdge(...overlayEdgeParts(query));
         const data = hit?.data;
-        if (Array.isArray(data)) return data;
+        if (Array.isArray(data)) return stampFetchedAt(data, hit?.fetchedAt);
         if (data && Array.isArray(data.rows)) {
             if (typeof data.asOf === 'string' && data.asOf) tagAsOf(data.rows, data.asOf);
-            return data.rows;
+            return stampFetchedAt(data.rows, data.fetchedAt || hit?.fetchedAt);
         }
     } catch { /* edge miss is not an error */ }
     return null;
@@ -338,7 +348,8 @@ async function writeMergedEdge(query, rows, asOf) {
         return;
     }
     if (!Array.isArray(value)) return;
-    const stored = asOf ? { rows: value, asOf } : value;
+    const fetchedAt = takeFetchedAt(rows);
+    const stored = { rows: value, asOf: asOf || undefined, fetchedAt: fetchedAt || undefined };
     try {
         await cache.setEdge(FIXTURE_OVERLAY_EDGE_TTL, stored, ...overlayEdgeParts(query));
     } catch { /* edge put is already fail-soft */ }
@@ -358,11 +369,13 @@ async function loadCachedOverlay(env, query, rows) {
     const tour = query.tour;
     const overlays = [];
     let statusAsOf = '';
+    const fetchedAts = [];
     const take = (envelope, list) => {
         if (!list.length) return;
         overlays.push(...list);
         const time = envelopeTime(envelope);
         if (time > statusAsOf) statusAsOf = time;
+        if (typeof envelope?.fetchedAt === 'string') fetchedAts.push(envelope.fetchedAt);
     };
 
     const boards = [
@@ -384,7 +397,7 @@ async function loadCachedOverlay(env, query, rows) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
         take(envelope, drawRows(envelope, tid));
     }
-    return { overlays, statusAsOf };
+    return { overlays, statusAsOf, fetchedAts };
 }
 
 // Cache-only board for picks. Does not read or write statusMemory: that map
@@ -404,7 +417,9 @@ export async function readFixtureBoard(env, query, rows, now = new Date()) {
 
 async function overlayFromCache(env, query, rows) {
     if (!Array.isArray(rows) || rows.length === 0) return Array.isArray(rows) ? rows : [];
-    const { overlays, statusAsOf } = await loadCachedOverlay(env, query, rows);
+    const loaded = await loadCachedOverlay(env, query, rows);
+    const { overlays, statusAsOf } = loaded;
+    overlayFromCache.fetchedAts = loaded.fetchedAts || [];
     const hadCache = overlays.length > 0;
     const prior = hadCache ? priorStatuses(query.tour, rows) : [];
     const merged = applyFixtureOverlay(rows, prior.concat(overlays), {
@@ -424,6 +439,83 @@ async function deliverFixtures(env, query, rows) {
         next = Array.isArray(rows) ? applyFixtureOverlay(rows, [], { statusAsOf: '' }) : [];
     }
     if (asOf) tagAsOf(next, asOf);
-    await writeMergedEdge(query, next, asOf);
-    return next;
+    const fetchedAts = [...(overlayFromCache.fetchedAts || [])];
+    overlayFromCache.fetchedAts = [];
+    try {
+        const cached = await cache.get(env, 'fixtures5', query.tour, query.tournamentKey || 'all', query.dateStart || '', query.dateStop || '');
+        if (cached?.fetchedAt) fetchedAts.push(cached.fetchedAt);
+    } catch { /* header stays omitted */ }
+    const stamped = stampFetchedAt(next, oldestFetchedAt(fetchedAts));
+    await writeMergedEdge(query, stamped, asOf);
+    return stamped;
+}
+
+export const REFRESH_CALLS = 4;
+export const REFRESH_CALLS_BUSY = 6;
+const REFRESH_AHEAD_DAYS = 2;
+
+async function eventsToRefresh(env, tour, now) {
+    const nowMs = now.getTime();
+    const items = await storedCalendarItems(env, tour, now, { anyAge: true });
+    const events = new Map(activeTourEvents(items, now, REFRESH_AHEAD_DAYS)
+        .map(event => [event.id, { ...event, tour, nextMs: Infinity }]));
+    let saved = null;
+    try { saved = await readFixtures(env, { tour }); } catch { saved = null; }
+    for (const row of saved?.rows || []) {
+        const id = String(row?.tournamentKey || '');
+        const at = Date.parse(row?.startsAtUtc || '');
+        if (!/^\d{1,20}$/.test(id) || !isTourRow(row) || !Number.isFinite(at)) continue;
+        if (at < nowMs || at > nowMs + (REFRESH_AHEAD_DAYS + 1) * 86_400_000) continue;
+        const event = events.get(id) || { id, name: row.tournamentName || '', tour, startMs: at, nextMs: Infinity };
+        event.nextMs = Math.min(event.nextMs, at);
+        events.set(id, event);
+    }
+    return { events: [...events.values()], hasCalendar: items.length > 0 };
+}
+
+export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now = new Date(picksNow())) {
+    const found = {};
+    for (const tour of tours) found[tour] = await eventsToRefresh(env, tour, now);
+    const nowMs = now.getTime();
+    const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
+        : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
+    const live = tours.flatMap(tour => found[tour].events).sort((a, b) => order(a) - order(b));
+    const blind = tours.filter(tour => !found[tour].hasCalendar && !found[tour].events.length);
+    const running = live.filter(event => event.startMs <= nowMs
+        && (Number.isFinite(event.nextMs) || nowMs - event.startMs < 7 * 86_400_000));
+    const max = running.length + blind.length > REFRESH_CALLS ? REFRESH_CALLS_BUSY : REFRESH_CALLS;
+    const jobs = [
+        ...blind.map(tour => ({ tour, general: true })),
+        ...live,
+        ...tours.filter(tour => !blind.includes(tour)).map(tour => ({ tour, general: true })),
+    ].slice(0, max);
+
+    const results = [];
+    const rows = Object.fromEntries(tours.map(tour => [tour, []]));
+    const general = new Set();
+    for (const job of jobs) {
+        const label = `fixtures:${job.tour}:${job.general ? 'page' : job.id}`;
+        try {
+            const part = job.general
+                ? normalizeFixturesFeed({ data: (await rapidAPI.fixturesFeed(env, job.tour, { pageNo: 1, pageSize: PAGE_SIZE }))?.data || [] }, { tour: job.tour })
+                : normalizeFixturesFeed(await rapidAPI.tournamentFixtures(env, job.tour, job.id), {
+                    tour: job.tour, tournamentKey: job.id, tournamentName: job.name,
+                });
+            const good = orderFixturesByTier(part).filter(row => row?.matchKey);
+            if (job.general) general.add(job.tour);
+            rows[job.tour].push(...good);
+            results.push(`${label}:ok:${good.length}`);
+        } catch (e) {
+            results.push(`${label}:err:${e.message}`);
+        }
+    }
+    for (const tour of tours) {
+        const fresh = orderFixturesByTier(dedupeFixtures(rows[tour]));
+        if (!fresh.length) continue;
+        try { await rememberFixtures(env, tour, fresh); } catch { /* last-good is best-effort */ }
+        if (general.has(tour)) {
+            try { await cache.set(env, TTL.fixtures, fresh, 'fixtures5', tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
+        }
+    }
+    return results;
 }

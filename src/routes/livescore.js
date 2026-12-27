@@ -1,7 +1,7 @@
 import { cache }    from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
-import { getCalendarYear } from '../calendarYear.js';
+import { getCalendarYear, calendarYearsAround } from '../calendarYear.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, stampFetchedAt } from '../fetchedAt.js';
 import { parseTour, parseTournamentKey, rateLimit } from '../security.js';
 import {
@@ -116,8 +116,7 @@ function mapResultRow(r, { tid, tournamentName, seedMap, todayStr, tour }) {
 }
 
 async function loadCalendar(env, tour, now) {
-    const year = now.getFullYear();
-    const years = now.getMonth() === 0 ? [year - 1, year] : [year];
+    const years = calendarYearsAround(now);
     const pages = await Promise.all(years.map(y => getCalendarYear(env, tour, y, now)));
     const items = [];
     for (const p of pages) items.push(...(p?.data || []));
@@ -212,11 +211,15 @@ export async function handleLivescore(request, env) {
         // Edge hit (and a KV primary, if one exists) keeps the original
         // upstream time. cachedAt is only a stand-in for entries written
         // before fetchedAt was stored.
-        const at = normalizeFetchedAt(cached.fetchedAt || cached.cachedAt);
+        const at = cached.fetchedAt || null;
         // This isolate can still answer after the short edge TTL, without a
         // KV write. The list is the one stored with that fetch time.
         rememberBoard(cacheKey, cached.data, at);
         return stampFetchedAt(cached.data, at);
+    }
+
+    if (env?.PUBLIC_READ) {
+        return serveLivescoreFallback(cacheKey);
     }
 
     const now      = new Date();
@@ -357,7 +360,7 @@ async function serveLivescoreFallback(cacheKey) {
     try {
         const backup = await cache.getEdge(...cacheKey, 'last');
         if (backup && Array.isArray(backup.data)) {
-            const at = normalizeFetchedAt(backup.fetchedAt || backup.cachedAt);
+            const at = backup.fetchedAt || null;
             rememberBoard(cacheKey, backup.data, at);
             return stampFetchedAt(cloneBoard(backup.data) || backup.data, at);
         }
@@ -368,7 +371,7 @@ async function serveLivescoreFallback(cacheKey) {
         return stampFetchedAt(cloneBoard(saved.data) || saved.data, saved.fetchedAt);
     }
 
-    return stampFetchedAt([], LIVESCORE_FETCHED_AT_UNKNOWN);
+    return [];
 }
 
 /** 60s while anything is live, scheduled, or delayed; 120s only when nothing can go InPlay. */

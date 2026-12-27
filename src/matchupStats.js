@@ -608,6 +608,10 @@ export function sameMeeting(left, right) {
     if (!left || !right) return false;
     if (left.matchKey && right.matchKey && left.matchKey === right.matchKey) return true;
     if (left.winnerId && right.winnerId && left.winnerId !== right.winnerId) return false;
+    // Two stored start-date rows with different match keys are different matches.
+    if (bothEventStart(left, right)
+        && left.matchKey && right.matchKey
+        && left.matchKey !== right.matchKey) return false;
     // Two tournament-start rows are the same match only at the same event.
     if (bothEventStart(left, right)
         && normalizedEvent(left.event) !== normalizedEvent(right.event)

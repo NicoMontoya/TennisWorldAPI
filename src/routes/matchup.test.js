@@ -1606,6 +1606,31 @@ describe('GET /api/matchup', () => {
         expect(pastSpy).not.toHaveBeenCalled();
     });
 
+    it('does not let the same numeric player key cross from ATP into WTA', async () => {
+        const env = mockEnv();
+        await seedRosterTour(env, 'ATP', [
+            { id: '38911', name: 'Ugo Humbert', rank: 16 },
+            { id: '73956', name: 'Matteo Arnaldi', rank: 37 },
+        ]);
+        await seedRosterTour(env, 'WTA', [
+            { id: '38911', name: 'Kaja Juvan', rank: 80 },
+            { id: '73956', name: 'Ranah Akua Stoiber', rank: 90 },
+        ]);
+        const atp = (await (await worker.fetch(get('/api/matchup?a=38911&b=73956&tour=ATP'), env)).json()).data;
+        const wta = (await (await worker.fetch(get('/api/matchup?a=38911&b=73956&tour=WTA'), env)).json()).data;
+        expect(atp.players).toEqual([
+            { id: '38911', name: 'Ugo Humbert', rank: 16 },
+            { id: '73956', name: 'Matteo Arnaldi', rank: 37 },
+        ]);
+        expect(wta.players).toEqual([
+            { id: '38911', name: 'Kaja Juvan', rank: 80 },
+            { id: '73956', name: 'Ranah Akua Stoiber', rank: 90 },
+        ]);
+        expect(atp.players.map(player => player.name)).not.toContain('Kaja Juvan');
+        expect(wta.players.map(player => player.name)).not.toContain('Ugo Humbert');
+        expect(fetchCalls).toEqual([]);
+    });
+
     it('returns choice data when both ids are shared, and keeps old unique-tour links working', async () => {
         const env = mockEnv();
         await seedRosterTour(env, 'ATP', [

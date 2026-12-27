@@ -170,7 +170,6 @@ describe('public h2h and predict stored reads', () => {
         const env = mockEnv();
         const bad = [
             '/api/h2h?tour=ATP&playerKeyA=abc&playerKeyB=68074',
-            '/api/h2h?tour=ATP&playerKeyA=s103819&playerKeyB=68074',
             '/api/h2h?tour=ITF&playerKeyA=47275&playerKeyB=68074',
             '/api/h2h?tour=ATP&playerKeyA=47275&playerKeyB=47275',
             '/api/predict?tour=ATP&playerKeyA=47275&playerKeyB=68074&surface=carpet',
