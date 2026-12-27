@@ -97,8 +97,8 @@ function parsePayload(raw) {
 async function standingRow(env, tour, playerKey) {
     const d1 = await d1Rows(
         env,
-        'SELECT tour, player_key, payload FROM standings WHERE player_key = ? OR player_key = ?',
-        playerKey,
+        'SELECT tour, player_key, payload FROM standings WHERE tour = ? AND player_key = ?',
+        tour,
         playerKey,
     );
     for (const row of d1) {
@@ -122,10 +122,6 @@ async function standingRow(env, tour, playerKey) {
     try {
         const stale = await cache.getStale(env, 'standings2', tour);
         if (Array.isArray(stale?.data)) lists.push(stale.data);
-    } catch { /* stored copy only */ }
-    try {
-        const saved = await readStandings(env, tour);
-        if (Array.isArray(saved?.rows)) lists.push(saved.rows);
     } catch { /* stored copy only */ }
 
     for (const list of lists) {
