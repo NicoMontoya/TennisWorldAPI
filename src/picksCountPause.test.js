@@ -380,4 +380,26 @@ describe('picks leaderboard counting pause', () => {
         expect(env.PICKS_COUNT_PAUSED_FROM).toBe(PAUSE_AT);
         expect((await board(ada)).countingPaused).toBe(true);
     });
+
+    it('leaderboard stays an array with countingPaused and spends no feed call or KV write', async () => {
+        const ada = await member(env, 'pause-empty@example.test', 'Empty P', '203.0.113.41');
+        env.PICKS_COUNT_PAUSED_FROM = 'off';
+        const puts = [];
+        const originalPut = env.TENNIS_CACHE.put.bind(env.TENNIS_CACHE);
+        env.TENNIS_CACHE.put = async (key, value) => {
+            puts.push(String(key));
+            return originalPut(key, value);
+        };
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+            throw new Error('feed call');
+        });
+        const res = await worker.fetch(call('/api/leaderboard', { cookie: ada }), env);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(Array.isArray(body.data)).toBe(true);
+        expect(body.data).toEqual([]);
+        expect(body.countingPaused).toBe(false);
+        expect(puts).toEqual([]);
+        expect(fetchSpy).not.toHaveBeenCalled();
+    });
 });

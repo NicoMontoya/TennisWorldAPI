@@ -79,10 +79,10 @@ D1_BACKFILL_BATCH = "40"
 PICKS_COUNT_PAUSED_FROM = "2026-01-01T00:00:00Z"
 
 # ── Scheduled cron triggers ────────────────────────────────────────────────────
-# Rankings + calendar: refresh every 6 hours (data doesn't change often)
-# Livescores: not here — live.js polls directly on the client side
+# Draws, results, rankings, and calendars: every 6 hours.
+# Live scores: every 15 minutes, and only when a playing-window slot is due.
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["0 */6 * * *", "*/15 * * * *"]
 
 # NOTE: deploys are top-level (`npx wrangler deploy`, no --env flag). The old
 # [env.production] block never applied to actual deploys (they used top-level

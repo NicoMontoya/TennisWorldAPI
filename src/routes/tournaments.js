@@ -1,12 +1,9 @@
 import { cache }                from '../cache.js';
-import { apiTennis }            from '../apiClient.js';
-import { transformTournaments, usableTournaments } from '../transforms/index.js';
-import { TTL, EVENT_TYPES }     from '../config.js';
+import { usableTournaments }    from '../transforms/index.js';
+import { EVENT_TYPES }          from '../config.js';
 import { tagAsOf } from '../asOf.js';
 import { parseTour } from '../security.js';
-import { readApiTennisList, readTournaments, rememberApiTennisList } from '../d1Store.js';
-
-const HOLD_RESOURCE = 'tournaments-hold';
+import { readApiTennisList, readTournaments } from '../d1Store.js';
 
 function parseSurface(courtName) {
     if (!courtName) return '';
@@ -91,60 +88,14 @@ async function cachedTournaments(env, tour) {
     return rows.length ? rows : null;
 }
 
-async function fillHoldActive(env, tour) {
-    try {
-        const edge = await cache.getEdge(HOLD_RESOURCE, tour);
-        if (edge?.data?.hold === 'error') return true;
-    } catch { /* fall through to the blank hold */ }
-    try {
-        const held = await cache.get(env, HOLD_RESOURCE, tour);
-        return held?.data?.hold === 'blank';
-    } catch {
-        return false;
-    }
-}
-
-async function writeFillHold(env, tour, kind) {
-    try {
-        if (kind === 'error') {
-            await cache.setEdge(TTL.tournamentsError, { hold: 'error' }, HOLD_RESOURCE, tour);
-            return;
-        }
-        await cache.set(env, TTL.tournaments, { hold: 'blank' }, HOLD_RESOURCE, tour, { skipStale: true });
-    } catch { /* stored copies still serve */ }
-}
-
-async function clearFillHold(env, tour) {
-    try { await cache.deleteEdge(HOLD_RESOURCE, tour); } catch { /* next good cache hit is enough */ }
-    try { await cache.invalidate(env, HOLD_RESOURCE, tour); } catch { /* next good cache hit is enough */ }
-}
-
 // GET /api/tournaments?tour=ATP|WTA
+// A visit reads the stored list or the stored calendar. It does not call API-Tennis.
 export async function handleTournaments(request, env) {
     const { searchParams } = new URL(request.url);
     const tour = parseTour(searchParams.get('tour'));
 
     const cached = await cachedTournaments(env, tour);
     if (cached) return cached;
-    // Unusable cache rows are ignored on later visits.
-
-    if (await fillHoldActive(env, tour)) {
-        return serveStoredTournaments(env, tour);
-    }
-
-    try {
-        const raw  = await apiTennis.tournaments(env, EVENT_TYPES[tour]);
-        const data = transformTournaments(raw);
-        if (data.length) {
-            try { await rememberApiTennisList(env, 'tournaments', tour, data); } catch { /* last-good is best-effort */ }
-            await cache.set(env, TTL.tournaments, data, 'tournaments', tour);
-            await clearFillHold(env, tour);
-            return data;
-        }
-        await writeFillHold(env, tour, 'blank');
-    } catch {
-        await writeFillHold(env, tour, 'error');
-    }
 
     return serveStoredTournaments(env, tour);
 }

@@ -138,14 +138,21 @@ export const cache = {
      * KV put failures are swallowed — callers still hold `value`.
      */
     async set(env, ttlSeconds, value, ...keyParts) {
+        const fetched = takeFetchedAtOption(keyParts);
+        keyParts = fetched.parts;
         const { parts, opts } = takeSetOptions(keyParts);
         const key      = buildKey(...parts);
         const staleKey = buildKey(...parts, 'stale');
         const cachedAt = new Date().toISOString();
         const payload  = { data: value, cachedAt, stale: false };
+        if (typeof fetched.fetchedAt === 'string' && fetched.fetchedAt) payload.fetchedAt = fetched.fetchedAt;
 
         // Layer 1: edge — already fail-soft (local dev / Cache API down)
         await edgePut(key, payload, ttlSeconds);
+
+        // Public reads may refresh the edge copy. Only scheduled or admin
+        // work writes KV.
+        if (env?.PUBLIC_READ) return;
 
         // Layer 2: KV with TTL. Fail-soft so Free-tier quota exhaustion
         // ("KV put() limit exceeded for the day.") cannot 500 the request.

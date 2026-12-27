@@ -12,6 +12,7 @@ import {
 } from '../transforms/fixturesFeed.js';
 import { dedupeFixtures, fixtureTier, orderFixturesByTier, selectTourTarget } from '../transforms/fixtureTier.js';
 import { readAsOf, tagAsOf } from '../asOf.js';
+import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
 
@@ -152,6 +153,10 @@ export async function handleFixtures(request, env) {
         // Short-TTL empty. Do not pay for another pull until it expires,
         // and do not hide D1 last-good behind that [].
         if (cached.data.length === 0) return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
+    }
+
+    if (env?.PUBLIC_READ) {
+        return deliverFixtures(env, query, await serveStoredFixtures(env, cacheKey, query));
     }
 
     try {
@@ -319,10 +324,10 @@ async function readMergedEdge(query) {
     try {
         const hit = await cache.getEdge(...overlayEdgeParts(query));
         const data = hit?.data;
-        if (Array.isArray(data)) return data;
+        if (Array.isArray(data)) return stampFetchedAt(data, hit?.fetchedAt);
         if (data && Array.isArray(data.rows)) {
             if (typeof data.asOf === 'string' && data.asOf) tagAsOf(data.rows, data.asOf);
-            return data.rows;
+            return stampFetchedAt(data.rows, data.fetchedAt || hit?.fetchedAt);
         }
     } catch { /* edge miss is not an error */ }
     return null;
@@ -338,7 +343,8 @@ async function writeMergedEdge(query, rows, asOf) {
         return;
     }
     if (!Array.isArray(value)) return;
-    const stored = asOf ? { rows: value, asOf } : value;
+    const fetchedAt = takeFetchedAt(rows);
+    const stored = { rows: value, asOf: asOf || undefined, fetchedAt: fetchedAt || undefined };
     try {
         await cache.setEdge(FIXTURE_OVERLAY_EDGE_TTL, stored, ...overlayEdgeParts(query));
     } catch { /* edge put is already fail-soft */ }
@@ -358,11 +364,13 @@ async function loadCachedOverlay(env, query, rows) {
     const tour = query.tour;
     const overlays = [];
     let statusAsOf = '';
+    const fetchedAts = [];
     const take = (envelope, list) => {
         if (!list.length) return;
         overlays.push(...list);
         const time = envelopeTime(envelope);
         if (time > statusAsOf) statusAsOf = time;
+        if (typeof envelope?.fetchedAt === 'string') fetchedAts.push(envelope.fetchedAt);
     };
 
     const boards = [
@@ -384,7 +392,7 @@ async function loadCachedOverlay(env, query, rows) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
         take(envelope, drawRows(envelope, tid));
     }
-    return { overlays, statusAsOf };
+    return { overlays, statusAsOf, fetchedAts };
 }
 
 // Cache-only board for picks. Does not read or write statusMemory: that map
@@ -404,7 +412,9 @@ export async function readFixtureBoard(env, query, rows, now = new Date()) {
 
 async function overlayFromCache(env, query, rows) {
     if (!Array.isArray(rows) || rows.length === 0) return Array.isArray(rows) ? rows : [];
-    const { overlays, statusAsOf } = await loadCachedOverlay(env, query, rows);
+    const loaded = await loadCachedOverlay(env, query, rows);
+    const { overlays, statusAsOf } = loaded;
+    overlayFromCache.fetchedAts = loaded.fetchedAts || [];
     const hadCache = overlays.length > 0;
     const prior = hadCache ? priorStatuses(query.tour, rows) : [];
     const merged = applyFixtureOverlay(rows, prior.concat(overlays), {
@@ -424,6 +434,13 @@ async function deliverFixtures(env, query, rows) {
         next = Array.isArray(rows) ? applyFixtureOverlay(rows, [], { statusAsOf: '' }) : [];
     }
     if (asOf) tagAsOf(next, asOf);
-    await writeMergedEdge(query, next, asOf);
-    return next;
+    const fetchedAts = [...(overlayFromCache.fetchedAts || [])];
+    overlayFromCache.fetchedAts = [];
+    try {
+        const cached = await cache.get(env, 'fixtures5', query.tour, query.tournamentKey || 'all', query.dateStart || '', query.dateStop || '');
+        if (cached?.fetchedAt) fetchedAts.push(cached.fetchedAt);
+    } catch { /* header stays omitted */ }
+    const stamped = stampFetchedAt(next, oldestFetchedAt(fetchedAts));
+    await writeMergedEdge(query, stamped, asOf);
+    return stamped;
 }
