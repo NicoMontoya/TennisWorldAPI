@@ -12,7 +12,10 @@
 # Initial list:
 #   0001_last_good.sql  — Phase 0 last-good store; production already serves D1 last-good copies.
 #   0002_invites.sql    — invite table; production already runs the invite-only member gate.
-# 0003_picks.sql and 0004_matchup.sql stay off this list until they are confirmed applied.
+# 0003_picks.sql, 0004_matchup.sql, and 0005_picks_lock.sql were confirmed applied.
 
 0001_last_good.sql
 0002_invites.sql
+0003_picks.sql
+0004_matchup.sql
+0005_picks_lock.sql
