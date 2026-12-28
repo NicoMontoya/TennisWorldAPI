@@ -1,0 +1,18 @@
+# Applied D1 migrations. A release refuses to deploy if migrations/ contains
+# a .sql file that is not listed here. This workflow never runs migrations.
+#
+# Add a filename only after that migration has been applied by hand.
+# Do not add a filename in the same pull request that creates the .sql file.
+#
+# Confirm remote state with a check that only reads, outside this workflow:
+#   node scripts/db/check-db.mjs
+# Add a filename only after that check says DONE for that file.
+# wrangler d1 migrations apply is not used here.
+#
+# Initial list:
+#   0001_last_good.sql  — Phase 0 last-good store; production already serves D1 last-good copies.
+#   0002_invites.sql    — invite table; production already runs the invite-only member gate.
+# 0003_picks.sql and 0004_matchup.sql stay off this list until they are confirmed applied.
+
+0001_last_good.sql
+0002_invites.sql

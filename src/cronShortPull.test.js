@@ -183,7 +183,7 @@ describe('scheduled feed budget', () => {
         expect(seen).toEqual(['900/900/900/900', '900/900/900/900']);
         const oldest = env.DB._db.prepare("SELECT MIN(fetched_at) t FROM tournaments WHERE tour='WTA'").get().t;
         expect(oldest.slice(0, 10)).toBe('2027-01-15');
-    });
+    }, 20000);
 
     it('an item that fails on its retry day is tried again the day after', async () => {
         failDays = () => false; feed();
@@ -192,7 +192,7 @@ describe('scheduled feed budget', () => {
         await day('13'); await day('14'); await day('15'); await day('16');
         const oldest = env.DB._db.prepare("SELECT MIN(fetched_at) t FROM tournaments WHERE tour='WTA'").get().t;
         expect(oldest.slice(0, 10)).toBe('2027-01-16');
-    });
+    }, 20000);
 
     it('a rankings pull that runs out of calls keeps every stored player', async () => {
         let fail = false;

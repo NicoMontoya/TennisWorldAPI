@@ -5,10 +5,11 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "vitest run && node --test scripts/db/*.test.js",
+    "test": "vitest run && node --test src/predict/model.test.js && node --test scripts/release/*.test.js && node --test scripts/db/*.test.js",
     "kv:create": "wrangler kv:namespace create TENNIS_CACHE"
   },
   "devDependencies": {
+    "ignore": "^7.0.5",
     "vitest": "^4.1.9",
     "wrangler": "^3.0.0"
   }
