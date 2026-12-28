@@ -185,7 +185,9 @@ async function importMatches(env, body) {
         const pairs = new Set(rows.map(row => `${row.playerLo}\0${row.playerHi}`));
         for (const pair of pairs) {
             const [lo, hi] = pair.split('\0');
-            try { await cache.deleteEdge(MATCHUP_CACHE_VERSION, lo, hi); } catch { /* local dev */ }
+            for (const tour of ['ATP', 'WTA']) {
+                try { await cache.deleteEdge(MATCHUP_CACHE_VERSION, tour, lo, hi); } catch { /* local dev */ }
+            }
         }
     }
     return {

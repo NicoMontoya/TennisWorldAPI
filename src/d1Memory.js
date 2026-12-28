@@ -207,9 +207,12 @@ export function createMemoryD1() {
         }
         if (sql.includes('FROM standings') && /player_key (=|IN)/.test(sql)) {
             const oneTour = sql.includes('tour = ?');
+            const tourPair = sql.includes("tour IN ('ATP', 'WTA')");
             const wanted = (oneTour ? args.slice(1) : args).map(String);
             return tables.standings
-                .filter(row => (!oneTour || row.tour === args[0]) && wanted.includes(String(row.player_key)))
+                .filter(row => (!oneTour || row.tour === args[0])
+                    && (!tourPair || row.tour === 'ATP' || row.tour === 'WTA')
+                    && wanted.includes(String(row.player_key)))
                 .map(row => ({ ...row }));
         }
         if (sql.includes('FROM call_tally')) {

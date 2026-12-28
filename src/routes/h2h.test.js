@@ -117,8 +117,8 @@ describe('H2H cache version + ordered-pair import invalidate', () => {
         calendar.mockReset();
     });
 
-    it('uses h2h-v11 so pre-import ordered-pair entries miss after deploy', () => {
-        expect(H2H_CACHE_VERSION).toBe('h2h-v11');
+    it('uses h2h-v13 so earlier head-to-head entries miss after deploy', () => {
+        expect(H2H_CACHE_VERSION).toBe('h2h-v13');
     });
 
     it('rejects import-matches without the admin secret', async () => {
@@ -159,5 +159,55 @@ describe('H2H cache version + ordered-pair import invalidate', () => {
         expect(imported).toMatchObject({ ok: true, written: 1, errors: 0 });
         expect(await cache.get(env, H2H_CACHE_VERSION, 'ATP', SINNER, ALCARAZ)).toBeNull();
         expect((await cache.get(env, H2H_CACHE_VERSION, 'ATP', ALCARAZ, SINNER)).data.h2hMatches).toHaveLength(17);
+    });
+
+    it('counts a log row and a feed row once and leaves a walkover out of the split', async () => {
+        await seedStandings(env, 'ATP', [
+            { playerKey: SINNER, name: 'Sinner', rank: 1 },
+            { playerKey: ALCARAZ, name: 'Alcaraz', rank: 2 },
+        ]);
+        await writeMatchLog(env, 'ATP', SINNER, [
+            {
+                matchKey: '2026-0410-373',
+                date: '2026-04-05',
+                tournamentName: 'Monte Carlo Masters',
+                surface: 'clay',
+                round: 'F',
+                opponentKey: ALCARAZ,
+                opponentName: 'Alcaraz',
+                won: true,
+                score: '7-6(5) 6-3',
+            },
+            {
+                matchKey: 'wo-1',
+                date: '2014-11-09',
+                tournamentName: 'Tour Finals',
+                surface: 'hard',
+                round: 'RR',
+                opponentKey: ALCARAZ,
+                opponentName: 'Alcaraz',
+                won: true,
+                score: 'W/O',
+            },
+        ]);
+        await cache.set(env, 300, [{
+            id: 991,
+            date: '2026-04-12',
+            player1Id: 47275,
+            player2Id: 68074,
+            match_winner: 47275,
+            result: '7-6 6-3',
+            tournamentId: 410,
+            roundId: 12,
+        }], 'player-past-matches-200', 'ATP', SINNER);
+        await cache.set(env, 300, {
+            410: { name: 'Monte Carlo Masters', court: { name: 'Clay' } },
+        }, 'tournament-map-v6', 'ATP');
+
+        const data = await handleH2H(h2hReq(SINNER, ALCARAZ), env);
+        expect(data.h2hMatches).toHaveLength(2);
+        expect(data.h2hMatches.filter(match => match.matchKey === '2026-0410-373')).toHaveLength(1);
+        expect(data.surfaceSplits.all).toEqual({ p1wins: 1, p2wins: 0 });
+        expect(data.h2hMatches.some(match => match.walkover === true)).toBe(true);
     });
 });

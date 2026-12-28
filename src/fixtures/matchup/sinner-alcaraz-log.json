@@ -1,0 +1,189 @@
+[
+  {
+    "matchKey": "2021-0352-273",
+    "date": "2021-11-01",
+    "tournamentName": "Paris Masters",
+    "surface": "hard",
+    "round": "Round of 32",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "7-6(1) 7-5"
+  },
+  {
+    "matchKey": "2022-540-213",
+    "date": "2022-06-27",
+    "tournamentName": "Wimbledon",
+    "surface": "grass",
+    "round": "Round of 16",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "6-1 6-4 6-7(8) 6-3"
+  },
+  {
+    "matchKey": "2022-0439-300",
+    "date": "2022-07-25",
+    "tournamentName": "Umag",
+    "surface": "clay",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "6-7(5) 6-1 6-1"
+  },
+  {
+    "matchKey": "2022-560-222",
+    "date": "2022-08-29",
+    "tournamentName": "Us Open",
+    "surface": "hard",
+    "round": "Quarterfinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "6-3 6-7(7) 6-7(0) 7-5 6-3"
+  },
+  {
+    "matchKey": "2023-0404-299",
+    "date": "2023-03-06",
+    "tournamentName": "Indian Wells Masters",
+    "surface": "hard",
+    "round": "Semifinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "7-6(4) 6-3"
+  },
+  {
+    "matchKey": "2023-0403-299",
+    "date": "2023-03-20",
+    "tournamentName": "Miami Masters",
+    "surface": "hard",
+    "round": "Semifinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "6-7(4) 6-4 6-2"
+  },
+  {
+    "matchKey": "2023-0747-299",
+    "date": "2023-09-27",
+    "tournamentName": "Beijing",
+    "surface": "hard",
+    "round": "Semifinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "7-6(4) 6-1"
+  },
+  {
+    "matchKey": "2024-0404-298",
+    "date": "2024-03-04",
+    "tournamentName": "Indian Wells Masters",
+    "surface": "hard",
+    "round": "Semifinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "1-6 6-3 6-2"
+  },
+  {
+    "matchKey": "2024-520-400",
+    "date": "2024-05-27",
+    "tournamentName": "Roland Garros",
+    "surface": "clay",
+    "round": "Semifinal",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "2-6 6-3 3-6 6-4 6-3"
+  },
+  {
+    "matchKey": "2024-0747-400",
+    "date": "2024-09-26",
+    "tournamentName": "Beijing",
+    "surface": "hard",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "6-7(6) 6-4 7-6(3)"
+  },
+  {
+    "matchKey": "2025-0416-369",
+    "date": "2025-05-07",
+    "tournamentName": "Rome Masters",
+    "surface": "clay",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "7-6(5) 6-1"
+  },
+  {
+    "matchKey": "2025-520-401",
+    "date": "2025-05-26",
+    "tournamentName": "Roland Garros",
+    "surface": "clay",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "4-6 6-7(4) 6-4 7-6(3) 7-6(2)"
+  },
+  {
+    "matchKey": "2025-540-226",
+    "date": "2025-06-30",
+    "tournamentName": "Wimbledon",
+    "surface": "grass",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "4-6 6-4 6-4 6-4"
+  },
+  {
+    "matchKey": "2025-0422-369",
+    "date": "2025-08-07",
+    "tournamentName": "Cincinnati Masters",
+    "surface": "hard",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "5-0 RET"
+  },
+  {
+    "matchKey": "2025-560-226",
+    "date": "2025-08-25",
+    "tournamentName": "Us Open",
+    "surface": "hard",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": false,
+    "score": "6-2 3-6 6-1 6-4"
+  },
+  {
+    "matchKey": "2025-0605-385",
+    "date": "2025-11-09",
+    "tournamentName": "Tour Finals",
+    "surface": "hard",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "7-6(4) 7-5"
+  },
+  {
+    "matchKey": "2026-0410-373",
+    "date": "2026-04-05",
+    "tournamentName": "Monte Carlo Masters",
+    "surface": "clay",
+    "round": "Final",
+    "opponentKey": "68074",
+    "opponentName": "Carlos Alcaraz",
+    "won": true,
+    "score": "7-6(5) 6-3"
+  }
+]
