@@ -398,6 +398,77 @@ describe('per-match schedule age', () => {
             expect(calls).not.toContain('atp/fixtures/tournament/103');
         });
 
+    it.each([1, 2, 3, 4, 5])('tours stored %i ms apart refresh interleaved by soonest match', async delta => {
+        const now = Date.parse('2027-01-17T00:30:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            // Alternate which tour was saved first.
+            const events = [
+                ['WTA', 203, -6, 3], ['ATP', 103, -6, 4],
+                ['WTA', 202, 1, 26], ['ATP', 102, 1, 27],
+                ['WTA', 201, 2, 50], ['ATP', 101, 2, 51],
+            ];
+            for (const tour of ['ATP', 'WTA']) {
+                const saved = now - 8 * HOUR + ((tour === 'ATP') === (delta % 2 === 1) ? 0 : delta);
+                vi.setSystemTime(saved);
+                const mine = events.filter(event => event[0] === tour);
+                await rememberTournaments(env, tour, mine.map(([, id, day]) => ({
+                    id, name: 'Event ' + id, date: iso(now + day * DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                })));
+                await rememberFixtures(env, tour, mine.map(([, id, , hour]) => card({
+                    matchKey: String(id * 10), tournamentKey: String(id), tournamentName: 'Event ' + id,
+                    eventType: tour + ' Singles', player1Key: String(id * 100), player2Key: String(id * 100 + 1),
+                }, now + hour * HOUR)));
+            }
+            const times = env.DB._raw.prepare('SELECT DISTINCT tour, fetched_at FROM fixtures').all();
+            expect(Math.abs(Date.parse(times[0].fetched_at) - Date.parse(times[1].fetched_at))).toBe(delta);
+
+            vi.setSystemTime(now);
+            feed(() => [otherRow]);
+            await refreshFixturesSchedule(env);
+            expect(calls).toEqual([
+                'wta/fixtures/tournament/203',
+                'atp/fixtures/tournament/103',
+                'wta/fixtures/tournament/202',
+                'atp/fixtures/tournament/102',
+            ]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('equally stored events with the same next match sort by tour and event ID', async () => {
+        const now = Date.parse('2027-01-17T00:30:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(now);
+            for (const tour of ['WTA', 'ATP']) {
+                const ids = tour === 'ATP' ? [103, 102, 101] : [101];
+                await rememberTournaments(env, tour, ids.map(id => ({
+                    id, name: 'Event ' + id, date: iso(now - 6 * DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                })));
+                await rememberFixtures(env, tour, ids.map(id => card({
+                    matchKey: String(id * 10), tournamentKey: String(id), tournamentName: 'Event ' + id,
+                    eventType: tour + ' Singles', player1Key: String(id * 100), player2Key: String(id * 100 + 1),
+                }, now + 3 * HOUR)));
+            }
+            for (const tours of [['WTA', 'ATP'], ['ATP', 'WTA']]) {
+                env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE tour = 'ATP'").run(iso(now - 8 * HOUR + 5));
+                env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE tour = 'WTA'").run(iso(now - 8 * HOUR));
+                feed(() => [otherRow]);
+                await refreshFixturesSchedule(env, tours, new Date(now));
+                expect(calls).toEqual([
+                    'atp/fixtures/tournament/101',
+                    'atp/fixtures/tournament/102',
+                    'atp/fixtures/tournament/103',
+                    'wta/fixtures/tournament/101',
+                ]);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     // Nine tour events, all starting tomorrow.
     const NINE = [['ATP', 501], ['ATP', 502], ['ATP', 503], ['ATP', 504], ['ATP', 505], ['WTA', 601], ['WTA', 602], ['WTA', 603], ['WTA', 604]];
     async function listTomorrow(events) {

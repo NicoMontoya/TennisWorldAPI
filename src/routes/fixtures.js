@@ -489,12 +489,18 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
     const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
         : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
     const startOf = event => (Number.isFinite(event.startMs) ? event.startMs : Number.MAX_SAFE_INTEGER);
-    const storedAge = event => (Number.isFinite(event.storedAt) ? event.storedAt : -Infinity);
+    // Tours saved by the same run can be a few milliseconds apart; treat them as the same age.
+    const storedAge = event => (Number.isFinite(event.storedAt) ? Math.floor(event.storedAt / 3_600_000) : -Infinity);
+    const tieBreak = (x, y) => {
+        const a = String(x), b = String(y);
+        return a < b ? -1 : a > b ? 1 : 0;
+    };
     const events = tours.flatMap(tour => found[tour].events);
     const unstored = events.filter(event => !Number.isFinite(event.nextMs))
         .sort((x, y) => startOf(x) - startOf(y) || String(x.id).localeCompare(String(y.id)));
     const stored = events.filter(event => Number.isFinite(event.nextMs))
-        .sort((x, y) => storedAge(x) - storedAge(y) || order(x) - order(y));
+        .sort((x, y) => storedAge(x) - storedAge(y) || order(x) - order(y)
+            || tieBreak(x.tour, y.tour) || tieBreak(x.id, y.id));
     // Reserve half the slots for events with no stored upcoming match (3 busy,
     // 2 otherwise), in start order. Take more only when needed so that none of
     // them waits beyond the next run. Then refresh the oldest stored schedules.
