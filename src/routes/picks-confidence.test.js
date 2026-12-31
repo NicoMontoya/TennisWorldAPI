@@ -189,6 +189,20 @@ describe('pick confidence', () => {
         expect((await mine())[0]).toMatchObject({ pickedPlayerKey: '10', confidence: 65 });
     });
 
+    it('clears omitted confidence when the opponent changes, even for the same player', async () => {
+        expect((await post({ confidence: 85 }))[0]).toBe(200);
+        expect(stored()[0]).toMatchObject({ pick_player_lo: '10', pick_player_hi: '11', confidence: 85 });
+        await rememberFixtures(env, 'ATP', [fixture({ player2Key: '12', player2Name: 'Zverev' })]);
+        const [status] = await post();
+        expect(status).toBe(200);
+        expect(stored()[0]).toMatchObject({ picked_player_key: '10', pick_player_lo: '10', pick_player_hi: '12', confidence: null });
+        expect((await mine())[0].confidence).toBeNull();
+
+        expect((await post({ confidence: 60 }))[0]).toBe(200);
+        expect((await post())[0]).toBe(200);
+        expect((await mine())[0].confidence).toBe(60);
+    });
+
     it.each(['99', 'Alcaraz', '', null, 10])('refuses a side that is not one of the match players: %j', async (playerKey) => {
         expect((await post({ confidence: 60 }))[0]).toBe(200);
         const before = stored();
