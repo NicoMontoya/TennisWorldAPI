@@ -55,7 +55,10 @@ function finalHasWinner(payload) {
 
 async function eventInPlay(env, tour, item, now) {
     const { eventCoversDay } = await import('./eventLength.js');
-    if (!eventCoversDay(item, now)) return false;
+    // An event starting within the next 24 h counts as in play, so the busy-week
+    // split (schedule 24, live 7) starts the day before a busy week.
+    const tomorrow = new Date(now.getTime() + 86_400_000);
+    if (!eventCoversDay(item, now) && !eventCoversDay(item, tomorrow)) return false;
     const id = item?.id ?? item?.tournamentKey;
     try {
         const { readDraw } = await import('./d1Store.js');
