@@ -14,7 +14,7 @@ import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, sel
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
-import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { readFixtures, readTournaments, rememberFixtures, readFixtureFetchAttempts, rememberFixtureFetchAttempts } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
@@ -473,6 +473,19 @@ async function eventsToRefresh(env, tour, now) {
         if (Number.isFinite(seen)) event.storedAt = Math.min(event.storedAt ?? Infinity, seen);
         events.set(id, event);
     }
+    let attempts = new Map();
+    try { attempts = await readFixtureFetchAttempts(env, tour); } catch { /* no recorded attempts */ }
+    for (const event of events.values()) {
+        const attempt = attempts.get(String(event.id));
+        if (!attempt) continue;
+        event.fetched = true;
+        if (!Number.isFinite(event.nextMs) || !Number.isFinite(event.storedAt)) {
+            event.storedAt = attempt.at;
+        } else if (attempt.empty && attempt.at > event.storedAt) {
+            // The last fetch returned nothing: retry by that fetch time.
+            event.storedAt = attempt.at;
+        }
+    }
     return { events: [...events.values()], hasCalendar: items.length > 0 };
 }
 
@@ -496,9 +509,10 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         return a < b ? -1 : a > b ? 1 : 0;
     };
     const events = tours.flatMap(tour => found[tour].events);
-    const unstored = events.filter(event => !Number.isFinite(event.nextMs))
+    const neverFetched = event => !Number.isFinite(event.nextMs) && !event.fetched;
+    const unstored = events.filter(neverFetched)
         .sort((x, y) => startOf(x) - startOf(y) || String(x.id).localeCompare(String(y.id)));
-    const stored = events.filter(event => Number.isFinite(event.nextMs))
+    const stored = events.filter(event => !neverFetched(event))
         .sort((x, y) => storedAge(x) - storedAge(y) || order(x) - order(y)
             || tieBreak(x.tour, y.tour) || tieBreak(x.id, y.id));
     // Reserve half the slots for events with no stored upcoming match (3 busy,
@@ -517,6 +531,7 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
     const results = [];
     const rows = Object.fromEntries(tours.map(tour => [tour, []]));
     const general = new Set();
+    const attempts = Object.fromEntries(tours.map(tour => [tour, []]));
     for (const job of jobs) {
         const label = `fixtures:${job.tour}:${job.general ? 'page' : job.id}`;
         try {
@@ -527,6 +542,7 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
                 });
             const good = orderFixturesByTier(part).filter(row => row?.matchKey);
             if (job.general) general.add(job.tour);
+            else attempts[job.tour].push({ id: job.id, empty: good.length === 0 });
             rows[job.tour].push(...good);
             results.push(`${label}:ok:${good.length}`);
         } catch (e) {
@@ -534,6 +550,10 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         }
     }
     for (const tour of tours) {
+        // Record attempts before storing fixtures, including successful empty responses.
+        try {
+            await rememberFixtureFetchAttempts(env, tour, attempts[tour], new Date(nowMs).toISOString());
+        } catch { /* best-effort, like the fixtures themselves */ }
         const fresh = orderFixturesByTier(dedupeFixtures(rows[tour]));
         if (!fresh.length) continue;
         try { await rememberFixtures(env, tour, fresh); } catch { /* last-good is best-effort */ }

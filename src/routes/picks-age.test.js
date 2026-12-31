@@ -530,6 +530,74 @@ describe('per-match schedule age', () => {
         }
     });
 
+    it('an empty event leaves the reserved slots and rejoins the oldest-first rotation', async () => {
+        const begin = Date.parse('2027-01-17T00:00:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const setHour = h => vi.setSystemTime(begin + h * HOUR);
+            setHour(0);
+            const list = async events => {
+                for (const tour of ['ATP', 'WTA']) {
+                    const mine = events.filter(event => event[0] === tour);
+                    if (mine.length) await rememberTournaments(env, tour, mine.map(([, id]) => ({
+                        id, name: 'Event '+id+' 250',
+                        // Empty and new events start first, so they would win reserved slots.
+                        date: iso(begin + DAY - (id === 501 || id === 701 ? 2 * HOUR : 0)),
+                        rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                    })));
+                }
+            };
+            await list(NINE);
+            feed(path => {
+                const match = path.match(/tournament\/(\d+)/);
+                if (!match || match[1] === '501') return [];
+                const id = Number(match[1]);
+                return [{
+                    id: id * 10, date: iso(begin + 3 * DAY - 2 * HOUR), roundId: 4,
+                    tournament: { id, name: 'Event '+id+' 250', rankId: 2 },
+                    player1: { id: id * 100, name: 'P' }, player2: { id: id * 100 + 1, name: 'Q' },
+                }];
+            });
+            const run = async h => {
+                setHour(h);
+                calls = [];
+                await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date(Date.now()));
+                expect(calls.length).toBeLessThanOrEqual(6);
+                return calls.map(c => Number(c.split('/').pop()));
+            };
+
+            const first = await run(0);
+            expect(first[0]).toBe(501);
+            expect(env.DB._raw.prepare("SELECT count(*) AS n FROM fixtures WHERE tournament_key = '501'").get().n).toBe(0);
+
+            // The stored events are now older than the empty event's last attempt.
+            env.DB._raw.prepare('UPDATE fixtures SET fetched_at = ?').run(iso(begin - HOUR));
+            const second = await run(6);
+            // Three genuinely new events take the reserved slots; older stored
+            // events fill the rest.
+            expect(second.slice(0, 3).sort()).toEqual(NINE.map(([, id]) => id).filter(id => !first.includes(id)).sort());
+            expect(second).not.toContain(501);
+
+            // A genuinely new event still gets a reserved slot.
+            await list([['ATP', 701]]);
+            const third = await run(12);
+            expect(third[0]).toBe(701);
+            // The empty event is the oldest attempted event, so it is retried.
+            expect(third).toContain(501);
+            expect(third.indexOf(501)).toBeGreaterThan(0);
+
+            const attempts = [];
+            for (const h of [12, 18, 24, 30, 36]) {
+                const fetched = h === 12 ? third : await run(h);
+                if (fetched.includes(501)) attempts.push(h);
+            }
+            expect(attempts.length).toBeGreaterThanOrEqual(2);
+            expect(attempts.length).toBeLessThan(5);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('the day before 4 events start, the schedule refresh stays at 4 calls a run', async () => {
         await listTomorrow(NINE.slice(0, 4));
         feed(() => [otherRow]);

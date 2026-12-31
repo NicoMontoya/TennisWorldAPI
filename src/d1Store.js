@@ -351,6 +351,38 @@ export async function readStandings(env, tour) {
     return { rows, asOf: maxFetched(results), hadRows: true };
 }
 
+const FIXTURE_FETCH_RESOURCE = 'fixture_refresh_attempt';
+
+// One row per tour and event in the existing keyed list table.
+export async function readFixtureFetchAttempts(env, tour) {
+    const results = await selectAll(
+        env,
+        'SELECT natural_key, payload, fetched_at FROM api_tennis_lists WHERE resource = ? AND tour = ?',
+        FIXTURE_FETCH_RESOURCE,
+        tour,
+    );
+    const attempts = new Map();
+    for (const row of results || []) {
+        const at = Date.parse(row.fetched_at || '');
+        if (Number.isFinite(at)) {
+            attempts.set(String(row.natural_key), { at, empty: parsePayload(row.payload)?.empty === true });
+        }
+    }
+    return attempts;
+}
+
+export async function rememberFixtureFetchAttempts(env, tour, attempts, fetchedAt) {
+    if (!attempts.length) return { written: 0 };
+    const rows = attempts.map(attempt => ({
+        resource: FIXTURE_FETCH_RESOURCE,
+        tour,
+        natural_key: String(attempt.id),
+        payload: JSON.stringify({ empty: Boolean(attempt.empty) }),
+        fetched_at: fetchedAt,
+    }));
+    return writeRows(env, 'api_tennis_lists', rows, { replace: false, tour, fetchedAt });
+}
+
 export async function rememberApiTennisList(env, resource, tour, rows) {
     const fetchedAt = new Date().toISOString();
     const stored = [];
