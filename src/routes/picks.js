@@ -11,6 +11,7 @@ import { readFixtures, readStandings } from '../d1Store.js';
 import { readFixtureBoard } from './fixtures.js';
 import { fixtureTier } from '../transforms/fixtureTier.js';
 import { assertMember } from './auth.js';
+import { positionState, positionTimes, positionSummary } from '../picksPositions.js';
 import { rateLimit } from '../security.js';
 import { picksNow } from '../picksClock.js';
 import { decideGrade, publicVoidReason } from '../picksGrade.js';
@@ -633,9 +634,12 @@ export async function handlePicksMine(request, env) {
             if (pick.result === 'correct' || pick.result === 'wrong') {
                 view.counts = !pause.countingPaused && pickCounts(pick);
             }
+            Object.assign(view, positionState(pick, lock, match,
+                match ? gradeRow(match, board.overlays) : null, view.counts === true, nowMs),
+                positionTimes(pick, lock, match, nowMs));
             return view;
         });
-    return { picks: views };
+    return { picks: views, summary: positionSummary(views) };
 }
 
 export async function handleLeaderboard(request, env) {
