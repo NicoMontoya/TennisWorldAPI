@@ -273,6 +273,35 @@ export async function readDraw(env, tour, tournamentKey) {
     return { payload, asOf: results[0].fetched_at || maxFetched(results) };
 }
 
+export const DRAW_BATCH_KEY_CAP = 16;
+
+// One indexed read for the tour-wide livescore overlay. Keys are bound
+// parameters. The caller supplies at most DRAW_BATCH_KEY_CAP numeric ids.
+export async function readDraws(env, tour, tournamentKeys) {
+    const keys = [...new Set((tournamentKeys || []).map(value => String(value || '')).filter(key => /^\d{1,20}$/.test(key)))]
+        .sort()
+        .slice(0, DRAW_BATCH_KEY_CAP);
+    if (!keys.length) return [];
+    const placeholders = keys.map(() => '?').join(', ');
+    const results = await selectAll(
+        env,
+        `SELECT tournament_key, payload, fetched_at FROM draws WHERE tour = ? AND tournament_key IN (${placeholders}) ORDER BY tournament_key`,
+        tour,
+        ...keys,
+    );
+    const out = [];
+    for (const row of results || []) {
+        const payload = parsePayload(row.payload);
+        if (!payload || typeof payload !== 'object') continue;
+        out.push({
+            tournamentKey: String(row.tournament_key || ''),
+            payload,
+            asOf: row.fetched_at || '',
+        });
+    }
+    return out;
+}
+
 export async function rememberFixtures(env, tour, fixtures) {
     const fetchedAt = new Date().toISOString();
     const existing = new Map();

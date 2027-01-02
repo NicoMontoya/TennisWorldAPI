@@ -288,6 +288,13 @@ export function createMemoryD1() {
             }
             return rows.map(row => ({ ...row }));
         }
+        if (sql.startsWith('SELECT') && sql.includes('FROM draws WHERE tour = ?') && sql.includes('tournament_key IN')) {
+            const keys = new Set(args.slice(1).map(String));
+            return tables.draws
+                .filter(row => row.tour === args[0] && keys.has(String(row.tournament_key)))
+                .sort((a, b) => String(a.tournament_key).localeCompare(String(b.tournament_key)))
+                .map(row => ({ ...row }));
+        }
         const sel = sql.match(/^SELECT (.+) FROM (\w+) WHERE tour = \?( AND tournament_key = \?)?/i);
         if (!sel) throw new Error(`unsupported select: ${sql}`);
         const table = sel[2];

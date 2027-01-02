@@ -368,7 +368,7 @@ describe('early-start United Cup results', () => {
             headers: { 'CF-Connecting-IP': '203.0.113.54' },
         }), env, { waitUntil() {} });
         expect(warmRes.status).toBe(200);
-        expect(warm()).toBe(3);
+        expect(warm()).toBe(2);
     });
 
     it('pins the calendar fixture read to the shown date range', async () => {
@@ -390,6 +390,17 @@ describe('early-start United Cup results', () => {
         expect(fixtureReads).toBe(2);
         expect(fixtureSql).toMatch(/MIN\(match_date\)/);
         expect(fixtureSql).toMatch(/tournament_key IN/);
+        let d1Reads = 0;
+        const prepareAll = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            if (/^\s*SELECT/i.test(String(sql))) d1Reads += 1;
+            return prepareAll(sql);
+        };
+        const again = await worker.fetch(new Request('https://example.test/api/calendar?tour=ATP&dateStart=2026-12-28&dateStop=2027-01-03', {
+            headers: { 'CF-Connecting-IP': '203.0.113.55' },
+        }), env, { waitUntil() {} });
+        expect(again.status).toBe(200);
+        expect(d1Reads).toBe(3);
     });
 
     it('bounded reads and calendar', async () => {
@@ -464,7 +475,7 @@ describe('early-start United Cup results', () => {
         expect(keyedRow?.status).toBe('Finished');
         expect(String(keyedRow?.winner)).toBe('22');
         process.stderr.write(`COLD_WTA_D1 first=${coldFirst} repeat=0\n`);
-        expect(coldFirst).toBe(4);
+        expect(coldFirst).toBe(2);
         expect(tournamentResults).not.toHaveBeenCalled();
         expect(env.TENNIS_CACHE._puts).toEqual([]);
     });

@@ -268,7 +268,7 @@ function livescoreRows(envelope) {
     return data.filter(row => row && typeof row === 'object');
 }
 
-function cacheRowFinal(row) {
+export function cacheRowFinal(row) {
     const status = String(row?.status || '');
     return status === 'Finished' || status === 'Retired' || status === 'Walkover' || status === 'Cancelled';
 }
@@ -288,7 +288,7 @@ function cacheRowOpen(row) {
     return status === 'Not Started' || status === 'Live' || status === 'Delayed';
 }
 
-function d1MayReplace(cached, d1Row, d1At) {
+export function d1MayReplace(cached, d1Row, d1At) {
     if (!cached) return true;
     if (cached.final || !cacheRowOpen(cached.row)) return false;
     if (!d1RowFinal(d1Row)) return false;
