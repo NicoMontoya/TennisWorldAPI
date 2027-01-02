@@ -468,6 +468,9 @@ async function eventsToRefresh(env, tour, now) {
         if (at < nowMs || at > nowMs + (REFRESH_AHEAD_DAYS + 1) * 86_400_000) continue;
         const event = events.get(id) || { id, name: row.tournamentName || '', tour, startMs: at, nextMs: Infinity };
         event.nextMs = Math.min(event.nextMs, at);
+        // Oldest stored upcoming row of this event: its schedule age.
+        const seen = Date.parse(saved.fetchedAtByKey?.get(String(row.matchKey)) || '');
+        if (Number.isFinite(seen)) event.storedAt = Math.min(event.storedAt ?? Infinity, seen);
         events.set(id, event);
     }
     return { events: [...events.values()], hasCalendar: items.length > 0 };
@@ -477,13 +480,34 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
     const found = {};
     for (const tour of tours) found[tour] = await eventsToRefresh(env, tour, now);
     const nowMs = now.getTime();
-    const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
-        : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
-    const live = tours.flatMap(tour => found[tour].events).sort((a, b) => order(a) - order(b));
     const blind = tours.filter(tour => !found[tour].hasCalendar && !found[tour].events.length);
-    const running = live.filter(event => event.startMs <= nowMs
+    // Events starting within the next 24 h count as active, so the day before a busy
+    // week the refresh already gets 6 calls a run. It drops back to 4 on its own.
+    const running = tours.flatMap(tour => found[tour].events).filter(event => event.startMs <= nowMs + 86_400_000
         && (Number.isFinite(event.nextMs) || nowMs - event.startMs < 7 * 86_400_000));
     const max = running.length + blind.length > REFRESH_CALLS ? REFRESH_CALLS_BUSY : REFRESH_CALLS;
+    const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
+        : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
+    const startOf = event => (Number.isFinite(event.startMs) ? event.startMs : Number.MAX_SAFE_INTEGER);
+    // Tours saved by the same run can be a few milliseconds apart; treat them as the same age.
+    const storedAge = event => (Number.isFinite(event.storedAt) ? Math.floor(event.storedAt / 3_600_000) : -Infinity);
+    const tieBreak = (x, y) => {
+        const a = String(x), b = String(y);
+        return a < b ? -1 : a > b ? 1 : 0;
+    };
+    const events = tours.flatMap(tour => found[tour].events);
+    const unstored = events.filter(event => !Number.isFinite(event.nextMs))
+        .sort((x, y) => startOf(x) - startOf(y) || String(x.id).localeCompare(String(y.id)));
+    const stored = events.filter(event => Number.isFinite(event.nextMs))
+        .sort((x, y) => storedAge(x) - storedAge(y) || order(x) - order(y)
+            || tieBreak(x.tour, y.tour) || tieBreak(x.id, y.id));
+    // Reserve half the slots for events with no stored upcoming match (3 busy,
+    // 2 otherwise), in start order. Take more only when needed so that none of
+    // them waits beyond the next run. Then refresh the oldest stored schedules.
+    const available = Math.max(0, max - blind.length);
+    const share = Math.ceil(available / 2);
+    const reserve = Math.min(available, unstored.length, Math.max(share, unstored.length - share));
+    const live = [...unstored.slice(0, reserve), ...stored, ...unstored.slice(reserve)];
     const jobs = [
         ...blind.map(tour => ({ tour, general: true })),
         ...live,

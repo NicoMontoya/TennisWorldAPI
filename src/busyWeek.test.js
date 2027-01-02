@@ -202,3 +202,23 @@ describe('busy week feed limits', () => {
         expect(await tourEventsInPlay(env, new Date('2027-01-17T12:00:00.000Z'))).toBe(2);
     });
 });
+
+describe('busy week starts the day before', () => {
+    it('events starting within the next 24 h count toward the busy split', async () => {
+        const env = mockEnv();
+        const now = new Date('2026-01-18T12:00:00.000Z');
+        await rememberTournaments(env, 'ATP', [1, 2, 3].map(id => event(id, '2026-01-19T00:00:00.000Z')), { replace: true });
+        await rememberTournaments(env, 'WTA', [11, 12].map(id => event(id, '2026-01-19T00:00:00.000Z')), { replace: true });
+        expect(await tourEventsInPlay(env, now)).toBe(5);
+        expect(await activeGroupCap(env, GROUP_LIVE, now)).toBe(7);
+        expect(await activeGroupCap(env, GROUP_SCHEDULE, now)).toBe(BUSY_LIMITS.matchSchedule);
+    });
+    it('events starting more than 24 h ahead do not count', async () => {
+        const env = mockEnv();
+        const now = new Date('2026-01-17T12:00:00.000Z');
+        await rememberTournaments(env, 'ATP', [1, 2, 3].map(id => event(id, '2026-01-19T00:00:00.000Z')), { replace: true });
+        await rememberTournaments(env, 'WTA', [11, 12].map(id => event(id, '2026-01-19T00:00:00.000Z')), { replace: true });
+        expect(await tourEventsInPlay(env, now)).toBe(0);
+        expect(await activeGroupCap(env, GROUP_LIVE, now)).toBe(13);
+    });
+});

@@ -397,4 +397,143 @@ describe('per-match schedule age', () => {
             expect(calls).toContain('atp/fixtures/tournament/101');
             expect(calls).not.toContain('atp/fixtures/tournament/103');
         });
+
+    it.each([1, 2, 3, 4, 5])('tours stored %i ms apart refresh interleaved by soonest match', async delta => {
+        const now = Date.parse('2027-01-17T00:30:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            // Alternate which tour was saved first.
+            const events = [
+                ['WTA', 203, -6, 3], ['ATP', 103, -6, 4],
+                ['WTA', 202, 1, 26], ['ATP', 102, 1, 27],
+                ['WTA', 201, 2, 50], ['ATP', 101, 2, 51],
+            ];
+            for (const tour of ['ATP', 'WTA']) {
+                const saved = now - 8 * HOUR + ((tour === 'ATP') === (delta % 2 === 1) ? 0 : delta);
+                vi.setSystemTime(saved);
+                const mine = events.filter(event => event[0] === tour);
+                await rememberTournaments(env, tour, mine.map(([, id, day]) => ({
+                    id, name: 'Event ' + id, date: iso(now + day * DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                })));
+                await rememberFixtures(env, tour, mine.map(([, id, , hour]) => card({
+                    matchKey: String(id * 10), tournamentKey: String(id), tournamentName: 'Event ' + id,
+                    eventType: tour + ' Singles', player1Key: String(id * 100), player2Key: String(id * 100 + 1),
+                }, now + hour * HOUR)));
+            }
+            const times = env.DB._raw.prepare('SELECT DISTINCT tour, fetched_at FROM fixtures').all();
+            expect(Math.abs(Date.parse(times[0].fetched_at) - Date.parse(times[1].fetched_at))).toBe(delta);
+
+            vi.setSystemTime(now);
+            feed(() => [otherRow]);
+            await refreshFixturesSchedule(env);
+            expect(calls).toEqual([
+                'wta/fixtures/tournament/203',
+                'atp/fixtures/tournament/103',
+                'wta/fixtures/tournament/202',
+                'atp/fixtures/tournament/102',
+            ]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('equally stored events with the same next match sort by tour and event ID', async () => {
+        const now = Date.parse('2027-01-17T00:30:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(now);
+            for (const tour of ['WTA', 'ATP']) {
+                const ids = tour === 'ATP' ? [103, 102, 101] : [101];
+                await rememberTournaments(env, tour, ids.map(id => ({
+                    id, name: 'Event ' + id, date: iso(now - 6 * DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                })));
+                await rememberFixtures(env, tour, ids.map(id => card({
+                    matchKey: String(id * 10), tournamentKey: String(id), tournamentName: 'Event ' + id,
+                    eventType: tour + ' Singles', player1Key: String(id * 100), player2Key: String(id * 100 + 1),
+                }, now + 3 * HOUR)));
+            }
+            for (const tours of [['WTA', 'ATP'], ['ATP', 'WTA']]) {
+                env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE tour = 'ATP'").run(iso(now - 8 * HOUR + 5));
+                env.DB._raw.prepare("UPDATE fixtures SET fetched_at = ? WHERE tour = 'WTA'").run(iso(now - 8 * HOUR));
+                feed(() => [otherRow]);
+                await refreshFixturesSchedule(env, tours, new Date(now));
+                expect(calls).toEqual([
+                    'atp/fixtures/tournament/101',
+                    'atp/fixtures/tournament/102',
+                    'atp/fixtures/tournament/103',
+                    'wta/fixtures/tournament/101',
+                ]);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    // Nine tour events, all starting tomorrow.
+    const NINE = [['ATP', 501], ['ATP', 502], ['ATP', 503], ['ATP', 504], ['ATP', 505], ['WTA', 601], ['WTA', 602], ['WTA', 603], ['WTA', 604]];
+    async function listTomorrow(events) {
+        const now = Date.now();
+        for (const tour of ['ATP', 'WTA']) {
+            const mine = events.filter(event => event[0] === tour);
+            if (mine.length) await rememberTournaments(env, tour, mine.map(([, id]) => ({
+                id, name: `Event ${id} 250`, date: iso(now + DAY), rank: { id: 2, name: 'Main tour' }, rankId: 2,
+            })));
+        }
+    }
+    it('the day before 9 events start, the schedule refresh gets 6 calls a run', async () => {
+        await listTomorrow(NINE);
+        feed(() => [otherRow]);
+        await refreshFixturesSchedule(env);
+        expect(calls.filter(call => call.includes('/tournament/')).length).toBe(6);
+    });
+    it('cold start: 9 events with nothing stored all get data within 2 runs', async () => {
+        let now = Date.parse('2027-01-17T00:00:00.000Z');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            vi.setSystemTime(now);
+            for (const tour of ['ATP', 'WTA']) {
+                const mine = NINE.filter(event => event[0] === tour);
+                await rememberTournaments(env, tour, mine.slice().reverse().map(([, id]) => ({
+                    id, name: `Event ${id} 250`,
+                    date: iso(now + DAY + (id === 604 ? -2 * HOUR : 0)),
+                    rank: { id: 2, name: 'Main tour' }, rankId: 2,
+                })));
+            }
+            expect(env.DB._raw.prepare('SELECT count(*) AS n FROM fixtures').get().n).toBe(0);
+            feed(path => {
+                const match = path.match(/tournament\/(\d+)/);
+                if (!match) return [];
+                const id = Number(match[1]);
+                return [{
+                    id: id * 10, date: iso(Date.parse('2027-01-18T12:00:00.000Z')), roundId: 4,
+                    tournament: { id, name: `Event ${id} 250`, rankId: 2 },
+                    player1: { id: id * 100, name: 'P' }, player2: { id: id * 100 + 1, name: 'Q' },
+                }];
+            });
+            const storedEvents = () => env.DB._raw.prepare('SELECT DISTINCT tournament_key FROM fixtures ORDER BY tournament_key')
+                .all().map(row => String(row.tournament_key));
+
+            await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date(now));
+            expect(calls).toHaveLength(6);
+            // The earliest-starting event goes first.
+            expect(calls[0]).toBe('wta/fixtures/tournament/604');
+            expect(storedEvents()).toHaveLength(6);
+
+            now += 6 * HOUR;
+            vi.setSystemTime(now);
+            calls = [];
+            await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date(now));
+            expect(calls).toHaveLength(6);
+            expect(storedEvents()).toEqual(NINE.map(([, id]) => String(id)).sort());
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('the day before 4 events start, the schedule refresh stays at 4 calls a run', async () => {
+        await listTomorrow(NINE.slice(0, 4));
+        feed(() => [otherRow]);
+        await refreshFixturesSchedule(env);
+        expect(calls.filter(call => call.includes('/tournament/')).length).toBeLessThanOrEqual(4);
+    });
 });
