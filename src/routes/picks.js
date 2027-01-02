@@ -11,10 +11,11 @@ import { readFixtures, readStandings } from '../d1Store.js';
 import { readFixtureBoard } from './fixtures.js';
 import { fixtureTier } from '../transforms/fixtureTier.js';
 import { assertMember } from './auth.js';
+import { positionState, positionTimes, positionSummary } from '../picksPositions.js';
 import { rateLimit } from '../security.js';
 import { picksNow } from '../picksClock.js';
 import { decideGrade, publicVoidReason } from '../picksGrade.js';
-import { listPicks, lockPick, readPick, saveGrade, upsertPick } from '../picksStore.js';
+import { listPicks, lockPick, readPick, saveGrade, upsertPick, validConfidence } from '../picksStore.js';
 import {
     observeBoard, lockDueRows, freezeLockPairs, recordPlayedPairs, readLockRows, readLockRowsForMatch,
     lockRowForPick, lockKeysFrom, rowLocked, plannedLock, unorderedPair, matchId, pickCounts,
@@ -329,6 +330,7 @@ function mineView(pick, match) {
         player2Name: match?.player2Name || '',
         updatedAt: Number(pick.updated_at),
         lockedAt: pick.locked_at == null ? null : Number(pick.locked_at),
+        confidence: pick.confidence == null ? null : Number(pick.confidence),
     };
 }
 
@@ -520,6 +522,10 @@ export async function handlePicksSave(request, env) {
     if (!KEY_RE.test(matchKey) || !KEY_RE.test(playerKey)) {
         throw httpError('matchKey and playerKey are required', 400);
     }
+    const hasConfidence = Object.prototype.hasOwnProperty.call(body, 'confidence');
+    if (hasConfidence && body.confidence !== null && !validConfidence(body.confidence)) {
+        throw httpError('confidence must be an integer from 50 to 99 or null.', 400, 'bad_confidence');
+    }
     await rateLimit(env, request, 'picks', {
         max: PICKS_PER_MINUTE,
         windowSec: 60,
@@ -586,6 +592,7 @@ export async function handlePicksSave(request, env) {
         tour,
         pairLo,
         pairHi,
+        ...(hasConfidence ? { confidence: body.confidence } : {}),
     }, nowMs);
     const saved = await readPick(env, user.email, matchKey);
     if (!saved) throw httpError("Couldn't save this pick.", 500);
@@ -611,6 +618,7 @@ export async function handlePicksSave(request, env) {
         result: saved.result || 'pending',
         voidReason: null,
         locksAtUtc: new Date(decision.lockAt).toISOString(),
+        confidence: saved.confidence == null ? null : Number(saved.confidence),
     };
 }
 
@@ -633,9 +641,12 @@ export async function handlePicksMine(request, env) {
             if (pick.result === 'correct' || pick.result === 'wrong') {
                 view.counts = !pause.countingPaused && pickCounts(pick);
             }
+            Object.assign(view, positionState(pick, lock, match,
+                match ? gradeRow(match, board.overlays) : null, view.counts === true, nowMs),
+                positionTimes(pick, lock, match, nowMs));
             return view;
         });
-    return { picks: views };
+    return { picks: views, summary: positionSummary(views) };
 }
 
 export async function handleLeaderboard(request, env) {

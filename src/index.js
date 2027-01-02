@@ -553,7 +553,7 @@ function errorResponse(err, request, env, pathname) {
         body.heading = 'Which matchup?';
         body.tours = err.tours;
     }
-    const allowed = { locked: 409, other_tour: 409, schedule_old: 503, tour_required: 400 };
+    const allowed = { bad_confidence: 400, locked: 409, other_tour: 409, schedule_old: 503, tour_required: 400 };
     if (err?.code && allowed[err.code] === status) body.code = err.code;
     return jsonResponse(body, status, env, request, extra);
 }
