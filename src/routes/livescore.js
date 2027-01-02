@@ -4,7 +4,7 @@ import { TTL }      from '../config.js';
 import { getCalendarYear, calendarYearsAround } from '../calendarYear.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, stampFetchedAt } from '../fetchedAt.js';
 import { parseTour, parseTourForId, parseTournamentKey, rateLimit } from '../security.js';
-import { readDraw, readFixtures } from '../d1Store.js';
+import { readDraw, readFixtures, readTournaments } from '../d1Store.js';
 import { applyFixtureOverlay } from '../transforms/fixturesFeed.js';
 import {
     ROUND_NAME,
@@ -187,9 +187,36 @@ export function recallLivescoreFetchedAt(tour, tournamentKey) {
     return recallFetchedAt(['livescore3', normalizedTour, tk]);
 }
 
+const mergedMemo = new Map();
+
 export function resetLivescoreFetchMemoryForTests() {
     lastFetchAt.clear();
     lastBoard.clear();
+    mergedMemo.clear();
+}
+
+function utcDayOffset(now, days) {
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + days))
+        .toISOString()
+        .slice(0, 10);
+}
+
+function recallMerged(cacheKey, fetchedAt) {
+    const hit = mergedMemo.get(fetchMemoryKey(cacheKey));
+    if (!hit || Date.now() > hit.until) {
+        mergedMemo.delete(fetchMemoryKey(cacheKey));
+        return null;
+    }
+    if ((hit.fetchedAt || null) !== (fetchedAt || null)) return null;
+    return hit;
+}
+
+function rememberMerged(cacheKey, data, fetchedAt) {
+    mergedMemo.set(fetchMemoryKey(cacheKey), {
+        data,
+        fetchedAt,
+        until: Date.now() + livescoreTtlFor(data) * 1000,
+    });
 }
 
 export async function handleLivescore(request, env) {
@@ -217,10 +244,14 @@ export async function handleLivescore(request, env) {
         // This isolate can still answer after the short edge TTL, without a
         // KV write. The list is the one stored with that fetch time.
         rememberBoard(cacheKey, cached.data, at);
-        const merged = env?.PUBLIC_READ
-            ? await overlayStoredResults(env, tour, tournamentKey, cached.data)
-            : cached.data;
-        return stampFetchedAt(merged, at);
+        if (env?.PUBLIC_READ) {
+            const memo = recallMerged(cacheKey, at);
+            if (memo) return stampFetchedAt(memo.data, memo.fetchedAt || at);
+            const merged = await overlayStoredResults(env, tour, tournamentKey, cached.data);
+            rememberMerged(cacheKey, merged, at);
+            return stampFetchedAt(merged, at);
+        }
+        return stampFetchedAt(cached.data, at);
     }
 
     if (env?.PUBLIC_READ) {
@@ -361,25 +392,50 @@ export async function handleLivescore(request, env) {
 // No successful upstream response. Serve the last saved list. Do not write
 // an empty board onto the primary edge key — that would hide the saved
 // matches for the rest of a multi-hour stop.
-async function storedResultRows(env, tour, tournamentKey) {
+async function drawIdsForBoard(env, tour, tournamentKey, rows) {
+    const ids = [];
+    const add = (value) => {
+        const id = value == null ? '' : String(value);
+        if (!/^\d{1,20}$/.test(id) || ids.includes(id) || ids.length >= 3) return;
+        ids.push(id);
+    };
+    add(tournamentKey);
+    for (const row of rows || []) add(row?.tournamentKey);
+    if (!tournamentKey && ids.length < 3) {
+        try {
+            const saved = await readTournaments(env, tour);
+            const best = pickBestActive(saved?.rows || [], new Date());
+            if (best?.id != null) add(best.id);
+        } catch { /* stored calendar only */ }
+    }
+    return ids;
+}
+
+async function storedResultRows(env, tour, tournamentKey, boardRows) {
     const overlays = [];
+    const now = new Date();
     try {
-        const saved = await readFixtures(env, { tour, tournamentKey });
+        const saved = await readFixtures(env, {
+            tour,
+            tournamentKey,
+            dateStart: utcDayOffset(now, -2),
+            dateStop: utcDayOffset(now, 1),
+        });
+        const onBoard = new Set((boardRows || []).filter(row => row?.matchKey).map(row => String(row.matchKey)));
         for (const row of saved?.rows || []) {
-            if (row?.matchKey) overlays.push(row);
+            if (row?.matchKey && !onBoard.has(String(row.matchKey))) overlays.push(row);
         }
     } catch { /* stored fixtures only */ }
-    const ids = new Set();
-    if (tournamentKey) ids.add(String(tournamentKey));
-    for (const row of overlays) {
-        if (row?.tournamentKey) ids.add(String(row.tournamentKey));
-    }
-    for (const id of ids) {
+    const held = new Set((boardRows || [])
+        .filter(row => row?.matchKey)
+        .map(row => String(row.matchKey)));
+    for (const id of await drawIdsForBoard(env, tour, tournamentKey, boardRows)) {
         try {
             const draw = await readDraw(env, tour, id);
             for (const round of draw?.payload?.rounds || []) {
                 for (const match of round?.matches || []) {
                     if (!match || match.synthetic || !match.matchKey) continue;
+                    if (held.has(String(match.matchKey))) continue;
                     overlays.push({ ...match, tournamentKey: match.tournamentKey || id });
                 }
             }
@@ -390,7 +446,7 @@ async function storedResultRows(env, tour, tournamentKey) {
 
 async function overlayStoredResults(env, tour, tournamentKey, rows) {
     const base = Array.isArray(rows) ? rows : [];
-    const stored = await storedResultRows(env, tour, tournamentKey);
+    const stored = await storedResultRows(env, tour, tournamentKey, base);
     if (!stored.length) return base;
     if (!base.length) {
         return applyFixtureOverlay(stored, stored, { now: new Date(), statusAsOf: '' });
@@ -404,18 +460,27 @@ async function serveLivescoreFallback(cacheKey, env, tour, tournamentKey) {
         if (backup && Array.isArray(backup.data)) {
             const at = backup.fetchedAt || null;
             rememberBoard(cacheKey, backup.data, at);
+            const memo = recallMerged(cacheKey, at);
+            if (memo) return stampFetchedAt(memo.data, memo.fetchedAt || at);
             const merged = await overlayStoredResults(env, tour, tournamentKey, cloneBoard(backup.data) || backup.data);
+            rememberMerged(cacheKey, merged, at);
             return stampFetchedAt(merged, at);
         }
     } catch { /* try isolate memory */ }
 
     const saved = recallBoard(cacheKey);
     if (saved && Array.isArray(saved.data)) {
+        const memo = recallMerged(cacheKey, saved.fetchedAt);
+        if (memo) return stampFetchedAt(memo.data, memo.fetchedAt || saved.fetchedAt);
         const merged = await overlayStoredResults(env, tour, tournamentKey, cloneBoard(saved.data) || saved.data);
+        rememberMerged(cacheKey, merged, saved.fetchedAt);
         return stampFetchedAt(merged, saved.fetchedAt);
     }
 
+    const memo = recallMerged(cacheKey, null);
+    if (memo) return stampFetchedAt(memo.data, memo.fetchedAt);
     const stored = await overlayStoredResults(env, tour, tournamentKey, []);
+    rememberMerged(cacheKey, stored, null);
     return stored;
 }
 

@@ -148,6 +148,18 @@ export function createMemoryD1() {
             }
             return { meta: { changes: 0 } };
         }
+        if (sql.startsWith('UPDATE fixtures SET fetched_at = ? WHERE tour = ? AND match_key IN')) {
+            const [fetchedAt, tour, ...keys] = args;
+            const wanted = new Set(keys.map(String));
+            let changes = 0;
+            for (const row of tables.fixtures) {
+                if (row.tour === tour && wanted.has(String(row.match_key))) {
+                    row.fetched_at = fetchedAt;
+                    changes += 1;
+                }
+            }
+            return { meta: { changes } };
+        }
         if (sql.startsWith('UPDATE d1_write_ledger')) {
             const [grant, day, , budget] = args;
             const row = tables.d1_write_ledger.find(item => item.day === day);
@@ -245,6 +257,23 @@ export function createMemoryD1() {
             return tables.api_tennis_lists
                 .filter(row => row.resource === args[0] && row.tour === args[1])
                 .map(row => ({ ...row }));
+        }
+        if (sql.startsWith('SELECT') && sql.includes('FROM fixtures WHERE tour = ?')) {
+            let rows = tables.fixtures.filter(row => row.tour === args[0]);
+            let i = 1;
+            if (sql.includes('tournament_key = ?')) {
+                const key = String(args[i++]);
+                rows = rows.filter(row => String(row.tournament_key) === key);
+            }
+            if (sql.includes('match_date >= ?')) {
+                const start = String(args[i++]);
+                rows = rows.filter(row => String(row.match_date || '') >= start);
+            }
+            if (sql.includes('match_date <= ?')) {
+                const stop = String(args[i++]);
+                rows = rows.filter(row => String(row.match_date || '') <= stop);
+            }
+            return rows.map(row => ({ ...row }));
         }
         const sel = sql.match(/^SELECT (.+) FROM (\w+) WHERE tour = \?( AND tournament_key = \?)?/i);
         if (!sel) throw new Error(`unsupported select: ${sql}`);

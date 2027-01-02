@@ -14,7 +14,7 @@ import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, sel
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
-import { readDraw, readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { readDraw, readFixtures, readTournaments, rememberFixtures, touchFixtureFreshness } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
@@ -395,12 +395,17 @@ async function loadCachedOverlay(env, query, rows) {
     }
     for (const tid of drawTournamentIds(query, rows)) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
-        take(envelope, drawRows(envelope, tid));
-        // Public reads may use a stored draw when the cache has no result.
-        // This is a D1 read only.
+        const cachedRows = drawRows(envelope, tid);
+        take(envelope, cachedRows);
+        // A stored draw fills only matches the cache has no row for.
         try {
             const saved = await readDraw(env, tour, tid);
-            if (saved?.payload) take({ fetchedAt: saved.asOf }, drawRows({ data: saved.payload }, tid));
+            if (saved?.payload) {
+                const held = new Set(cachedRows.map(row => String(row.matchKey || '')));
+                const fill = drawRows({ data: saved.payload }, tid)
+                    .filter(row => !held.has(String(row.matchKey || '')));
+                take({ fetchedAt: saved.asOf }, fill);
+            }
         } catch { /* stored copy only */ }
     }
     return { overlays, statusAsOf, fetchedAts };
@@ -543,6 +548,9 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         const fresh = orderFixturesByTier(dedupeFixtures(rows[tour]));
         if (!fresh.length) continue;
         try { await rememberFixtures(env, tour, fresh); } catch { /* last-good is best-effort */ }
+        try {
+            await touchFixtureFreshness(env, tour, fresh.map(row => row.matchKey));
+        } catch { /* freshness stamp is best-effort */ }
         if (general.has(tour)) {
             try { await cache.set(env, TTL.fixtures, fresh, 'fixtures5', tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
         }

@@ -3,6 +3,7 @@ import worker, { handleScheduled } from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
 import { rememberFixtures, rememberTournaments } from '../d1Store.js';
 import { refreshLiveScores } from '../liveRefresh.js';
+import { resetLivescoreFetchMemoryForTests } from './livescore.js';
 import { claimRapidSlot } from '../upstreamClass.js';
 
 const liveEvents = vi.fn();
@@ -94,6 +95,7 @@ beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-01-19T12:00:00.000Z'));
     installCaches();
+    resetLivescoreFetchMemoryForTests();
     liveEvents.mockReset();
     liveEvents.mockImplementation(async (env) => {
         await claimRapidSlot(env);

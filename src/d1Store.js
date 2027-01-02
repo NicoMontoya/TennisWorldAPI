@@ -301,12 +301,44 @@ export async function rememberFixtures(env, tour, fixtures) {
     return writeRows(env, 'fixtures', rows, { replace: false, tour, fetchedAt });
 }
 
+// Cron refresh only. Moves fetched_at for matches the feed returned unchanged.
+// Payload, date, and start columns stay as stored.
+export async function touchFixtureFreshness(env, tour, matchKeys) {
+    const keys = [...new Set((matchKeys || []).map(value => String(value || '')).filter(Boolean))];
+    if (!keys.length || !hasDb(env)) return { written: 0 };
+    const grant = await reserveD1Writes(env, 1);
+    if (grant <= 0) return { written: 0, budget: true };
+    const fetchedAt = new Date().toISOString();
+    try {
+        for (let i = 0; i < keys.length; i += 90) {
+            const part = keys.slice(i, i + 90);
+            await env.DB.prepare(
+                `UPDATE fixtures SET fetched_at = ? WHERE tour = ? AND match_key IN (${part.map(() => '?').join(', ')})`,
+            ).bind(fetchedAt, tour, ...part).run();
+        }
+        return { written: 1, fetchedAt };
+    } catch {
+        console.warn('[d1] write failed');
+        return { written: 0 };
+    }
+}
+
 export async function readFixtures(env, { tour, tournamentKey, dateStart, dateStop, upcomingFrom } = {}) {
-    const results = await selectAll(
-        env,
-        `SELECT payload, fetched_at, tournament_key, match_date FROM fixtures WHERE tour = ?`,
-        tour,
-    );
+    const binds = [tour];
+    let sql = `SELECT payload, fetched_at, tournament_key, match_date FROM fixtures WHERE tour = ?`;
+    if (tournamentKey) {
+        sql += ` AND tournament_key = ?`;
+        binds.push(String(tournamentKey));
+    }
+    if (dateStart) {
+        sql += ` AND match_date >= ?`;
+        binds.push(String(dateStart));
+    }
+    if (dateStop) {
+        sql += ` AND match_date <= ?`;
+        binds.push(String(dateStop));
+    }
+    const results = await selectAll(env, sql, ...binds);
     if (!results) return null;
     if (!results.length) return null;
     const asOf = maxFetched(results);

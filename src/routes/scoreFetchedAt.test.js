@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../index.js';
 import { createMemoryD1 } from '../d1Memory.js';
 import { rememberDraw, rememberFixtures, rememberTournaments } from '../d1Store.js';
+import { resetLivescoreFetchMemoryForTests } from './livescore.js';
 
 const LIVE_AT = '2026-01-19T01:05:00.000Z';
 const OLDER_AT = '2026-01-19T00:40:00.000Z';
@@ -73,6 +74,7 @@ async function seedLive(env, fetchedAt) {
 
 beforeEach(() => {
     installCaches();
+    resetLivescoreFetchMemoryForTests();
     globalThis.fetch = vi.fn(async () => { throw new Error('fetch must not run'); });
 });
 

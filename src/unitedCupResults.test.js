@@ -6,6 +6,7 @@ import { weekTourEvents } from './cronDraws.js';
 import { decideGrade } from './picksGrade.js';
 import { readFixtureBoard } from './routes/fixtures.js';
 import { effectiveStartDay } from './effectiveStart.js';
+import { resetLivescoreFetchMemoryForTests } from './routes/livescore.js';
 
 const tournamentResults = vi.fn();
 const tournamentFixtures = vi.fn();
@@ -122,6 +123,7 @@ describe('early-start United Cup results', () => {
     beforeEach(() => {
         vi.useFakeTimers();
         vi.setSystemTime(JAN2);
+        resetLivescoreFetchMemoryForTests();
         env = mockEnv();
         installCaches();
         globalThis.fetch = vi.fn(async () => { throw new Error('fetch must not run'); });
@@ -320,6 +322,61 @@ describe('early-start United Cup results', () => {
             headers: { 'CF-Connecting-IP': '203.0.113.42' },
         }), env, { waitUntil() {} });
         expect(res.status).toBe(400);
+        const body = await res.json();
+        expect(JSON.stringify(body)).not.toContain('17470');
         expect(tournamentFixtures).not.toHaveBeenCalled();
+    });
+
+    it('pins D1 reads for one public livescore call', async () => {
+        await seedUnitedCup(env);
+        const countReads = () => {
+            let n = 0;
+            const prepare = env.DB.prepare.bind(env.DB);
+            env.DB.prepare = (sql) => {
+                if (/^\s*SELECT/i.test(String(sql))) n += 1;
+                return prepare(sql);
+            };
+            return () => n;
+        };
+        const wide = countReads();
+        const all = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP', {
+            headers: { 'CF-Connecting-IP': '203.0.113.50' },
+        }), env, { waitUntil() {} });
+        expect(all.status).toBe(200);
+        const wideCount = wide();
+        const keyed = countReads();
+        const one = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP&tournamentKey=22340', {
+            headers: { 'CF-Connecting-IP': '203.0.113.51' },
+        }), env, { waitUntil() {} });
+        expect(one.status).toBe(200);
+        expect(wideCount).toBe(2);
+        expect(keyed()).toBe(3);
+        const again = countReads();
+        const cached = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP', {
+            headers: { 'CF-Connecting-IP': '203.0.113.53' },
+        }), env, { waitUntil() {} });
+        expect(cached.status).toBe(200);
+        expect(again()).toBe(0);
+    });
+
+    it('pins the calendar fixture read to the shown date range', async () => {
+        await seedUnitedCup(env);
+        let fixtureReads = 0;
+        let fixtureSql = '';
+        const prepare = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            if (/FROM fixtures/i.test(String(sql))) {
+                fixtureReads += 1;
+                fixtureSql = String(sql);
+            }
+            return prepare(sql);
+        };
+        const res = await worker.fetch(new Request('https://example.test/api/calendar?tour=ATP&dateStart=2026-12-28&dateStop=2027-01-03', {
+            headers: { 'CF-Connecting-IP': '203.0.113.52' },
+        }), env, { waitUntil() {} });
+        expect(res.status).toBe(200);
+        expect(fixtureReads).toBe(1);
+        expect(fixtureSql).toMatch(/match_date >= \?/);
+        expect(fixtureSql).toMatch(/match_date <= \?/);
     });
 });

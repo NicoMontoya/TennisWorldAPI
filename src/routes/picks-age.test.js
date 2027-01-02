@@ -530,6 +530,51 @@ describe('per-match schedule age', () => {
         }
     });
 
+    it('an unchanged 00/06/12 refresh keeps picks open and does not rewrite fixture rows', async () => {
+        const cookie = await member(env, 'age-fresh@example.test', 'Fay', '203.0.113.74');
+        const row = (tour, id, player1, player2) => ({
+            id,
+            date: '2027-01-03T18:00:00.000Z',
+            roundId: 4,
+            tournament: { id: tour === 'WTA' ? 581 : 580, name: 'Brisbane International', rankId: 2 },
+            player1: { id: player1, name: 'A' },
+            player2: { id: player2, name: 'B' },
+        });
+        const payload = {
+            ATP: [row('ATP', 9101, 10, 11)],
+            WTA: [row('WTA', 9102, 20, 21)],
+        };
+        feed(path => path.startsWith('wta') ? payload.WTA : payload.ATP);
+        const snap = () => env.DB._raw.prepare(
+            'SELECT tour, match_key, payload, fetched_at FROM fixtures ORDER BY tour, match_key',
+        ).all().map(item => ({ ...item }));
+
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2027-01-02T00:00:00.000Z'));
+            await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date());
+            const first = snap();
+            expect(first.map(item => item.tour).sort()).toEqual(['ATP', 'WTA']);
+
+            vi.setSystemTime(new Date('2027-01-02T06:00:00.000Z'));
+            await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date());
+            vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+            await refreshFixturesSchedule(env, ['ATP', 'WTA'], new Date());
+
+            const later = snap();
+            expect(later.map(item => item.payload)).toEqual(first.map(item => item.payload));
+            expect(later.every(item => item.fetched_at === '2027-01-02T12:00:00.000Z')).toBe(true);
+            expect(first.every(item => item.fetched_at === '2027-01-02T00:00:00.000Z')).toBe(true);
+
+            const open = await openData(cookie);
+            expect(open.pausedTours || []).toEqual([]);
+            expect((await post(cookie, '9101', '10', 'ATP'))[0]).toBe(200);
+            expect((await post(cookie, '9102', '20', 'WTA'))[0]).toBe(200);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('the day before 4 events start, the schedule refresh stays at 4 calls a run', async () => {
         await listTomorrow(NINE.slice(0, 4));
         feed(() => [otherRow]);
