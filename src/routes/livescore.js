@@ -143,6 +143,21 @@ async function loadCalendar(env, tour, now) {
 // Sticky-completion `:done` still uses KV when the completed-match set changes.
 const lastFetchAt = new Map();
 const lastBoard = new Map();
+const LIVESCORE_MEMORY_CAP = 64;
+
+function capMemory(map) {
+    while (map.size > LIVESCORE_MEMORY_CAP) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+        if (map === lastBoard) lastFetchAt.delete(oldest);
+    }
+}
+
+function rememberMemory(map, key, value) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    capMemory(map);
+}
 
 function fetchMemoryKey(cacheKey) {
     return cacheKey.map(String).join(':');
@@ -164,8 +179,8 @@ function rememberBoard(cacheKey, data, fetchedAt) {
     const copy = cloneBoard(data);
     if (!copy) return;
     const key = fetchMemoryKey(cacheKey);
-    lastFetchAt.set(key, at);
-    lastBoard.set(key, { data: copy, fetchedAt: at });
+    rememberMemory(lastFetchAt, key, at);
+    rememberMemory(lastBoard, key, { data: copy, fetchedAt: at });
 }
 
 function recallFetchedAt(cacheKey) {
@@ -212,11 +227,22 @@ function recallMerged(cacheKey, fetchedAt) {
 }
 
 function rememberMerged(cacheKey, data, fetchedAt) {
-    mergedMemo.set(fetchMemoryKey(cacheKey), {
+    rememberMemory(mergedMemo, fetchMemoryKey(cacheKey), {
         data,
         fetchedAt,
         until: Date.now() + livescoreTtlFor(data) * 1000,
     });
+}
+
+export function seedLivescoreMemoryForTests(tournamentKey) {
+    const cacheKey = ['livescore3', 'ATP', String(tournamentKey)];
+    const data = [{ matchKey: String(tournamentKey), tournamentKey: String(tournamentKey) }];
+    rememberBoard(cacheKey, data, '2027-01-02T12:00:00.000Z');
+    rememberMerged(cacheKey, data, '2027-01-02T12:00:00.000Z');
+}
+
+export function livescoreMemorySizesForTests() {
+    return { mergedMemo: mergedMemo.size, lastBoard: lastBoard.size, lastFetchAt: lastFetchAt.size };
 }
 
 export async function handleLivescore(request, env) {

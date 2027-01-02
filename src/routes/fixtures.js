@@ -393,15 +393,18 @@ async function loadCachedOverlay(env, query, rows) {
         const envelope = await readCache(env, parts);
         take(envelope, livescoreRows(envelope));
     }
+    // A stored draw fills only matches that no cached livescore board or cached draw already holds.
+    const held = new Set(overlays.map(row => String(row.matchKey || '')).filter(Boolean));
     for (const tid of drawTournamentIds(query, rows)) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
         const cachedRows = drawRows(envelope, tid);
         take(envelope, cachedRows);
-        // A stored draw fills only matches the cache has no row for.
+        for (const row of cachedRows) {
+            if (row?.matchKey) held.add(String(row.matchKey));
+        }
         try {
             const saved = await readDraw(env, tour, tid);
             if (saved?.payload) {
-                const held = new Set(cachedRows.map(row => String(row.matchKey || '')));
                 const fill = drawRows({ data: saved.payload }, tid)
                     .filter(row => !held.has(String(row.matchKey || '')));
                 take({ fetchedAt: saved.asOf }, fill);
