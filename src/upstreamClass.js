@@ -73,10 +73,22 @@ async function tallyCount(env, provider, when) {
     }
 }
 
+export function canonicalRequestId(requestId = '') {
+    const raw = String(requestId || '').trim();
+    if (!raw) return '';
+    const q = raw.indexOf('?');
+    if (q < 0) return raw;
+    const path = raw.slice(0, q);
+    const params = [...new URLSearchParams(raw.slice(q + 1)).entries()]
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+    if (!params.length) return path;
+    return `${path}?${params.map(([key, value]) => `${key}=${value}`).join('&')}`;
+}
+
 function takeSlotId(env, group, requestId = '') {
     const base = env?.UPSTREAM_SLOT_BASE;
     if (!base || !group) return '';
-    const identity = String(requestId || '').trim();
+    const identity = canonicalRequestId(requestId);
     // Production claims carry the outbound path, so two concurrent fires of
     // one slot cover the same request even when call order diverges.
     if (identity) return `${base}:${identity}`;
@@ -117,6 +129,12 @@ export async function claimRapidSlot(env, requestId = '') {
     if (cls === UPSTREAM_SCHEDULED) {
         const limit = await activeGroupCap(env, group, when);
         if (limit <= 0) throw new QuotaStopError();
+        const base = env?.UPSTREAM_SLOT_BASE;
+        const slotCap = Number(env?.UPSTREAM_SLOT_CAP);
+        if (base && group && Number.isFinite(slotCap) && slotCap >= 0) {
+            const spent = await readCallCount(env, `slotspend:${group}:${base}`, when);
+            if (spent >= slotCap) throw new QuotaStopError({ heldMarker: true });
+        }
         const slot = takeSlotId(env, group, requestId);
         let already = false;
         if (slot) {
@@ -129,6 +147,9 @@ export async function claimRapidSlot(env, requestId = '') {
                     try {
                         await assertHigherPriorityReserve(env, group, cap, when);
                         await claimCallSlot(env, groupProvider(group), limit, when);
+                        if (base && Number.isFinite(slotCap) && slotCap >= 0) {
+                            await claimCallSlot(env, `slotspend:${group}:${base}`, slotCap, when);
+                        }
                     } catch (err) {
                         await releaseSlotMarker(env, marker, when);
                         throw err;

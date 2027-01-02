@@ -491,7 +491,6 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
             dateStop: utcDayOffset(now, 1),
         });
         fixtureRows = saved?.rows || [];
-        if (!tournamentKey) fixtureRows = dropStaleUnfetched(fixtureRows, now);
         const onBoard = new Set((boardRows || []).filter(row => row?.matchKey).map(row => String(row.matchKey)));
         for (const row of fixtureRows) {
             if (row?.matchKey && !onBoard.has(String(row.matchKey))) overlays.push(row);
@@ -529,11 +528,9 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
 
 async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetchedAt = '') {
     const now = new Date();
-    const base = tournamentKey
-        ? (Array.isArray(rows) ? rows : [])
-        : dropStaleUnfetched(Array.isArray(rows) ? rows : [], now);
+    const base = Array.isArray(rows) ? rows : [];
     const stored = await storedResultRows(env, tour, tournamentKey, base, boardFetchedAt);
-    if (!stored.length) return base;
+    if (!stored.length) return tournamentKey ? base : dropStaleUnfetched(base, now);
     if (!base.length) {
         const filled = applyFixtureOverlay(stored, stored, { now, statusAsOf: '' });
         return tournamentKey ? filled : dropStaleUnfetched(filled, now);
