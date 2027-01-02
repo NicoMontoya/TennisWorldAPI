@@ -463,24 +463,31 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         }
         const stored = storedResult.payload;
         await noteFinalStored(env, event.tour, event.id, stored, now);
-        if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
-        const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
-        try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
-        try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
-        try { await cache.set(env, TTL.fixtures, await mergeTourRows(env, 'fixtures5', event.tour, event, pulled.fixtures, activeIds[event.tour], ['', '']), 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
-        let fetchedAt = null;
-        try {
-            const previous = await cache.get(env, 'livescore3', event.tour, 'all');
-            fetchedAt = previous?.fetchedAt || null;
-        } catch { /* keep the previous feed time */ }
-        const writeBoard = (board, parts) => (fetchedAt
-            ? cache.set(env, TTL.livescoreSeen, board, ...parts, { fetchedAt })
-            : cache.set(env, TTL.livescoreSeen, board, ...parts));
-        try { await writeBoard(await mergeTourRows(env, 'livescore3', event.tour, event, pulled.board, activeIds[event.tour]), ['livescore3', event.tour, 'all']); } catch { /* cache is fail-soft */ }
-        try { await writeBoard(pulled.board, ['livescore3', event.tour, event.id]); } catch { /* cache is fail-soft */ }
+        // A reused pull can be hours old. Store the draw from it, but do not
+        // write that stale board over a later live Finished row, and do not
+        // mark a follow-up or fetch that this fire did not make.
+        if (!savedPull) {
+            if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
+            const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
+            try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
+            try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
+            try { await cache.set(env, TTL.fixtures, await mergeTourRows(env, 'fixtures5', event.tour, event, pulled.fixtures, activeIds[event.tour], ['', '']), 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
+            let fetchedAt = null;
+            try {
+                const previous = await cache.get(env, 'livescore3', event.tour, 'all');
+                fetchedAt = previous?.fetchedAt || null;
+            } catch { /* keep the previous feed time */ }
+            const writeBoard = (board, parts) => (fetchedAt
+                ? cache.set(env, TTL.livescoreSeen, board, ...parts, { fetchedAt })
+                : cache.set(env, TTL.livescoreSeen, board, ...parts));
+            try { await writeBoard(await mergeTourRows(env, 'livescore3', event.tour, event, pulled.board, activeIds[event.tour]), ['livescore3', event.tour, 'all']); } catch { /* cache is fail-soft */ }
+            try { await writeBoard(pulled.board, ['livescore3', event.tour, event.id]); } catch { /* cache is fail-soft */ }
+        }
         await markRefreshed(env, event.tour, event.id, now);
-        await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
-        await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
+        if (!savedPull) {
+            await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
+            await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
+        }
     }
     return { used, left };
 }

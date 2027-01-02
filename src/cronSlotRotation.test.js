@@ -985,28 +985,6 @@ describe('slot rotation and per-slot caps', () => {
         const env = mockEnv();
         const calls = [];
         installFetch(calls, `${day}T16:00:00.000Z`);
-        const baseFetch = globalThis.fetch;
-        globalThis.fetch = vi.fn(async (url) => {
-            const href = String(url);
-            if (href.includes('/tournament/results/30000')) {
-                calls.push(href);
-                return new Response(JSON.stringify({
-                    data: { singles: [{
-                        id: 12, date: `${day}T16:00:00.000Z`, roundId: 12,
-                        player1Id: 11, player2Id: 22, match_winner: 11, result: '6-4 6-3',
-                        player1: { id: 11, name: 'Ada' }, player2: { id: 22, name: 'Bea' },
-                    }] },
-                }), {
-                    status: 200,
-                    headers: {
-                        'content-type': 'application/json',
-                        'x-ratelimit-requests-remaining': '900',
-                        'x-ratelimit-requests-limit': '1000',
-                    },
-                });
-            }
-            return baseFetch(url);
-        });
         await rememberTournaments(env, 'ATP', [
             { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-02-24T00:00:00.000Z' },
         ], { replace: true, year: '2027' });
@@ -1028,11 +1006,95 @@ describe('slot rotation and per-slot caps', () => {
         expect(drawCallsFor(calls.slice(beforeEvening), '30000')).toEqual([]);
         const { readDraw } = await import('./d1Store.js');
         const saved = await readDraw(env, 'ATP', '30000');
-        const final = (saved?.payload?.rounds || []).flatMap(round => round.matches || [])
-            .find(match => Number(match.roundId) === 12 || match.winner);
-        expect(final?.winner).toBeTruthy();
-        const settled = await cache.get(env, 'final-stored', 'ATP', '30000');
-        expect(settled?.data?.at).toBeTruthy();
+        expect(saved?.payload?.rounds?.length).toBeGreaterThan(0);
+        expect(saved?.asOf?.startsWith(day)).toBe(true);
+    });
+
+    it('keeps a live Finished final when 18:00 reuses the noon pull', async () => {
+        const day = '2027-03-06';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        const baseFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(async (url) => {
+            const href = String(url);
+            if (href.includes('/tournament/results/30000')) {
+                calls.push(href);
+                return new Response(JSON.stringify({
+                    data: { singles: [{
+                        id: 300000, date: `${day}T16:00:00.000Z`, roundId: 12,
+                        player1Id: 11, player2Id: 22,
+                        player1: { id: 11, name: 'Ada' }, player2: { id: 22, name: 'Bea' },
+                    }] },
+                }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-ratelimit-requests-remaining': '900',
+                        'x-ratelimit-requests-limit': '1000',
+                    },
+                });
+            }
+            return baseFetch(url);
+        });
+        await rememberTournaments(env, 'ATP', [
+            { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-02-24T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [fixtureRow('ATP', '30000', '300000', `${day}T16:00:00.000Z`)]);
+
+        const originalPrepare = env.DB.prepare.bind(env.DB);
+        failDrawWrites(env, '30000');
+        for (const hour of [0, 6, 12]) {
+            const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+            vi.setSystemTime(when);
+            await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+            await env.TENNIS_CACHE.delete('tw:draw-info:ATP:30000');
+        }
+        expect(tally(env, 'rapidapi-events', day)).toBe(9);
+
+        await rememberDraw(env, 'ATP', '30000', {
+            tournamentKey: '30000',
+            name: 'ATP 30000',
+            rounds: [{
+                round: 'Final', roundId: 12, matches: [{
+                    matchKey: '300000', player1Key: '11', player2Key: '22',
+                    player1Name: 'Ada', player2Name: 'Bea', winner: '11',
+                    status: 'Finished', roundId: 12,
+                }],
+            }],
+        }, `${day}T16:00:00.000Z`);
+        await cache.set(env, 14 * 24 * 60 * 60, { at: `${day}T16:00:00.000Z`, followUp: false }, 'final-stored', 'ATP', '30000', { skipStale: true });
+
+        const finished = {
+            matchKey: '300000', tournamentKey: '30000', tournamentName: 'ATP 30000',
+            date: day, status: 'Finished', round: 'Final', roundId: 12,
+            player1Key: '11', player1Name: 'Ada', player2Key: '22', player2Name: 'Bea',
+            winner: '11', setScores: ['6-4', '6-3'],
+        };
+        vi.setSystemTime(Date.parse(`${day}T15:00:00.000Z`));
+        await cache.set(env, 3600, [finished], 'livescore3', 'ATP', '30000');
+        await cache.set(env, 3600, [finished], 'livescore3', 'ATP', 'all');
+        await cache.set(env, 3600, [finished], 'fixtures5', 'ATP', '30000', '', '');
+        await cache.set(env, 3600, [finished], 'fixtures5', 'ATP', 'all', '', '');
+
+        env.DB.prepare = originalPrepare;
+        const evening = Date.parse(`${day}T18:00:00.000Z`);
+        vi.setSystemTime(evening);
+        const beforeEvening = calls.length;
+        await worker.scheduled({ scheduledTime: evening, cron: '0 */6 * * *' }, env);
+        expect(drawCallsFor(calls.slice(beforeEvening), '30000')).toEqual([]);
+
+        const liveEvent = await cache.get(env, 'livescore3', 'ATP', '30000');
+        const liveAll = await cache.get(env, 'livescore3', 'ATP', 'all');
+        const fixturesEvent = await cache.get(env, 'fixtures5', 'ATP', '30000', '', '');
+        const fixturesAll = await cache.get(env, 'fixtures5', 'ATP', 'all', '', '');
+        for (const board of [liveEvent, liveAll, fixturesEvent, fixturesAll]) {
+            const row = (board?.data || []).find(item => String(item.matchKey) === '300000');
+            expect(row?.status).toBe('Finished');
+            expect(String(row?.winner)).toBe('11');
+        }
+        const follow = await cache.get(env, 'final-stored', 'ATP', '30000');
+        expect(follow?.data?.followUp).not.toBe(true);
     });
 
     it('adds no draws calls on a duplicate fire after a provider error', async () => {
