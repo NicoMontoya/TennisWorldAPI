@@ -8,7 +8,8 @@ import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
 import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
-import { FEED_LIMITS, markFetched } from './feedBudget.js';
+import { FEED_LIMITS, GROUP_EVENTS, markFetched } from './feedBudget.js';
+import { readSlotJobs, slotWhen, writeSlotJobs } from './slotJobs.js';
 
 const DAY_MS = 86_400_000;
 export const DRAW_REFRESH_CALLS = 3;
@@ -224,11 +225,58 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         || Number(b.inProgress) - Number(a.inProgress)
         || a.tour.localeCompare(b.tour));
 
+    const slot = slotWhen(env, now);
+    const held = await readSlotJobs(env, GROUP_EVENTS, slot);
     const finalsPending = queue.some(event => event.finalDue);
     const hour = now.getUTCHours();
     const reserve = finalsPending && hour < 18 ? 2 : 0;
+    let planned = [];
+    if (Array.isArray(held?.jobs)) {
+        const byKey = new Map(queue.map(event => [`${event.tour}:${event.id}`, event]));
+        planned = held.jobs.map(job => byKey.get(`${job.tour}:${job.id}`) || {
+            tour: job.tour,
+            id: String(job.id),
+            name: job.name || '',
+            lastDay: 0,
+            finalDue: !!job.finalDue,
+            inProgress: !!job.inProgress,
+            followUp: !!job.followUp,
+            info: null,
+        });
+    } else {
+        let planLeft = left;
+        for (const event of queue) {
+            const cost = event.info ? 2 : 3;
+            if (planLeft < cost) break;
+            const againToday = await refreshedToday(env, event.tour, event.id, now);
+            const repeatFinal = event.finalDue && againToday && hour >= 18;
+            if (!event.finalDue && planLeft - cost < reserve) continue;
+            if (againToday && !repeatFinal && !event.followUp) continue;
+            planned.push(event);
+            planLeft -= cost;
+        }
+        const plannedCalls = planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+        await writeSlotJobs(env, GROUP_EVENTS, slot, {
+            jobs: planned.map(event => ({
+                tour: event.tour,
+                id: String(event.id),
+                name: event.name || '',
+                finalDue: !!event.finalDue,
+                inProgress: !!event.inProgress,
+                followUp: !!event.followUp,
+            })),
+            cap: plannedCalls,
+        });
+    }
 
-    for (const event of queue) {
+    const slotCap = Number.isFinite(Number(held?.cap))
+        ? Number(held.cap)
+        : planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = Math.max(0, slotCap);
+
+    for (const event of planned) {
+        const info = event.info || await cachedInfo(env, event.tour, event.id);
+        event.info = info;
         const cost = event.info ? 2 : 3;
         if (left < cost) break;
         const againToday = await refreshedToday(env, event.tour, event.id, now);

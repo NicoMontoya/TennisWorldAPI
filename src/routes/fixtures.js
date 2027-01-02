@@ -16,6 +16,8 @@ import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js'
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readDraw, readFixtures, readTournaments, rememberFixtures, touchFixtureFreshness } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
+import { earlierSlotJobs, lastChosenSlot, readSlotJobs, slotWhen, writeSlotJobs } from '../slotJobs.js';
+import { GROUP_SCHEDULE } from '../feedBudget.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
 // fixtures read only when a live tour event is already in a calendar copy
@@ -527,44 +529,63 @@ async function eventsToRefresh(env, tour, now) {
     return { events: [...events.values()], hasCalendar: items.length > 0 };
 }
 
+function persistableJob(job) {
+    if (job?.general) return { tour: job.tour, general: true };
+    return { tour: job.tour, id: String(job.id), name: job.name || '' };
+}
+
 export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now = new Date(picksNow())) {
-    const found = {};
-    for (const tour of tours) found[tour] = await eventsToRefresh(env, tour, now);
-    const nowMs = now.getTime();
-    const blind = tours.filter(tour => !found[tour].hasCalendar && !found[tour].events.length);
-    // Events starting within the next 24 h count as active, so the day before a busy
-    // week the refresh already gets 6 calls a run. It drops back to 4 on its own.
-    const running = tours.flatMap(tour => found[tour].events).filter(event => event.startMs <= nowMs + 86_400_000
-        && (Number.isFinite(event.nextMs) || nowMs - event.startMs < 7 * 86_400_000));
-    const max = running.length + blind.length > REFRESH_CALLS ? REFRESH_CALLS_BUSY : REFRESH_CALLS;
-    const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
-        : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
-    const startOf = event => (Number.isFinite(event.startMs) ? event.startMs : Number.MAX_SAFE_INTEGER);
-    // Slot selection uses stored start times and the numeric tournament key.
-    // fetchedAt is left out so a re-fire cannot pick a different set after the
-    // first fire updates freshness.
-    const keyCmp = (x, y) => String(x.tour).localeCompare(String(y.tour)) || Number(x.id) - Number(y.id);
-    const events = tours.flatMap(tour => found[tour].events);
-    const unstored = events.filter(event => !Number.isFinite(event.nextMs))
-        .sort((x, y) => startOf(x) - startOf(y) || keyCmp(x, y));
-    const stored = events.filter(event => Number.isFinite(event.nextMs))
-        .sort((x, y) => order(x) - order(y) || keyCmp(x, y));
-    // Reserve half the slots for events with no stored upcoming match (3 busy,
-    // 2 otherwise), in start order. Take more only when needed so that none of
-    // them waits beyond the next run. Then refresh stored schedules by next start.
-    const available = Math.max(0, max - blind.length);
-    const share = Math.ceil(available / 2);
-    const reserve = Math.min(available, unstored.length, Math.max(share, unstored.length - share));
-    const live = [...unstored.slice(0, reserve), ...stored, ...unstored.slice(reserve)];
-    const jobs = [
-        ...blind.map(tour => ({ tour, general: true })),
-        ...live,
-        ...tours.filter(tour => !blind.includes(tour)).map(tour => ({ tour, general: true })),
-    ].slice(0, max);
+    const slot = slotWhen(env, now);
+    const held = await readSlotJobs(env, GROUP_SCHEDULE, slot);
+    let jobs;
+    if (Array.isArray(held?.jobs)) {
+        jobs = held.jobs;
+    } else {
+        const found = {};
+        for (const tour of tours) found[tour] = await eventsToRefresh(env, tour, slot);
+        const nowMs = slot.getTime();
+        const blind = tours.filter(tour => !found[tour].hasCalendar && !found[tour].events.length);
+        // Events starting within the next 24 h count as active, so the day before a busy
+        // week the refresh already gets 6 calls a run. It drops back to 4 on its own.
+        const running = tours.flatMap(tour => found[tour].events).filter(event => event.startMs <= nowMs + 86_400_000
+            && (Number.isFinite(event.nextMs) || nowMs - event.startMs < 7 * 86_400_000));
+        const max = running.length + blind.length > REFRESH_CALLS ? REFRESH_CALLS_BUSY : REFRESH_CALLS;
+        const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
+            : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
+        const startOf = event => (Number.isFinite(event.startMs) ? event.startMs : Number.MAX_SAFE_INTEGER);
+        // Slot selection uses stored start times, the numeric tournament key,
+        // and which events earlier slots already chose. fetchedAt is left out
+        // so a re-fire cannot pick a different set after the first fire
+        // updates freshness.
+        const earlier = await earlierSlotJobs(env, GROUP_SCHEDULE, slot);
+        const chosenAt = event => lastChosenSlot(earlier, event.tour, event.id);
+        const keyCmp = (x, y) => String(x.tour).localeCompare(String(y.tour)) || Number(x.id) - Number(y.id);
+        const rotateCmp = (x, y) => chosenAt(x).localeCompare(chosenAt(y));
+        const events = tours.flatMap(tour => found[tour].events);
+        const unstored = events.filter(event => !Number.isFinite(event.nextMs))
+            .sort((x, y) => rotateCmp(x, y) || startOf(x) - startOf(y) || keyCmp(x, y));
+        const stored = events.filter(event => Number.isFinite(event.nextMs))
+            .sort((x, y) => rotateCmp(x, y) || order(x) - order(y) || keyCmp(x, y));
+        // Reserve half the slots for events with no stored upcoming match (3 busy,
+        // 2 otherwise), in start order. Take more only when needed so that none of
+        // them waits beyond the next run. Then refresh stored schedules, preferring
+        // events chosen least recently today.
+        const available = Math.max(0, max - blind.length);
+        const share = Math.ceil(available / 2);
+        const reserve = Math.min(available, unstored.length, Math.max(share, unstored.length - share));
+        const live = [...unstored.slice(0, reserve), ...stored, ...unstored.slice(reserve)];
+        jobs = [
+            ...blind.map(tour => ({ tour, general: true })),
+            ...live,
+            ...tours.filter(tour => !blind.includes(tour)).map(tour => ({ tour, general: true })),
+        ].slice(0, max).map(persistableJob);
+        await writeSlotJobs(env, GROUP_SCHEDULE, slot, { jobs, cap: jobs.length });
+    }
 
     // A re-fire of this slot may not spend more schedule calls than this
     // run's job list, even if a later selection would differ.
-    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = jobs.length;
+    const slotCap = Number.isFinite(Number(held?.cap)) ? Number(held.cap) : jobs.length;
+    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = slotCap;
 
     const results = [];
     const rows = Object.fromEntries(tours.map(tour => [tour, []]));

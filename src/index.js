@@ -428,7 +428,7 @@ export default {
                     UPSTREAM_GROUP: GROUP_SCHEDULE,
                     UPSTREAM_NOW: when,
                 }, when, GROUP_SCHEDULE);
-                await refreshFixturesSchedule(scheduleEnv);
+                await refreshFixturesSchedule(scheduleEnv, ['ATP', 'WTA'], when);
             } catch (e) {
                 console.warn('[cron] fixtures refresh failed:', e.message);
             }

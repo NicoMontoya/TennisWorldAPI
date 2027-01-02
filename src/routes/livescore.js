@@ -508,7 +508,7 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
                 if (!match || match.synthetic || !match.matchKey) continue;
                 const cached = cachedAtByMatch.get(String(match.matchKey));
                 if (!d1MayReplace(cached, match, draw.asOf)) continue;
-                overlays.push({ ...match, tournamentKey: match.tournamentKey || id });
+                overlays.push({ ...match, tournamentKey: match.tournamentKey || id, fromDraw: true });
             }
         }
     };
@@ -526,17 +526,45 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
     return overlays;
 }
 
+function stripDrawFlag(rows) {
+    return (rows || []).map(row => {
+        if (!row || typeof row !== 'object' || !('fromDraw' in row)) return row;
+        const { fromDraw, ...rest } = row;
+        return rest;
+    });
+}
+
+// applyFixtureOverlay only updates rows already on the board. A cached
+// tour-wide list can miss a stored draw result that has no fixture row;
+// the cold path keeps those because the overlay list is the board.
+function withMissingDrawResults(board, stored) {
+    const seen = new Set((board || []).filter(row => row?.matchKey).map(row => String(row.matchKey)));
+    const extra = [];
+    for (const row of stored || []) {
+        if (!row?.fromDraw || !row.matchKey) continue;
+        const key = String(row.matchKey);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+    }
+    return extra.length ? [...board, ...extra] : board;
+}
+
 async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetchedAt = '') {
     const now = new Date();
     const base = Array.isArray(rows) ? rows : [];
     const stored = await storedResultRows(env, tour, tournamentKey, base, boardFetchedAt);
     if (!stored.length) return tournamentKey ? base : dropStaleUnfetched(base, now);
     if (!base.length) {
-        const filled = applyFixtureOverlay(stored, stored, { now, statusAsOf: '' });
+        const filled = stripDrawFlag(applyFixtureOverlay(stored, stored, { now, statusAsOf: '' }));
         return tournamentKey ? filled : dropStaleUnfetched(filled, now);
     }
-    const merged = applyFixtureOverlay(base, stored, { now, statusAsOf: '' });
-    return tournamentKey ? merged : dropStaleUnfetched(merged, now);
+    const merged = withMissingDrawResults(
+        applyFixtureOverlay(base, stored, { now, statusAsOf: '' }),
+        stored,
+    );
+    const cleaned = stripDrawFlag(merged);
+    return tournamentKey ? cleaned : dropStaleUnfetched(cleaned, now);
 }
 
 async function serveLivescoreFallback(cacheKey, env, tour, tournamentKey) {
