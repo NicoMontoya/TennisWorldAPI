@@ -311,9 +311,11 @@ export async function readFixtures(env, { tour, tournamentKey, dateStart, dateSt
     if (!results.length) return null;
     const asOf = maxFetched(results);
     let rows = [];
+    const fetchedAtByKey = new Map();
     for (const row of results) {
         const payload = parsePayload(row.payload);
         if (!payload?.matchKey) continue;
+        fetchedAtByKey.set(String(payload.matchKey), row.fetched_at || '');
         const tkey = String(row.tournament_key || payload.tournamentKey || '');
         const date = String(row.match_date || payload.date || '');
         if (tournamentKey && tkey !== String(tournamentKey)) continue;
@@ -322,7 +324,7 @@ export async function readFixtures(env, { tour, tournamentKey, dateStart, dateSt
         if (upcomingFrom && date && date < upcomingFrom) continue;
         rows.push(payload);
     }
-    return { rows, asOf, hadRows: true };
+    return { rows, asOf, hadRows: true, fetchedAtByKey };
 }
 
 export async function rememberStandings(env, tour, standings, { replace = false } = {}) {

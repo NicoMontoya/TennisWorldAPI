@@ -6,6 +6,16 @@ import { rememberTournaments } from './d1Store.js';
 import { handleCalendar } from './routes/calendar.js';
 import { isMainTourTier } from './transforms/matchstatLive.js';
 import { isJanuaryFirstUtcWeek } from './cronSchedule.js';
+import {
+    BUSY_LIMITS,
+    FEED_LIMITS,
+    GROUP_EVENTS,
+    GROUP_LIVE,
+    GROUP_RANKINGS,
+    GROUP_SCHEDULE,
+    activeGroupCap,
+    tourEventsInPlay,
+} from './feedBudget.js';
 import { withPublicRead, withUpstreamClass, UPSTREAM_PUBLIC } from './upstreamClass.js';
 
 const calendar = vi.fn();
@@ -283,6 +293,57 @@ describe('January calendar read path and cron plan', () => {
             expect(requested).toEqual([]);
         } else {
             expect(requested).toEqual([expected]);
+        }
+    });
+
+    it('pins the combined cron plan and feed caps from 28 Dec 2026 through 10 Jan 2027', async () => {
+        const slate = {
+            ATP: [ATP_UNITED, ATP_BRISBANE, ATP_HONGKONG, ATP_ADELAIDE, ATP_AUCKLAND, ATP_AO],
+            WTA: [WTA_UNITED, WTA_BRISBANE, WTA_AUCKLAND, WTA_ADELAIDE, WTA_HOBART, WTA_AO],
+        };
+        for (const day of utcDays('2026-12-28T00:00:00.000Z', '2027-01-10T00:00:00.000Z')) {
+            const when = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), 12, 0, 0));
+            vi.setSystemTime(when);
+            const dayEnv = mockEnv();
+            await rememberTournaments(dayEnv, 'ATP', slate.ATP, { replace: true, year: '2027' });
+            await rememberTournaments(dayEnv, 'WTA', slate.WTA, { replace: true, year: '2027' });
+
+            const inPlay = await tourEventsInPlay(dayEnv, when);
+            const busy = inPlay > 4;
+            const limits = busy ? BUSY_LIMITS : FEED_LIMITS;
+            expect(await activeGroupCap(dayEnv, GROUP_SCHEDULE, when)).toBe(limits.matchSchedule);
+            expect(await activeGroupCap(dayEnv, GROUP_RANKINGS, when)).toBe(limits.rankingsAndCalendars);
+            expect(await activeGroupCap(dayEnv, GROUP_EVENTS, when)).toBe(limits.drawsAndResults);
+            expect(await activeGroupCap(dayEnv, GROUP_LIVE, when)).toBe(limits.liveScores);
+            const daily = limits.matchSchedule + limits.rankingsAndCalendars
+                + limits.drawsAndResults + limits.liveScores + limits.spare;
+            expect(daily).toBe(50);
+            expect(daily).toBeLessThanOrEqual(FEED_LIMITS.dailyCap);
+            expect(limits.rankingsAndCalendars).toBeLessThanOrEqual(busy ? 8 : 10);
+
+            calendarPage.mockClear();
+            rankingsPage.mockClear();
+            await handleScheduled(dayEnv, { scheduledTime: when.getTime() });
+            const dow = when.getUTCDay();
+            const calendarCalls = calendarPage.mock.calls.filter(args => Number(args[3]) === 1);
+            if (dow === 1 || dow === 2) {
+                expect(rankingsPage.mock.calls.length).toBeGreaterThan(0);
+                expect(String(rankingsPage.mock.calls[0][1]).toUpperCase()).toBe(dow === 1 ? 'ATP' : 'WTA');
+                expect(calendarCalls).toEqual([]);
+            } else {
+                const planned = expectedCalendarPlan(when);
+                expect(rankingsPage.mock.calls).toEqual([]);
+                if (!planned) {
+                    expect(calendarCalls).toEqual([]);
+                } else {
+                    expect(calendarCalls.map(args => ({
+                        tour: String(args[1]).toUpperCase(),
+                        year: Number(args[2]),
+                    }))).toEqual([planned]);
+                }
+            }
+            expect(calendarPage.mock.calls.length + rankingsPage.mock.calls.length)
+                .toBeLessThanOrEqual(limits.rankingsAndCalendars);
         }
     });
 
