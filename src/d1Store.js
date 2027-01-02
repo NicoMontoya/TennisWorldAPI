@@ -249,9 +249,9 @@ export async function readTournaments(env, tour) {
     return { rows, asOf: maxFetched(results), hadRows: true };
 }
 
-export async function rememberDraw(env, tour, tournamentKey, payload) {
+export async function rememberDraw(env, tour, tournamentKey, payload, fetchedAt = new Date().toISOString()) {
     if (!payload || tournamentKey == null || tournamentKey === '') return { written: 0 };
-    const fetchedAt = new Date().toISOString();
+    fetchedAt = typeof fetchedAt === 'string' && fetchedAt ? fetchedAt : new Date().toISOString();
     return writeRows(env, 'draws', [{
         tour,
         tournament_key: String(tournamentKey),
@@ -273,11 +273,49 @@ export async function readDraw(env, tour, tournamentKey) {
     return { payload, asOf: results[0].fetched_at || maxFetched(results) };
 }
 
+export const DRAW_BATCH_KEY_CAP = 16;
+
+// One indexed read for the tour-wide livescore overlay. Keys are bound
+// parameters. The caller supplies at most DRAW_BATCH_KEY_CAP numeric ids.
+export async function readDraws(env, tour, tournamentKeys) {
+    const keys = [...new Set((tournamentKeys || []).map(value => String(value || '')).filter(key => /^\d{1,20}$/.test(key)))]
+        .sort()
+        .slice(0, DRAW_BATCH_KEY_CAP);
+    if (!keys.length) return [];
+    const placeholders = keys.map(() => '?').join(', ');
+    const results = await selectAll(
+        env,
+        `SELECT tournament_key, payload, fetched_at FROM draws WHERE tour = ? AND tournament_key IN (${placeholders}) ORDER BY tournament_key`,
+        tour,
+        ...keys,
+    );
+    const out = [];
+    for (const row of results || []) {
+        const payload = parsePayload(row.payload);
+        if (!payload || typeof payload !== 'object') continue;
+        out.push({
+            tournamentKey: String(row.tournament_key || ''),
+            payload,
+            asOf: row.fetched_at || '',
+        });
+    }
+    return out;
+}
+
 export async function rememberFixtures(env, tour, fixtures) {
     const fetchedAt = new Date().toISOString();
+    const existing = new Map();
+    try {
+        const saved = await readFixtures(env, { tour });
+        for (const row of saved?.rows || []) {
+            if (row?.matchKey) existing.set(String(row.matchKey), row);
+        }
+    } catch { /* first write */ }
     const rows = [];
     for (const fixture of fixtures || []) {
         if (!fixture?.matchKey) continue;
+        const prev = existing.get(String(fixture.matchKey));
+        if (prev && JSON.stringify(prev) === JSON.stringify(fixture)) continue;
         rows.push({
             tour,
             match_key: String(fixture.matchKey),
@@ -292,12 +330,44 @@ export async function rememberFixtures(env, tour, fixtures) {
     return writeRows(env, 'fixtures', rows, { replace: false, tour, fetchedAt });
 }
 
+// Cron refresh only. Moves fetched_at for matches the feed returned unchanged.
+// Payload, date, and start columns stay as stored.
+export async function touchFixtureFreshness(env, tour, matchKeys) {
+    const keys = [...new Set((matchKeys || []).map(value => String(value || '')).filter(Boolean))];
+    if (!keys.length || !hasDb(env)) return { written: 0 };
+    const grant = await reserveD1Writes(env, 1);
+    if (grant <= 0) return { written: 0, budget: true };
+    const fetchedAt = new Date().toISOString();
+    try {
+        for (let i = 0; i < keys.length; i += 90) {
+            const part = keys.slice(i, i + 90);
+            await env.DB.prepare(
+                `UPDATE fixtures SET fetched_at = ? WHERE tour = ? AND match_key IN (${part.map(() => '?').join(', ')})`,
+            ).bind(fetchedAt, tour, ...part).run();
+        }
+        return { written: 1, fetchedAt };
+    } catch {
+        console.warn('[d1] write failed');
+        return { written: 0 };
+    }
+}
+
 export async function readFixtures(env, { tour, tournamentKey, dateStart, dateStop, upcomingFrom } = {}) {
-    const results = await selectAll(
-        env,
-        `SELECT payload, fetched_at, tournament_key, match_date FROM fixtures WHERE tour = ?`,
-        tour,
-    );
+    const binds = [tour];
+    let sql = `SELECT payload, fetched_at, tournament_key, match_date FROM fixtures WHERE tour = ?`;
+    if (tournamentKey) {
+        sql += ` AND tournament_key = ?`;
+        binds.push(String(tournamentKey));
+    }
+    if (dateStart) {
+        sql += ` AND match_date >= ?`;
+        binds.push(String(dateStart));
+    }
+    if (dateStop) {
+        sql += ` AND match_date <= ?`;
+        binds.push(String(dateStop));
+    }
+    const results = await selectAll(env, sql, ...binds);
     if (!results) return null;
     if (!results.length) return null;
     const asOf = maxFetched(results);
@@ -316,6 +386,26 @@ export async function readFixtures(env, { tour, tournamentKey, dateStart, dateSt
         rows.push(payload);
     }
     return { rows, asOf, hadRows: true, fetchedAtByKey };
+}
+
+// One indexed MIN(match_date) per shown tournament. Does not read fixture payloads.
+export async function readFixtureMinDates(env, tour, tournamentKeys) {
+    const keys = [...new Set((tournamentKeys || []).map(value => String(value || '')).filter(key => /^\d{1,20}$/.test(key)))];
+    const out = new Map();
+    for (let i = 0; i < keys.length; i += 90) {
+        const part = keys.slice(i, i + 90);
+        const results = await selectAll(
+            env,
+            `SELECT tournament_key, MIN(match_date) AS match_date FROM fixtures WHERE tour = ? AND tournament_key IN (${part.map(() => '?').join(', ')}) GROUP BY tournament_key`,
+            tour,
+            ...part,
+        );
+        for (const row of results || []) {
+            const day = String(row?.match_date || '').slice(0, 10);
+            if (row?.tournament_key && /^\d{4}-\d{2}-\d{2}$/.test(day)) out.set(String(row.tournament_key), day);
+        }
+    }
+    return out;
 }
 
 export async function rememberStandings(env, tour, standings, { replace = false } = {}) {

@@ -290,7 +290,8 @@ export async function storeBuiltDraw(env, tour, tournamentKey, payload) {
     const merged = keepOfficialOrder(saved?.payload, mergeStoredResults(saved?.payload, payload));
     if (!shouldReplaceDraw(saved?.payload, merged)) return saved.payload;
     const cacheKey = [DRAWS_CACHE_RESOURCE, tournamentKey, tour];
-    try { await rememberDraw(env, tour, tournamentKey, merged); } catch { /* last-good is best-effort */ }
-    try { await cache.set(env, drawCacheTtl(merged.rounds), merged, ...cacheKey); } catch { /* cache is fail-soft */ }
+    const fetchedAt = new Date().toISOString();
+    try { await rememberDraw(env, tour, tournamentKey, merged, fetchedAt); } catch { /* last-good is best-effort */ }
+    try { await cache.set(env, drawCacheTtl(merged.rounds), merged, ...cacheKey, { fetchedAt }); } catch { /* cache is fail-soft */ }
     return merged;
 }

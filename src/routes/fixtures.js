@@ -1,7 +1,7 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL } from '../config.js';
-import { parseTour, parseTournamentKey } from '../security.js';
+import { parseTour, parseTourForId, parseTournamentKey, requireFeedTour } from '../security.js';
 import {
     applyFixtureOverlay,
     fixtureCompositeKey,
@@ -14,7 +14,7 @@ import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, sel
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
-import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { readDraw, readFixtures, readTournaments, rememberFixtures, touchFixtureFreshness } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
@@ -95,7 +95,7 @@ function rowInRange(row, { dateStart, dateStop }) {
 export async function pullFixtures(env, query) {
     const { tour, tournamentKey, dateStart, dateStop } = query;
     if (tournamentKey) {
-        const raw = await rapidAPI.tournamentFixtures(env, tour, tournamentKey);
+        const raw = await rapidAPI.tournamentFixtures(env, requireFeedTour(tour), tournamentKey);
         return orderFixturesByTier(normalizeFixturesFeed(raw, query));
     }
 
@@ -132,8 +132,8 @@ export async function pullFixtures(env, query) {
 // Mapping them with the api-tennis event_key normalizer yields blank keys.
 export async function handleFixtures(request, env) {
     const { searchParams } = new URL(request.url);
-    const tour = parseTour(searchParams.get('tour'));
     const tournamentKey = parseTournamentKey(searchParams.get('tournamentKey'));
+    const tour = tournamentKey ? parseTourForId(searchParams.get('tour')) : parseTour(searchParams.get('tour'));
     const dateStart = parseDay(searchParams.get('dateStart'));
     const dateStop = parseDay(searchParams.get('dateStop'));
 
@@ -268,6 +268,36 @@ function livescoreRows(envelope) {
     return data.filter(row => row && typeof row === 'object');
 }
 
+export function cacheRowFinal(row) {
+    const status = String(row?.status || '');
+    return status === 'Finished' || status === 'Retired' || status === 'Walkover' || status === 'Cancelled';
+}
+
+function d1RowFinal(row) {
+    const status = String(row?.status || '');
+    if (status === 'Cancelled') return true;
+    if (status === 'Retired') return Boolean(row?.winner);
+    if (status === 'Finished') {
+        return Boolean(row?.winner) && Array.isArray(row?.setScores) && row.setScores.length > 0;
+    }
+    return false;
+}
+
+function cacheRowOpen(row) {
+    const status = String(row?.status || '');
+    return status === 'Not Started' || status === 'Live' || status === 'Delayed';
+}
+
+export function d1MayReplace(cached, d1Row, d1At) {
+    if (!cached) return true;
+    if (cached.final || !cacheRowOpen(cached.row)) return false;
+    if (!d1RowFinal(d1Row)) return false;
+    const cacheAt = cached.at || '';
+    const storedAt = typeof d1At === 'string' ? d1At : '';
+    if (!cacheAt || !storedAt) return false;
+    return storedAt > cacheAt;
+}
+
 function drawRows(envelope, tournamentKey) {
     const rounds = envelope?.data?.rounds;
     if (!Array.isArray(rounds)) return [];
@@ -389,13 +419,37 @@ async function loadCachedOverlay(env, query, rows) {
             ['livescore3', tour, tid, 'last'],
         );
     }
+    const cachedAtByMatch = new Map();
+    const noteCached = (envelope, list) => {
+        const at = typeof envelope?.fetchedAt === 'string' ? envelope.fetchedAt : '';
+        for (const row of list) {
+            const key = String(row?.matchKey || '');
+            if (!key) continue;
+            const prev = cachedAtByMatch.get(key);
+            if (!prev || cacheRowFinal(row) || (!prev.final && at > prev.at)) {
+                cachedAtByMatch.set(key, { final: cacheRowFinal(row) || Boolean(prev?.final), at: prev?.final ? prev.at : at, row });
+            }
+        }
+    };
     for (const parts of boards) {
         const envelope = await readCache(env, parts);
-        take(envelope, livescoreRows(envelope));
+        const list = livescoreRows(envelope);
+        take(envelope, list);
+        noteCached(envelope, list);
     }
     for (const tid of drawTournamentIds(query, rows)) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
-        take(envelope, drawRows(envelope, tid));
+        const cachedRows = drawRows(envelope, tid);
+        take(envelope, cachedRows);
+        noteCached(envelope, cachedRows);
+        try {
+            const saved = await readDraw(env, tour, tid);
+            if (saved?.payload) {
+                const fill = drawRows({ data: saved.payload }, tid)
+                    .filter(row => d1MayReplace(cachedAtByMatch.get(String(row.matchKey || '')), row, saved.asOf));
+                take({ fetchedAt: saved.asOf }, fill);
+            }
+        } catch { /* stored copy only */ }
     }
     return { overlays, statusAsOf, fetchedAts };
 }
@@ -537,6 +591,9 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         const fresh = orderFixturesByTier(dedupeFixtures(rows[tour]));
         if (!fresh.length) continue;
         try { await rememberFixtures(env, tour, fresh); } catch { /* last-good is best-effort */ }
+        try {
+            await touchFixtureFreshness(env, tour, fresh.map(row => row.matchKey));
+        } catch { /* freshness stamp is best-effort */ }
         if (general.has(tour)) {
             try { await cache.set(env, TTL.fixtures, fresh, 'fixtures5', tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
         }

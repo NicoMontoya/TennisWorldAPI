@@ -148,6 +148,18 @@ export function createMemoryD1() {
             }
             return { meta: { changes: 0 } };
         }
+        if (sql.startsWith('UPDATE fixtures SET fetched_at = ? WHERE tour = ? AND match_key IN')) {
+            const [fetchedAt, tour, ...keys] = args;
+            const wanted = new Set(keys.map(String));
+            let changes = 0;
+            for (const row of tables.fixtures) {
+                if (row.tour === tour && wanted.has(String(row.match_key))) {
+                    row.fetched_at = fetchedAt;
+                    changes += 1;
+                }
+            }
+            return { meta: { changes } };
+        }
         if (sql.startsWith('UPDATE d1_write_ledger')) {
             const [grant, day, , budget] = args;
             const row = tables.d1_write_ledger.find(item => item.day === day);
@@ -244,6 +256,43 @@ export function createMemoryD1() {
         if (sql.startsWith('SELECT') && sql.includes('FROM api_tennis_lists')) {
             return tables.api_tennis_lists
                 .filter(row => row.resource === args[0] && row.tour === args[1])
+                .map(row => ({ ...row }));
+        }
+        if (sql.startsWith('SELECT') && sql.includes('MIN(match_date)') && sql.includes('FROM fixtures WHERE tour = ?')) {
+            const tour = args[0];
+            const keys = new Set(args.slice(1).map(String));
+            const mins = new Map();
+            for (const row of tables.fixtures) {
+                if (row.tour !== tour || !keys.has(String(row.tournament_key))) continue;
+                const day = String(row.match_date || '');
+                if (!day) continue;
+                const prev = mins.get(String(row.tournament_key));
+                if (!prev || day < prev) mins.set(String(row.tournament_key), day);
+            }
+            return [...mins.entries()].map(([tournament_key, match_date]) => ({ tournament_key, match_date }));
+        }
+        if (sql.startsWith('SELECT') && sql.includes('FROM fixtures WHERE tour = ?')) {
+            let rows = tables.fixtures.filter(row => row.tour === args[0]);
+            let i = 1;
+            if (sql.includes('tournament_key = ?')) {
+                const key = String(args[i++]);
+                rows = rows.filter(row => String(row.tournament_key) === key);
+            }
+            if (sql.includes('match_date >= ?')) {
+                const start = String(args[i++]);
+                rows = rows.filter(row => String(row.match_date || '') >= start);
+            }
+            if (sql.includes('match_date <= ?')) {
+                const stop = String(args[i++]);
+                rows = rows.filter(row => String(row.match_date || '') <= stop);
+            }
+            return rows.map(row => ({ ...row }));
+        }
+        if (sql.startsWith('SELECT') && sql.includes('FROM draws WHERE tour = ?') && sql.includes('tournament_key IN')) {
+            const keys = new Set(args.slice(1).map(String));
+            return tables.draws
+                .filter(row => row.tour === args[0] && keys.has(String(row.tournament_key)))
+                .sort((a, b) => String(a.tournament_key).localeCompare(String(b.tournament_key)))
                 .map(row => ({ ...row }));
         }
         const sel = sql.match(/^SELECT (.+) FROM (\w+) WHERE tour = \?( AND tournament_key = \?)?/i);

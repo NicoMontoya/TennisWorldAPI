@@ -1,7 +1,9 @@
 import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
 import { TTL } from './config.js';
-import { readDraw, readTournaments, rememberFixtures } from './d1Store.js';
+import { readDraw, readFixtures, readTournaments, rememberFixtures } from './d1Store.js';
+import { withEffectiveStart } from './effectiveStart.js';
+import { requireFeedTour } from './security.js';
 import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
@@ -20,11 +22,15 @@ function isSlam(item) {
     return /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
 }
 
-function eventBounds(item) {
+function eventBounds(item, calendarItem = item) {
     const start = Date.parse(item?.date || item?.startDate || '');
+    const calendarStart = Date.parse(calendarItem?.date || calendarItem?.startDate || '');
     if (!Number.isFinite(start)) return null;
     const days = isSlam(item) ? 14 : 12;
-    const lastDay = start + (days - 1) * DAY_MS;
+    // Opening the window earlier must not shorten the event. The end stays
+    // on the later of the calendar start and the effective start.
+    const endAnchor = Number.isFinite(calendarStart) ? Math.max(start, calendarStart) : start;
+    const lastDay = endAnchor + (days - 1) * DAY_MS;
     return {
         start,
         lastDay,
@@ -66,15 +72,16 @@ async function storedCalendar(env, tour, now) {
     return rows;
 }
 
-export function weekTourEvents(items, now = new Date()) {
+export function weekTourEvents(items, now = new Date(), fixtureRows = []) {
     const seen = new Set();
     const out = [];
     const nowMs = now.getTime();
-    for (const item of items || []) {
+    for (const raw of items || []) {
+        const item = withEffectiveStart(raw, fixtureRows);
         const id = item?.id ?? item?.tournamentKey;
         if (id == null || id === '' || seen.has(String(id))) continue;
         if (!isTourEvent(item)) continue;
-        const bounds = eventBounds(item);
+        const bounds = eventBounds(item, raw);
         if (!bounds) continue;
         if (nowMs < bounds.monitorFrom || nowMs > bounds.monitorUntil) continue;
         seen.add(String(id));
@@ -83,6 +90,7 @@ export function weekTourEvents(items, now = new Date()) {
             name: item.name || item.tournamentName || '',
             lastDay: bounds.lastDay,
             finalDue: nowMs >= bounds.lastDay - 3 * DAY_MS,
+            inProgress: nowMs >= bounds.start,
         });
     }
     return out;
@@ -173,7 +181,12 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     const activeIds = { ATP: new Set(), WTA: new Set() };
     for (const tour of ['ATP', 'WTA']) {
         const calendar = await storedCalendar(env, tour, now);
-        const inWindow = weekTourEvents(calendar, now);
+        let fixtureRows = [];
+        try {
+            const savedFixtures = await readFixtures(env, { tour });
+            if (savedFixtures?.rows) fixtureRows = savedFixtures.rows;
+        } catch { /* stored fixtures only */ }
+        const inWindow = weekTourEvents(calendar, now, fixtureRows);
         const byId = new Map(inWindow.map(event => [event.id, event]));
         for (const item of calendar) {
             const id = String(item?.id ?? item?.tournamentKey ?? '');
@@ -186,6 +199,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
                 name: item.name || item.tournamentName || '',
                 lastDay: 0,
                 finalDue: true,
+                inProgress: true,
             });
         }
         for (const event of byId.values()) {
@@ -203,8 +217,11 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             });
         }
     }
+    // Finals stay first. Among events waiting the same time, one already
+    // underway is refreshed before one that has not started.
     queue.sort((a, b) => Number(b.finalDue) - Number(a.finalDue)
         || String(a.last).localeCompare(String(b.last))
+        || Number(b.inProgress) - Number(a.inProgress)
         || a.tour.localeCompare(b.tour));
 
     const finalsPending = queue.some(event => event.finalDue);
@@ -223,14 +240,15 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         let fixturesData;
         let infoData = event.info ? { data: event.info } : null;
         try {
-            resultsData = await rapidAPI.tournamentResults(env, event.tour, event.id);
+            const tour = requireFeedTour(event.tour);
+            resultsData = await rapidAPI.tournamentResults(env, tour, event.id);
             used += 1;
             left -= 1;
-            fixturesData = await rapidAPI.tournamentFixtures(env, event.tour, event.id);
+            fixturesData = await rapidAPI.tournamentFixtures(env, tour, event.id);
             used += 1;
             left -= 1;
             if (!event.info) {
-                const fetched = await Promise.resolve(rapidAPI.tournamentInfo(env, event.tour, event.id)).catch(() => null);
+                const fetched = await Promise.resolve(rapidAPI.tournamentInfo(env, requireFeedTour(event.tour), event.id)).catch(() => null);
                 used += 1;
                 left -= 1;
                 const name = fetched?.data?.name || event.name;
