@@ -6,7 +6,7 @@ import { withEffectiveStart } from './effectiveStart.js';
 import { requireFeedTour } from './security.js';
 import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
-import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
+import { buildDrawPayload, drawFinalDone, storeBuiltDrawConfirmed } from './drawBuild.js';
 import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
 import { FEED_LIMITS, GROUP_EVENTS, markFetched } from './feedBudget.js';
 import { readSlotJobs, slotWhen, writeSlotJobs } from './slotJobs.js';
@@ -99,6 +99,38 @@ export function weekTourEvents(items, now = new Date(), fixtureRows = []) {
 
 function drawRefreshKey(tour, tournamentKey) {
     return ['draw-refresh', tour, tournamentKey];
+}
+
+function drawRetryKey(tour, tournamentKey, day) {
+    return ['draw-retry', tour, tournamentKey, day];
+}
+
+async function failedStoreRetries(env, tour, tournamentKey, day) {
+    try {
+        const mark = await cache.get(env, ...drawRetryKey(tour, tournamentKey, day));
+        return mark?.data?.day === day ? Number(mark.data.fails) || 0 : 0;
+    } catch {
+        return 0;
+    }
+}
+
+async function noteFailedStoreRetry(env, tour, tournamentKey, now) {
+    const day = utcDay(now);
+    const fails = (await failedStoreRetries(env, tour, tournamentKey, day)) + 1;
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day, fails },
+            ...drawRetryKey(tour, tournamentKey, day),
+            { skipStale: true },
+        );
+    } catch { /* retry marker is best-effort */ }
+    return fails;
+}
+
+function retryCapReached(fails, event) {
+    return fails >= 2 && !event.finalDue && !event.followUp;
 }
 
 function drawInfoKey(tour, tournamentKey) {
@@ -275,6 +307,8 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = { group: GROUP_EVENTS, cap: Math.max(0, slotCap) };
 
     for (const event of planned) {
+        const fails = await failedStoreRetries(env, event.tour, event.id, utcDay(now));
+        if (retryCapReached(fails, event)) continue;
         const info = event.info || await cachedInfo(env, event.tour, event.id);
         event.info = info;
         const cost = event.info ? 2 : 3;
@@ -331,6 +365,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         } catch (err) {
             used += 1;
             left -= 1;
+            await noteFailedStoreRetry(env, event.tour, event.id, now);
             continue;
         }
         // A held marker means that request already went out on the first fire.
@@ -352,9 +387,12 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             infoData: infoData || { data: { name: event.name } },
             rankMap,
         });
-        const stored = await storeBuiltDraw(env, event.tour, event.id, payload);
-        const saved = await readDraw(env, event.tour, event.id);
-        if (!saved?.payload) continue;
+        const storedResult = await storeBuiltDrawConfirmed(env, event.tour, event.id, payload);
+        if (!storedResult.confirmed) {
+            await noteFailedStoreRetry(env, event.tour, event.id, now);
+            continue;
+        }
+        const stored = storedResult.payload;
         await noteFinalStored(env, event.tour, event.id, stored, now);
         if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
         const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);

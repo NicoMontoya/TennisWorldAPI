@@ -286,12 +286,26 @@ function keepOfficialOrder(previous, next) {
 }
 
 export async function storeBuiltDraw(env, tour, tournamentKey, payload) {
+    const result = await storeBuiltDrawConfirmed(env, tour, tournamentKey, payload);
+    return result.payload;
+}
+
+// confirmed is true only when this call left D1 holding the draw: either the
+// write landed, or the stored copy was already current and no write was needed.
+// A KV miss does not clear confirmed when the D1 write succeeded.
+export async function storeBuiltDrawConfirmed(env, tour, tournamentKey, payload) {
     const saved = await readDraw(env, tour, tournamentKey);
     const merged = keepOfficialOrder(saved?.payload, mergeStoredResults(saved?.payload, payload));
-    if (!shouldReplaceDraw(saved?.payload, merged)) return saved.payload;
+    if (!shouldReplaceDraw(saved?.payload, merged)) {
+        return { payload: saved.payload, confirmed: !!saved?.payload, written: 0 };
+    }
     const cacheKey = [DRAWS_CACHE_RESOURCE, tournamentKey, tour];
     const fetchedAt = new Date().toISOString();
-    try { await rememberDraw(env, tour, tournamentKey, merged, fetchedAt); } catch { /* last-good is best-effort */ }
+    let written = 0;
+    try {
+        const result = await rememberDraw(env, tour, tournamentKey, merged, fetchedAt);
+        written = Number(result?.written) || 0;
+    } catch { /* last-good is best-effort */ }
     try { await cache.set(env, drawCacheTtl(merged.rounds), merged, ...cacheKey, { fetchedAt }); } catch { /* cache is fail-soft */ }
-    return merged;
+    return { payload: merged, confirmed: written > 0, written };
 }
