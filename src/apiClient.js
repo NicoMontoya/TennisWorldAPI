@@ -205,7 +205,7 @@ async function rapidFetch(env, path) {
     }
     if (hardStopMode(env) === 'on') {
         try {
-            await claimRapidSlot(env);
+            await claimRapidSlot(env, path);
         } catch (err) {
             console.warn('[quota] hard stop active');
             if (isQuotaStop(err)) throw err;

@@ -522,9 +522,6 @@ async function eventsToRefresh(env, tour, now) {
         if (at < nowMs || at > nowMs + (REFRESH_AHEAD_DAYS + 1) * 86_400_000) continue;
         const event = events.get(id) || { id, name: row.tournamentName || '', tour, startMs: at, nextMs: Infinity };
         event.nextMs = Math.min(event.nextMs, at);
-        // Oldest stored upcoming row of this event: its schedule age.
-        const seen = Date.parse(saved.fetchedAtByKey?.get(String(row.matchKey)) || '');
-        if (Number.isFinite(seen)) event.storedAt = Math.min(event.storedAt ?? Infinity, seen);
         events.set(id, event);
     }
     return { events: [...events.values()], hasCalendar: items.length > 0 };
@@ -543,21 +540,18 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
     const order = event => (Number.isFinite(event.nextMs) ? event.nextMs
         : nowMs + (event.startMs > nowMs - 2 * 86_400_000 ? 4 : 5) * 86_400_000);
     const startOf = event => (Number.isFinite(event.startMs) ? event.startMs : Number.MAX_SAFE_INTEGER);
-    // Tours saved by the same run can be a few milliseconds apart; treat them as the same age.
-    const storedAge = event => (Number.isFinite(event.storedAt) ? Math.floor(event.storedAt / 3_600_000) : -Infinity);
-    const tieBreak = (x, y) => {
-        const a = String(x), b = String(y);
-        return a < b ? -1 : a > b ? 1 : 0;
-    };
+    // Slot selection uses stored start times and the numeric tournament key.
+    // fetchedAt is left out so a re-fire cannot pick a different set after the
+    // first fire updates freshness.
+    const keyCmp = (x, y) => String(x.tour).localeCompare(String(y.tour)) || Number(x.id) - Number(y.id);
     const events = tours.flatMap(tour => found[tour].events);
     const unstored = events.filter(event => !Number.isFinite(event.nextMs))
-        .sort((x, y) => startOf(x) - startOf(y) || String(x.id).localeCompare(String(y.id)));
+        .sort((x, y) => startOf(x) - startOf(y) || keyCmp(x, y));
     const stored = events.filter(event => Number.isFinite(event.nextMs))
-        .sort((x, y) => storedAge(x) - storedAge(y) || order(x) - order(y)
-            || tieBreak(x.tour, y.tour) || tieBreak(x.id, y.id));
+        .sort((x, y) => order(x) - order(y) || keyCmp(x, y));
     // Reserve half the slots for events with no stored upcoming match (3 busy,
     // 2 otherwise), in start order. Take more only when needed so that none of
-    // them waits beyond the next run. Then refresh the oldest stored schedules.
+    // them waits beyond the next run. Then refresh stored schedules by next start.
     const available = Math.max(0, max - blind.length);
     const share = Math.ceil(available / 2);
     const reserve = Math.min(available, unstored.length, Math.max(share, unstored.length - share));
@@ -567,6 +561,10 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         ...live,
         ...tours.filter(tour => !blind.includes(tour)).map(tour => ({ tour, general: true })),
     ].slice(0, max);
+
+    // A re-fire of this slot may not spend more schedule calls than this
+    // run's job list, even if a later selection would differ.
+    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = jobs.length;
 
     const results = [];
     const rows = Object.fromEntries(tours.map(tour => [tour, []]));
@@ -585,6 +583,9 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
             results.push(`${label}:ok:${good.length}`);
         } catch (e) {
             results.push(`${label}:err:${e.message}`);
+            // A duplicate fire of this slot stops here. Later jobs stay with
+            // the fire that already claimed the earlier requests.
+            if (e?.heldMarker) break;
         }
     }
     for (const tour of tours) {

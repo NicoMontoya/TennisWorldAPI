@@ -220,6 +220,43 @@ function utcDayOffset(now, days) {
 // Keys come only from the windowed fixture rows already in hand. Unfinished
 // events sort first, then keys compare as numbers so a short id such as 9 is
 // kept ahead of longer ids. Events with no window fixtures stay out.
+const STALE_UNFETCHED_MS = 24 * 60 * 60 * 1000;
+const ITF_EVENT_NAME = /\bitf\b|\bfutures?\b|\b[mw]\d{2,3}\b/i;
+const CHALLENGER_EVENT_NAME = /\bchallenger\b|\bwta 125\b/i;
+
+function rowStartMs(row) {
+    const stamped = Date.parse(row?.startsAtUtc || '');
+    if (Number.isFinite(stamped)) return stamped;
+    const date = String(row?.date || '');
+    if (/^\d{4}-\d{2}-\d{2}/.test(date)) {
+        const ms = Date.parse(date.length === 10 ? `${date}T00:00:00.000Z` : date);
+        if (Number.isFinite(ms)) return ms;
+    }
+    return NaN;
+}
+
+// Draws cron only builds tour events, so ITF and Challenger fixture rows
+// never receive a stored result. Identify those events from the row already
+// in hand — no extra D1 read.
+function resultsNeverFetched(row) {
+    const tier = row?.tier;
+    if (tier === 'tour') return false;
+    if (tier === 'challenger' || tier === 'itf') return true;
+    const name = String(row?.tournamentName || '');
+    return ITF_EVENT_NAME.test(name) || CHALLENGER_EVENT_NAME.test(name);
+}
+
+function dropStaleUnfetched(rows, now = new Date()) {
+    const cutoff = now.getTime() - STALE_UNFETCHED_MS;
+    return (rows || []).filter(row => {
+        if (!resultsNeverFetched(row)) return true;
+        if (row?.winner || row?.status === 'Finished' || row?.status === 'Walkover') return true;
+        const start = rowStartMs(row);
+        if (!Number.isFinite(start)) return true;
+        return start > cutoff;
+    });
+}
+
 function overlayDrawKeys(fixtureRows) {
     const byKey = new Map();
     for (const row of fixtureRows || []) {
@@ -490,13 +527,16 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
 }
 
 async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetchedAt = '') {
+    const now = new Date();
     const base = Array.isArray(rows) ? rows : [];
     const stored = await storedResultRows(env, tour, tournamentKey, base, boardFetchedAt);
-    if (!stored.length) return base;
+    if (!stored.length) return tournamentKey ? base : dropStaleUnfetched(base, now);
     if (!base.length) {
-        return applyFixtureOverlay(stored, stored, { now: new Date(), statusAsOf: '' });
+        const filled = applyFixtureOverlay(stored, stored, { now, statusAsOf: '' });
+        return tournamentKey ? filled : dropStaleUnfetched(filled, now);
     }
-    return applyFixtureOverlay(base, stored, { now: new Date(), statusAsOf: '' });
+    const merged = applyFixtureOverlay(base, stored, { now, statusAsOf: '' });
+    return tournamentKey ? merged : dropStaleUnfetched(merged, now);
 }
 
 async function serveLivescoreFallback(cacheKey, env, tour, tournamentKey) {

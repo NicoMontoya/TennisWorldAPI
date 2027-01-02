@@ -13,6 +13,7 @@ import {
     alreadyFetched,
 } from './feedBudget.js';
 import { TTL } from './config.js';
+import { isHeldMarker } from './quotaStop.js';
 
 export const RANK_SEED_UTC_HOUR = 12;
 const CRON_STATE_KEY = 'cron-schedule';
@@ -121,6 +122,10 @@ async function pullCalendarPages(env, tour, year, budget, day, now = new Date())
         try {
             json = await rapidAPI.calendarPage(env, tour, year, pageNo);
         } catch (err) {
+            if (isHeldMarker(err)) {
+                budget.refund(1);
+                throw err;
+            }
             await writeProgress(env, 'calendar', tour, year, { rows: all, nextPage: pageNo, startedAt });
             err.callsSpent = true;
             throw err;
@@ -170,6 +175,10 @@ async function pullRankingsPages(env, tour, budget, now = new Date()) {
         try {
             json = await rapidAPI.rankingsPage(env, tour, pageNo, 200);
         } catch (err) {
+            if (isHeldMarker(err)) {
+                budget.refund(1);
+                throw err;
+            }
             await interrupt(pageNo);
             err.callsSpent = true;
             throw err;
