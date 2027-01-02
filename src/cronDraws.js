@@ -309,7 +309,10 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
                 left -= 1;
                 fixturesData = fixtures.data;
             }
-            if (!event.info) {
+            // Info is useful only when this fire can still store the draw.
+            // A held or failed results/fixtures call must not spend an extra
+            // info call on a duplicate fire.
+            if (!event.info && resultsData && fixturesData) {
                 let fetched = null;
                 let infoHeld = false;
                 try {
@@ -333,10 +336,8 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         // A held marker means that request already went out on the first fire.
         // Keep walking the stored job list so later events are not left until
         // the next day, and do not spend local budget for the held call.
-        if (!resultsData || !fixturesData) {
-            if (!resultsData && !fixturesData) await markRefreshed(env, event.tour, event.id, now);
-            continue;
-        }
+        // Mark the event refreshed only after the draw is stored.
+        if (!resultsData || !fixturesData) continue;
 
         const completed = resultsData?.data?.singles || [];
         const upcoming = fixturesData?.data || [];
@@ -352,6 +353,8 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             rankMap,
         });
         const stored = await storeBuiltDraw(env, event.tour, event.id, payload);
+        const saved = await readDraw(env, event.tour, event.id);
+        if (!saved?.payload) continue;
         await noteFinalStored(env, event.tour, event.id, stored, now);
         if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
         const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
