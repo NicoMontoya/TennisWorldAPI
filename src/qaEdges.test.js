@@ -190,6 +190,7 @@ describe('four tournaments', () => {
             await rememberDraw(env, 'WTA', id, finishedDraw(id, String(7000 + i)), '2027-01-02T04:00:00.000Z');
         }
         let drawQueries = 0;
+        let fixtureQueries = 0;
         let drawSql = '';
         const prepare = env.DB.prepare.bind(env.DB);
         env.DB.prepare = (sql) => {
@@ -197,17 +198,70 @@ describe('four tournaments', () => {
                 drawQueries += 1;
                 drawSql = String(sql);
             }
+            if (/FROM fixtures/i.test(String(sql))) fixtureQueries += 1;
             return prepare(sql);
         };
         const first = await board(env, 'WTA');
         expect(drawQueries).toBe(1);
+        expect(fixtureQueries).toBe(1);
         expect(drawSql).toMatch(/tournament_key IN \(\?(, \?){15}\)/);
         expect(drawSql).toMatch(/ORDER BY tournament_key/);
         const finished = new Set(first.filter(row => row.status === 'Finished' && String(row.winner) === '22').map(row => String(row.matchKey)));
         expect(finished.size).toBe(16);
         drawQueries = 0;
+        fixtureQueries = 0;
         await board(env, 'WTA');
         expect(drawQueries).toBe(0);
+        expect(fixtureQueries).toBe(0);
+    });
+
+    it.each([
+        ['ATP', 17],
+        ['WTA', 17],
+        ['ATP', 20],
+        ['WTA', 20],
+    ])('drops only finished %s tournaments when %s draws exceed the overlay cap', async (tour, count) => {
+        const unfinishedIds = ['9', ...Array.from({ length: 15 }, (_, i) => String(100 + i))];
+        const finishedIds = Array.from({ length: count - unfinishedIds.length }, (_, i) => String(200 + i));
+        const ids = [...unfinishedIds, ...finishedIds];
+        expect(ids).toHaveLength(count);
+        expect(ids).toContain('9');
+        const rows = ids.map((id, i) => fixture(tour, id, String(8000 + i), finishedIds.includes(id)
+            ? { status: 'Finished', winner: '11', setScores: ['6-4', '6-3'] }
+            : {}));
+        await rememberFixtures(env, tour, rows);
+        for (const [i, id] of ids.entries()) {
+            await rememberDraw(env, tour, id, finishedDraw(id, String(8000 + i)), '2027-01-02T04:00:00.000Z');
+        }
+        let drawQueries = 0;
+        let fixtureQueries = 0;
+        let drawSql = '';
+        const prepare = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            if (/FROM draws/i.test(String(sql))) {
+                drawQueries += 1;
+                drawSql = String(sql);
+            }
+            if (/FROM fixtures/i.test(String(sql))) fixtureQueries += 1;
+            return prepare(sql);
+        };
+        const first = await board(env, tour);
+        expect(drawQueries).toBe(1);
+        expect(fixtureQueries).toBe(1);
+        expect(drawSql).toMatch(/tournament_key IN \(\?(, \?){15}\)/);
+        const overlaid = new Set(first.filter(row => row.status === 'Finished' && String(row.winner) === '22').map(row => String(row.tournamentKey)));
+        for (const id of unfinishedIds) expect(overlaid.has(id)).toBe(true);
+        expect(overlaid.has('9')).toBe(true);
+        for (const id of finishedIds) expect(overlaid.has(id)).toBe(false);
+        expect(overlaid.size).toBe(16);
+        const dropped = ids.filter(id => !overlaid.has(id));
+        expect(dropped).toEqual(finishedIds);
+        for (const id of dropped) {
+            const row = rows.find(item => item.tournamentKey === id);
+            expect(row.status).toBe('Finished');
+        }
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+        expect(env.TENNIS_CACHE._puts).toEqual([]);
     });
 });
 

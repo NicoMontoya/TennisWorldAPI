@@ -167,6 +167,11 @@ export function createMemoryD1() {
             row.writes += grant;
             return { meta: { changes: 1 } };
         }
+        if (sql.startsWith('DELETE FROM call_tally')) {
+            const before = tables.call_tally.length;
+            tables.call_tally = tables.call_tally.filter(item => !(item.provider === args[0] && item.utc_day === args[1]));
+            return { meta: { changes: before - tables.call_tally.length } };
+        }
         const del = sql.match(/^DELETE FROM (\w+) WHERE tour = \? AND fetched_at < \?/i);
         if (del) {
             const table = del[1];
