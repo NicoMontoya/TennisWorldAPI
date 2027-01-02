@@ -131,6 +131,7 @@ export async function claimRapidSlot(env) {
                     }
                 }
             }
+            if (already) throw new QuotaStopError();
         } else {
             await assertHigherPriorityReserve(env, group, cap, when);
             await claimCallSlot(env, groupProvider(group), limit, when);

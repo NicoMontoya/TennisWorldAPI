@@ -12,7 +12,7 @@ import {
     tourEventsInPlay,
 } from './feedBudget.js';
 import { claimRapidSlot, withScheduleSlot, withUpstreamClass, UPSTREAM_SCHEDULED } from './upstreamClass.js';
-import { resetQuotaStopStateForTests } from './quotaStop.js';
+import { QuotaStopError, resetQuotaStopStateForTests } from './quotaStop.js';
 
 const SLATE = {
     ATP: [
@@ -112,12 +112,48 @@ function fixtureRow(tour, tournamentKey, matchKey, startsAtUtc) {
     };
 }
 
-async function seedDay(env, day) {
-    await rememberTournaments(env, 'ATP', SLATE.ATP, { replace: true, year: '2027' });
-    await rememberTournaments(env, 'WTA', SLATE.WTA, { replace: true, year: '2027' });
+async function seedDay(env, day, slate = SLATE) {
+    await rememberTournaments(env, 'ATP', slate.ATP, { replace: true, year: '2027' });
+    await rememberTournaments(env, 'WTA', slate.WTA, { replace: true, year: '2027' });
     const starts = [`${day}T10:00:00.000Z`, `${day}T14:00:00.000Z`, `${day}T18:00:00.000Z`];
-    await rememberFixtures(env, 'ATP', starts.map((start, i) => fixtureRow('ATP', '2', String(100 + i), start)));
-    await rememberFixtures(env, 'WTA', starts.map((start, i) => fixtureRow('WTA', '12', String(200 + i), start)));
+    const atpId = String(slate.ATP[1]?.id ?? slate.ATP[0].id);
+    const wtaId = String(slate.WTA[0].id);
+    await rememberFixtures(env, 'ATP', starts.map((start, i) => fixtureRow('ATP', atpId, String(100 + i), start)));
+    await rememberFixtures(env, 'WTA', starts.map((start, i) => fixtureRow('WTA', wtaId, String(200 + i), start)));
+}
+
+const MARCH_NORMAL = {
+    ATP: [
+        { id: 401, name: 'Indian Wells', tier: 'ATP Masters 1000', date: '2027-03-03T00:00:00.000Z' },
+        { id: 402, name: 'Santiago Open', tier: 'ATP 250', date: '2027-03-01T00:00:00.000Z' },
+    ],
+    WTA: [
+        { id: 411, name: 'Indian Wells', tier: 'WTA 1000', date: '2027-03-03T00:00:00.000Z' },
+        { id: 412, name: 'Austin Open', tier: 'WTA 250', date: '2027-03-01T00:00:00.000Z' },
+    ],
+};
+
+const MARCH_BUSY = {
+    ATP: [
+        { id: 501, name: 'Miami Open', tier: 'ATP Masters 1000', date: '2027-03-10T00:00:00.000Z' },
+        { id: 502, name: 'Houston Open', tier: 'ATP 250', date: '2027-03-08T00:00:00.000Z' },
+        { id: 503, name: 'Marrakech Open', tier: 'ATP 250', date: '2027-03-08T00:00:00.000Z' },
+    ],
+    WTA: [
+        { id: 511, name: 'Miami Open', tier: 'WTA 1000', date: '2027-03-10T00:00:00.000Z' },
+        { id: 512, name: 'Charleston Open', tier: 'WTA 500', date: '2027-03-08T00:00:00.000Z' },
+    ],
+};
+
+async function fireSixHourTwice(env, when, calls) {
+    vi.setSystemTime(when);
+    await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+    const afterFirst = { totals: groupTotals(env, new Date(when).toISOString().slice(0, 10)), fetches: calls.length };
+    await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+    const afterSecond = { totals: groupTotals(env, new Date(when).toISOString().slice(0, 10)), fetches: calls.length };
+    expect(afterSecond.fetches).toBe(afterFirst.fetches);
+    expect(afterSecond.totals).toEqual(afterFirst.totals);
+    return afterFirst;
 }
 
 function installFetch(calls) {
@@ -218,6 +254,8 @@ describe('per-group feed budget', () => {
 
         resetQuotaStopStateForTests();
         installCaches();
+        const onceCalls = [];
+        installFetch(onceCalls);
         const onceEnv = mockEnv();
         await seedDay(onceEnv, normalDay);
         const slot = Date.parse(`${normalDay}T00:00:00.000Z`);
@@ -225,9 +263,12 @@ describe('per-group feed budget', () => {
         await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, onceEnv);
         await worker.scheduled({ scheduledTime: slot, cron: '*/15 * * * *' }, onceEnv);
         const once = groupTotals(onceEnv, normalDay);
+        const onceFetches = onceCalls.length;
 
         resetQuotaStopStateForTests();
         installCaches();
+        const doubledCalls = [];
+        installFetch(doubledCalls);
         const doubledEnv = mockEnv();
         await seedDay(doubledEnv, normalDay);
         vi.setSystemTime(slot);
@@ -236,21 +277,21 @@ describe('per-group feed budget', () => {
         await worker.scheduled({ scheduledTime: slot, cron: '*/15 * * * *' }, doubledEnv);
         await worker.scheduled({ scheduledTime: slot, cron: '*/15 * * * *' }, doubledEnv);
         const doubled = groupTotals(doubledEnv, normalDay);
+        const doubledFetches = doubledCalls.length;
+
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, doubledEnv);
+        await worker.scheduled({ scheduledTime: slot, cron: '*/15 * * * *' }, doubledEnv);
+        const tripled = groupTotals(doubledEnv, normalDay);
+        const tripledFetches = doubledCalls.length;
 
         expect(normal).toEqual({ schedule: 16, rankings: 2, events: 9, live: 13, global: 40 });
         expect(busy).toEqual({ schedule: 24, rankings: 1, events: 9, live: 7, global: 41 });
         expect(once).toEqual({ schedule: 6, rankings: 2, events: 9, live: 0, global: 17 });
-        expect({
-            schedule: doubled.schedule,
-            rankings: doubled.rankings,
-            events: doubled.events,
-            live: doubled.live,
-        }).toEqual({
-            schedule: once.schedule,
-            rankings: once.rankings,
-            events: once.events,
-            live: once.live,
-        });
+        expect(onceFetches).toBe(17);
+        expect(doubled).toEqual(once);
+        expect(doubledFetches).toBe(onceFetches);
+        expect(tripled).toEqual(once);
+        expect(tripledFetches).toBe(onceFetches);
         expect(normal.schedule).toBe(FEED_LIMITS.matchSchedule);
         expect(normal.live).toBe(FEED_LIMITS.liveScores);
         expect(busy.schedule).toBe(BUSY_LIMITS.matchSchedule);
@@ -288,8 +329,131 @@ describe('per-group feed budget', () => {
             ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
             RAPIDAPI_DAILY_CALL_CAP: '50',
         }, when, GROUP_SCHEDULE);
-        await claimRapidSlot(retry);
+        await expect(claimRapidSlot(retry)).rejects.toBeInstanceOf(QuotaStopError);
         expect(tally(env, 'rapidapi-schedule', '2027-01-12')).toBe(1);
-        expect(tally(env, 'rapidapi', '2027-01-12')).toBe(2);
+        expect(tally(env, 'rapidapi', '2027-01-12')).toBe(1);
+    });
+
+    it('throws QuotaStopError when D1 cannot be read', async () => {
+        const when = new Date('2027-01-12T00:00:00.000Z');
+        const scheduled = withScheduleSlot({
+            ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
+            RAPIDAPI_DAILY_CALL_CAP: '50',
+        }, when, GROUP_SCHEDULE);
+        env.DB.prepare = () => {
+            throw new Error('d1 unavailable');
+        };
+        await expect(claimRapidSlot(scheduled)).rejects.toBeInstanceOf(QuotaStopError);
+    });
+
+    it('releases the slot marker when the group claim fails', async () => {
+        const day = '2027-01-12';
+        const when = new Date(`${day}T00:00:00.000Z`);
+        env.DB._tables.call_tally.push({
+            provider: 'rapidapi-schedule',
+            utc_day: day,
+            count: FEED_LIMITS.matchSchedule,
+        });
+        const scheduled = withScheduleSlot({
+            ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
+            RAPIDAPI_DAILY_CALL_CAP: '50',
+        }, when, GROUP_SCHEDULE);
+        await expect(claimRapidSlot(scheduled)).rejects.toBeInstanceOf(QuotaStopError);
+        expect(tally(env, 'rapidapi-schedule', day)).toBe(FEED_LIMITS.matchSchedule);
+        expect(tally(env, 'rapidapi', day)).toBe(0);
+        const markers = (env.DB._tables.call_tally || []).filter(row => String(row.provider).startsWith('slot:schedule:'));
+        expect(markers).toEqual([]);
+    });
+
+    it.each([
+        ['2027-03-06', MARCH_NORMAL, false],
+        ['2027-03-13', MARCH_BUSY, true],
+    ])('adds nothing when every 6-hour slot on %s fires twice', async (day, slate, busy) => {
+        const dayEnv = mockEnv();
+        const dayCalls = [];
+        installFetch(dayCalls);
+        await seedDay(dayEnv, day, slate);
+        const noon = new Date(`${day}T12:00:00.000Z`);
+        vi.setSystemTime(noon);
+        if (busy) {
+            expect(await tourEventsInPlay(dayEnv, noon)).toBeGreaterThan(4);
+            expect(await activeGroupCap(dayEnv, GROUP_LIVE, noon)).toBe(BUSY_LIMITS.liveScores);
+        } else {
+            expect(await tourEventsInPlay(dayEnv, noon)).toBeLessThanOrEqual(4);
+            expect(await activeGroupCap(dayEnv, GROUP_LIVE, noon)).toBe(FEED_LIMITS.liveScores);
+        }
+
+        const start = Date.parse(`${day}T00:00:00.000Z`);
+        let liveAt1800 = 0;
+        for (let minute = 0; minute < 24 * 60; minute += 15) {
+            const when = start + minute * 60_000;
+            vi.setSystemTime(when);
+            if (minute % (6 * 60) === 0) await fireSixHourTwice(dayEnv, when, dayCalls);
+            const liveBefore = tally(dayEnv, 'rapidapi-live', day);
+            const fetchBefore = dayCalls.length;
+            await worker.scheduled({ scheduledTime: when, cron: '*/15 * * * *' }, dayEnv);
+            if (when === Date.parse(`${day}T18:00:00.000Z`)) {
+                liveAt1800 = tally(dayEnv, 'rapidapi-live', day) - liveBefore;
+                if (busy) expect(dayCalls.length).toBeGreaterThan(fetchBefore);
+            }
+        }
+
+        const totals = groupTotals(dayEnv, day);
+        expect(totals.global).toBeLessThan(50);
+        if (busy) {
+            expect(totals).toEqual({ schedule: 24, rankings: 1, events: 9, live: 7, global: 41 });
+        } else {
+            expect(totals).toEqual({ schedule: 16, rankings: 1, events: 9, live: 13, global: 39 });
+        }
+        expect(totals.schedule).toBeLessThanOrEqual(busy ? BUSY_LIMITS.matchSchedule : FEED_LIMITS.matchSchedule);
+        expect(totals.live).toBeLessThanOrEqual(busy ? BUSY_LIMITS.liveScores : FEED_LIMITS.liveScores);
+        if (busy) expect(liveAt1800).toBeGreaterThan(0);
+        expect(dayCalls.length).toBe(totals.global);
+    });
+
+    it('does not repeat successful schedule calls when the same slot is retried after a 500', async () => {
+        const day = '2027-01-12';
+        const slot = Date.parse(`${day}T00:00:00.000Z`);
+        vi.setSystemTime(slot);
+        await seedDay(env, day);
+        let scheduleCalls = 0;
+        globalThis.fetch = vi.fn(async (url) => {
+            calls.push(String(url));
+            const href = String(url);
+            const headers = {
+                'content-type': 'application/json',
+                'x-ratelimit-requests-remaining': '900',
+                'x-ratelimit-requests-limit': '1000',
+            };
+            if (/\/(atp|wta)\/(fixtures|fixtures\/tournament)\b/.test(href) || /\/(atp|wta)\/fixtures/.test(href)) {
+                scheduleCalls += 1;
+                if (scheduleCalls === 2) {
+                    return new Response(JSON.stringify({ error: true }), { status: 500, headers });
+                }
+            }
+            if (href.includes('/ranking/singles')) {
+                const page = Number(new URL(href).searchParams.get('pageNo') || 1);
+                const data = page > 1 ? [] : [{ position: 1, point: 100, date: '2027-01-04', player: { id: 1, name: 'Ada' } }];
+                return new Response(JSON.stringify({ data }), { status: 200, headers });
+            }
+            if (href.includes('/tournament/info/')) {
+                return new Response(JSON.stringify({ data: { name: 'Event' } }), { status: 200, headers });
+            }
+            if (href.includes('/tournament/results/')) {
+                return new Response(JSON.stringify({ data: { singles: [] } }), { status: 200, headers });
+            }
+            return new Response(JSON.stringify({ data: [], hasNextPage: false }), { status: 200, headers });
+        });
+
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, env);
+        expect(scheduleCalls).toBeGreaterThan(1);
+        const afterFirst = groupTotals(env, day);
+        const fetchesAfterFirst = calls.length;
+        expect(afterFirst.schedule).toBeGreaterThan(0);
+
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, env);
+        expect(calls.length).toBe(fetchesAfterFirst);
+        expect(groupTotals(env, day)).toEqual(afterFirst);
+        expect(afterFirst.global).toBe(fetchesAfterFirst);
     });
 });
