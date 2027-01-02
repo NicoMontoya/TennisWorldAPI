@@ -560,7 +560,13 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         const earlier = await earlierSlotJobs(env, GROUP_SCHEDULE, slot);
         const chosenAt = event => lastChosenSlot(earlier, event.tour, event.id);
         const chosenTimes = event => chosenCount(earlier, event.tour, event.id);
-        const keyCmp = (x, y) => String(x.tour).localeCompare(String(y.tour)) || Number(x.id) - Number(y.id);
+        // A full tie at 00:00 alternates the first tour by UTC date so ATP
+        // is not always first. Other slot times keep ATP, then WTA.
+        const tieTour = slot.getUTCHours() === 0 && slot.getUTCMinutes() === 0 && slot.getUTCDate() % 2 === 1 ? 'WTA' : 'ATP';
+        const keyCmp = (x, y) => {
+            if (x.tour !== y.tour) return x.tour === tieTour ? -1 : 1;
+            return Number(x.id) - Number(y.id);
+        };
         const rotateCmp = (x, y) => chosenTimes(x) - chosenTimes(y) || chosenAt(x).localeCompare(chosenAt(y));
         const events = tours.flatMap(tour => found[tour].events);
         const unstored = events.filter(event => !Number.isFinite(event.nextMs))

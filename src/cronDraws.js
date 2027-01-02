@@ -6,10 +6,10 @@ import { withEffectiveStart } from './effectiveStart.js';
 import { requireFeedTour } from './security.js';
 import { boardFromPull } from './eventRefresh.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
-import { buildDrawPayload, drawFinalDone, storeBuiltDraw } from './drawBuild.js';
+import { buildDrawPayload, drawFinalDone, storeBuiltDrawConfirmed } from './drawBuild.js';
 import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
 import { FEED_LIMITS, GROUP_EVENTS, markFetched } from './feedBudget.js';
-import { readSlotJobs, slotWhen, writeSlotJobs } from './slotJobs.js';
+import { readSlotJobs, slotStamp, slotWhen, writeSlotJobs } from './slotJobs.js';
 
 const DAY_MS = 86_400_000;
 export const DRAW_REFRESH_CALLS = 3;
@@ -99,6 +99,87 @@ export function weekTourEvents(items, now = new Date(), fixtureRows = []) {
 
 function drawRefreshKey(tour, tournamentKey) {
     return ['draw-refresh', tour, tournamentKey];
+}
+
+function drawRetryKey(tour, tournamentKey, day) {
+    return ['draw-retry', tour, tournamentKey, day];
+}
+
+async function failedStoreRetries(env, tour, tournamentKey, day) {
+    try {
+        const mark = await cache.get(env, ...drawRetryKey(tour, tournamentKey, day));
+        return mark?.data?.day === day ? Number(mark.data.fails) || 0 : 0;
+    } catch {
+        return 0;
+    }
+}
+
+async function noteFailedStoreRetry(env, tour, tournamentKey, now) {
+    const day = utcDay(now);
+    const fails = (await failedStoreRetries(env, tour, tournamentKey, day)) + 1;
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day, fails },
+            ...drawRetryKey(tour, tournamentKey, day),
+            { skipStale: true },
+        );
+    } catch { /* retry marker is best-effort */ }
+    return fails;
+}
+
+function retryCapReached(fails, event) {
+    return fails >= 2 && !event.finalDue && !event.followUp;
+}
+
+function drawPullKey(tour, tournamentKey, day) {
+    return ['draw-pull', tour, tournamentKey, day];
+}
+
+function drawAttemptKey(slot, tour, tournamentKey) {
+    return ['draw-slot-attempt', slot, tour, tournamentKey];
+}
+
+async function readDayPull(env, tour, tournamentKey, day) {
+    try {
+        const hit = await cache.get(env, ...drawPullKey(tour, tournamentKey, day));
+        if (hit?.data?.day === day && hit.data.results && hit.data.fixtures) return hit.data;
+    } catch { /* miss */ }
+    return null;
+}
+
+async function saveDayPull(env, tour, tournamentKey, day, results, fixtures) {
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day, results, fixtures },
+            ...drawPullKey(tour, tournamentKey, day),
+            { skipStale: true },
+        );
+    } catch { /* pull cache is best-effort */ }
+}
+
+async function slotAttempted(env, slot, tour, tournamentKey) {
+    try {
+        const hit = await cache.get(env, ...drawAttemptKey(slot, tour, tournamentKey));
+        return hit?.data?.slot === slot;
+    } catch {
+        return false;
+    }
+}
+
+async function markSlotAttempted(env, slot, tour, tournamentKey) {
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { slot },
+            ...drawAttemptKey(slot, tour, tournamentKey),
+            { skipStale: true },
+        );
+    } catch { /* attempt marker is best-effort */ }
 }
 
 function drawInfoKey(tour, tournamentKey) {
@@ -246,7 +327,14 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     } else {
         let planLeft = left;
         for (const event of queue) {
-            const cost = event.info ? 2 : 3;
+            const fails = await failedStoreRetries(env, event.tour, event.id, utcDay(now));
+            if (retryCapReached(fails, event)) continue;
+            const freshCost = event.info ? 2 : 3;
+            const savedPull = planLeft < freshCost
+                ? await readDayPull(env, event.tour, event.id, utcDay(now))
+                : null;
+            const cost = savedPull ? 0 : freshCost;
+            if (savedPull) event.reusePull = true;
             if (planLeft < cost) break;
             const againToday = await refreshedToday(env, event.tour, event.id, now);
             const repeatFinal = event.finalDue && againToday && hour >= 18;
@@ -255,7 +343,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             planned.push(event);
             planLeft -= cost;
         }
-        const plannedCalls = planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+        const plannedCalls = planned.reduce((sum, event) => sum + (event.reusePull ? 0 : (event.info ? 2 : 3)), 0);
         await writeSlotJobs(env, GROUP_EVENTS, slot, {
             jobs: planned.map(event => ({
                 tour: event.tour,
@@ -271,13 +359,21 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
 
     const slotCap = Number.isFinite(Number(held?.cap))
         ? Number(held.cap)
-        : planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+        : planned.reduce((sum, event) => sum + (event.reusePull ? 0 : (event.info ? 2 : 3)), 0);
     if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = { group: GROUP_EVENTS, cap: Math.max(0, slotCap) };
 
+    const slotStampNow = slotStamp(slot);
     for (const event of planned) {
+        const fails = await failedStoreRetries(env, event.tour, event.id, utcDay(now));
+        if (retryCapReached(fails, event)) continue;
+        if (await slotAttempted(env, slotStampNow, event.tour, event.id)) continue;
         const info = event.info || await cachedInfo(env, event.tour, event.id);
         event.info = info;
-        const cost = event.info ? 2 : 3;
+        const freshCost = event.info ? 2 : 3;
+        const savedPull = left < freshCost
+            ? await readDayPull(env, event.tour, event.id, utcDay(now))
+            : null;
+        const cost = savedPull ? 0 : freshCost;
         if (left < cost) break;
         const againToday = await refreshedToday(env, event.tour, event.id, now);
         const repeatFinal = event.finalDue && againToday && hour >= 18;
@@ -287,6 +383,11 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         let resultsData;
         let fixturesData;
         let infoData = event.info ? { data: event.info } : null;
+        if (savedPull) {
+            resultsData = savedPull.results;
+            fixturesData = savedPull.fixtures;
+            await markSlotAttempted(env, slotStampNow, event.tour, event.id);
+        }
         const pull = async (fn) => {
             try {
                 return { data: await fn(), held: false };
@@ -295,7 +396,8 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
                 throw err;
             }
         };
-        try {
+        if (!savedPull) try {
+            await markSlotAttempted(env, slotStampNow, event.tour, event.id);
             const tour = requireFeedTour(event.tour);
             const results = await pull(() => rapidAPI.tournamentResults(env, tour, event.id));
             if (!results.held) {
@@ -309,7 +411,10 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
                 left -= 1;
                 fixturesData = fixtures.data;
             }
-            if (!event.info) {
+            // Info is useful only when this fire can still store the draw.
+            // A held or failed results/fixtures call must not spend an extra
+            // info call on a duplicate fire.
+            if (!event.info && resultsData && fixturesData) {
                 let fetched = null;
                 let infoHeld = false;
                 try {
@@ -328,15 +433,15 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         } catch (err) {
             used += 1;
             left -= 1;
+            await noteFailedStoreRetry(env, event.tour, event.id, now);
             continue;
         }
         // A held marker means that request already went out on the first fire.
         // Keep walking the stored job list so later events are not left until
         // the next day, and do not spend local budget for the held call.
-        if (!resultsData || !fixturesData) {
-            if (!resultsData && !fixturesData) await markRefreshed(env, event.tour, event.id, now);
-            continue;
-        }
+        // Mark the event refreshed only after the draw is stored.
+        if (!resultsData || !fixturesData) continue;
+        await saveDayPull(env, event.tour, event.id, utcDay(now), resultsData, fixturesData);
 
         const completed = resultsData?.data?.singles || [];
         const upcoming = fixturesData?.data || [];
@@ -351,26 +456,38 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             infoData: infoData || { data: { name: event.name } },
             rankMap,
         });
-        const stored = await storeBuiltDraw(env, event.tour, event.id, payload);
+        const storedResult = await storeBuiltDrawConfirmed(env, event.tour, event.id, payload);
+        if (!storedResult.confirmed) {
+            await noteFailedStoreRetry(env, event.tour, event.id, now);
+            continue;
+        }
+        const stored = storedResult.payload;
         await noteFinalStored(env, event.tour, event.id, stored, now);
-        if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
-        const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
-        try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
-        try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
-        try { await cache.set(env, TTL.fixtures, await mergeTourRows(env, 'fixtures5', event.tour, event, pulled.fixtures, activeIds[event.tour], ['', '']), 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
-        let fetchedAt = null;
-        try {
-            const previous = await cache.get(env, 'livescore3', event.tour, 'all');
-            fetchedAt = previous?.fetchedAt || null;
-        } catch { /* keep the previous feed time */ }
-        const writeBoard = (board, parts) => (fetchedAt
-            ? cache.set(env, TTL.livescoreSeen, board, ...parts, { fetchedAt })
-            : cache.set(env, TTL.livescoreSeen, board, ...parts));
-        try { await writeBoard(await mergeTourRows(env, 'livescore3', event.tour, event, pulled.board, activeIds[event.tour]), ['livescore3', event.tour, 'all']); } catch { /* cache is fail-soft */ }
-        try { await writeBoard(pulled.board, ['livescore3', event.tour, event.id]); } catch { /* cache is fail-soft */ }
+        // A reused pull can be hours old. Store the draw from it, but do not
+        // write that stale board over a later live Finished row, and do not
+        // mark a follow-up or fetch that this fire did not make.
+        if (!savedPull) {
+            if (event.followUp) await markFollowUpDone(env, event.tour, event.id, now);
+            const pulled = boardFromPull(event.tour, event, resultsData, fixturesData, now);
+            try { await rememberFixtures(env, event.tour, pulled.fixtures); } catch { /* last-good is best-effort */ }
+            try { await cache.set(env, TTL.fixtures, pulled.fixtures, 'fixtures5', event.tour, event.id, '', ''); } catch { /* cache is fail-soft */ }
+            try { await cache.set(env, TTL.fixtures, await mergeTourRows(env, 'fixtures5', event.tour, event, pulled.fixtures, activeIds[event.tour], ['', '']), 'fixtures5', event.tour, 'all', '', ''); } catch { /* cache is fail-soft */ }
+            let fetchedAt = null;
+            try {
+                const previous = await cache.get(env, 'livescore3', event.tour, 'all');
+                fetchedAt = previous?.fetchedAt || null;
+            } catch { /* keep the previous feed time */ }
+            const writeBoard = (board, parts) => (fetchedAt
+                ? cache.set(env, TTL.livescoreSeen, board, ...parts, { fetchedAt })
+                : cache.set(env, TTL.livescoreSeen, board, ...parts));
+            try { await writeBoard(await mergeTourRows(env, 'livescore3', event.tour, event, pulled.board, activeIds[event.tour]), ['livescore3', event.tour, 'all']); } catch { /* cache is fail-soft */ }
+            try { await writeBoard(pulled.board, ['livescore3', event.tour, event.id]); } catch { /* cache is fail-soft */ }
+        }
         await markRefreshed(env, event.tour, event.id, now);
-        await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
-        await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
+        if (!savedPull) {
+            await markFetched(env, 'tournament-fixtures', `${event.tour}:${event.id}`, utcDay(now));
+            await markFetched(env, 'tournament-results', `${event.tour}:${event.id}`, utcDay(now));
+        }
     }
     return { used, left };
 }
