@@ -19,3 +19,4 @@
 0003_picks.sql
 0004_matchup.sql
 0005_picks_lock.sql
+0009_picks_confidence.sql

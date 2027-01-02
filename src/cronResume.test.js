@@ -86,6 +86,10 @@ function feed(total, dateFor) {
 
 beforeEach(() => {
     vi.useFakeTimers();
+    // Seed writes stamp fetched_at with Date.now(). The simulated pulls below
+    // run in January 2027, so the clock must sit before that week or a later
+    // wall time leaves the seed rows in place and doubles the standings count.
+    vi.setSystemTime(new Date('2027-01-03T00:00:00.000Z'));
     globalThis.caches = {
         default: {
             async match() { return undefined; },

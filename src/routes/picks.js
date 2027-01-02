@@ -11,10 +11,11 @@ import { readFixtures, readStandings } from '../d1Store.js';
 import { readFixtureBoard } from './fixtures.js';
 import { fixtureTier } from '../transforms/fixtureTier.js';
 import { assertMember } from './auth.js';
+import { positionState, positionTimes, positionSummary } from '../picksPositions.js';
 import { rateLimit } from '../security.js';
 import { picksNow } from '../picksClock.js';
 import { decideGrade, publicVoidReason } from '../picksGrade.js';
-import { listPicks, lockPick, readPick, saveGrade, upsertPick } from '../picksStore.js';
+import { listPicks, lockPick, readPick, saveGrade, upsertPick, validConfidence } from '../picksStore.js';
 import {
     observeBoard, lockDueRows, freezeLockPairs, recordPlayedPairs, readLockRows, readLockRowsForMatch,
     lockRowForPick, lockKeysFrom, rowLocked, plannedLock, unorderedPair, matchId, pickCounts,
@@ -254,6 +255,37 @@ function savedPair(pick) {
     return unorderedPair(pick.player1_key, pick.player2_key);
 }
 
+function fixturePair(match) {
+    const [p1, p2] = playerKeys(match || {});
+    return unorderedPair(p1, p2);
+}
+
+// Before lock, a saved pair that no longer matches the fixture is shown as
+// player_changed. The stored row is left alone, so the original pair coming
+// back shows the saved pick and confidence again. Pair order does not matter.
+function pairChangedBeforeLock(pick, match, lock, nowMs) {
+    if (!pick || !match) return false;
+    if (pick.locked_at != null || rowLocked(lock, nowMs)) return false;
+    const saved = savedPair(pick);
+    const now = fixturePair(match);
+    return Boolean(saved[0] && now[0] && (saved[0] !== now[0] || saved[1] !== now[1]));
+}
+
+function shownPick(pick, match, lock, nowMs) {
+    if (!pairChangedBeforeLock(pick, match, lock, nowMs)) {
+        if (pick?.result === 'void' && pick.void_reason === 'player_changed'
+            && pick.locked_at == null && !rowLocked(lock, nowMs) && match) {
+            const saved = savedPair(pick);
+            const now = fixturePair(match);
+            if (saved[0] && now[0] && saved[0] === now[0] && saved[1] === now[1]) {
+                return { ...pick, result: 'pending', void_reason: '' };
+            }
+        }
+        return pick;
+    }
+    return { ...pick, result: 'void', void_reason: 'player_changed', confidence: null };
+}
+
 async function setPick(env, pick, result, reason, extra = {}) {
     if (pick.result === result && (pick.void_reason || '') === reason
         && (extra.firstSeenAt === undefined || seenAt(pick.scoreless_first_seen_at) === seenAt(extra.firstSeenAt))
@@ -274,11 +306,7 @@ async function gradeOne(env, pick, lock, schedule, nowMs) {
     const locked = pick.locked_at != null || rowLocked(lock, nowMs);
     const saved = savedPair(pick);
     if (!locked) {
-        if (!schedule || !saved[0]) return;
-        const now = unorderedPair(schedule.player1Key, schedule.player2Key);
-        if (now[0] && (now[0] !== saved[0] || now[1] !== saved[1])) {
-            await setPick(env, pick, 'void', 'player_changed');
-        }
+        // A pair change before lock is a read-time view. Do not rewrite the row.
         return;
     }
     if (pick.result === 'correct' || pick.result === 'wrong') return;
@@ -329,6 +357,9 @@ function mineView(pick, match) {
         player2Name: match?.player2Name || '',
         updatedAt: Number(pick.updated_at),
         lockedAt: pick.locked_at == null ? null : Number(pick.locked_at),
+        confidence: pick.result === 'void' && publicVoidReason(pick.void_reason) === 'player_changed'
+            ? null
+            : (pick.confidence == null ? null : Number(pick.confidence)),
     };
 }
 
@@ -480,7 +511,10 @@ export async function handlePicksOpen(request, env) {
             hiddenTours.add(tourOf(match));
             continue;
         }
-        const pick = mineFor(match);
+        const stored = mineFor(match);
+        const lock = locks.get(matchId(tourOf(match), String(match.matchKey)));
+        const changed = pairChangedBeforeLock(stored, match, lock, nowMs);
+        const pick = changed ? null : stored;
         open.push({
             matchKey: String(match.matchKey),
             tournamentKey: String(match.tournamentKey || ''),
@@ -499,6 +533,7 @@ export async function handlePicksOpen(request, env) {
             player2Key: p2,
             player2Name: match.player2Name || '',
             pick: pick ? String(pick.picked_player_key) : null,
+            confidence: pick && pick.confidence != null ? Number(pick.confidence) : null,
         });
     }
     open.sort((a, b) => (a.locksAtUtc || '').localeCompare(b.locksAtUtc || '')
@@ -519,6 +554,10 @@ export async function handlePicksSave(request, env) {
     const playerKey = typeof body.playerKey === 'string' ? body.playerKey.trim() : '';
     if (!KEY_RE.test(matchKey) || !KEY_RE.test(playerKey)) {
         throw httpError('matchKey and playerKey are required', 400);
+    }
+    const hasConfidence = Object.prototype.hasOwnProperty.call(body, 'confidence');
+    if (hasConfidence && body.confidence !== null && !validConfidence(body.confidence)) {
+        throw httpError('confidence must be an integer from 50 to 99 or null.', 400, 'bad_confidence');
     }
     await rateLimit(env, request, 'picks', {
         max: PICKS_PER_MINUTE,
@@ -586,6 +625,7 @@ export async function handlePicksSave(request, env) {
         tour,
         pairLo,
         pairHi,
+        ...(hasConfidence ? { confidence: body.confidence } : {}),
     }, nowMs);
     const saved = await readPick(env, user.email, matchKey);
     if (!saved) throw httpError("Couldn't save this pick.", 500);
@@ -611,6 +651,7 @@ export async function handlePicksSave(request, env) {
         result: saved.result || 'pending',
         voidReason: null,
         locksAtUtc: new Date(decision.lockAt).toISOString(),
+        confidence: saved.confidence == null ? null : Number(saved.confidence),
     };
 }
 
@@ -629,13 +670,17 @@ export async function handlePicksMine(request, env) {
             const t = lock ? lock.tour : (pick.pick_tour || pick.tour || '');
             const same = board.matches.filter(row => String(row.matchKey) === String(pick.match_key));
             const match = t ? same.find(row => tourOf(row) === t) : (same.length === 1 ? same[0] : undefined);
-            const view = { ...mineView(pick, match), tour: t || (match ? tourOf(match) : '') };
-            if (pick.result === 'correct' || pick.result === 'wrong') {
-                view.counts = !pause.countingPaused && pickCounts(pick);
+            const shown = shownPick(pick, match, lock, nowMs);
+            const view = { ...mineView(shown, match), tour: t || (match ? tourOf(match) : '') };
+            if (shown.result === 'correct' || shown.result === 'wrong') {
+                view.counts = !pause.countingPaused && pickCounts(shown);
             }
+            Object.assign(view, positionState(shown, lock, match,
+                match ? gradeRow(match, board.overlays) : null, view.counts === true, nowMs),
+                positionTimes(shown, lock, match, nowMs));
             return view;
         });
-    return { picks: views };
+    return { picks: views, summary: positionSummary(views) };
 }
 
 export async function handleLeaderboard(request, env) {

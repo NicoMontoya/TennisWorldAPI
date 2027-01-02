@@ -25,9 +25,14 @@ export const TIER_ORDER = {
     'Finals': 4,
 };
 
-export function isMainTourTier(tier) {
-    if (!tier) return false;
-    return MAIN_TOUR_TIERS.some(t => String(tier).includes(t));
+const TEAM_EVENT_NAME = /\bunited cup\b|\bdavis cup\b|\bbillie jean\b|\bbjk\b|\bfed cup\b/i;
+
+export function isMainTourTier(tier, name) {
+    if (tier && MAIN_TOUR_TIERS.some(t => String(tier).includes(t))) return true;
+    // Team events such as the United Cup often carry a rank label that is
+    // not one of the 250/500/Masters/Slam strings above. The name still
+    // marks them as main tour, matching fixtureTier.
+    return TEAM_EVENT_NAME.test(`${tier || ''} ${name || ''}`);
 }
 
 export function tierPriority(tier) {
@@ -154,7 +159,7 @@ export function keepLiveEventForScores(event, { tour, tournamentKey, calendarByI
     if (tournamentKey && parsed.tournamentId !== String(tournamentKey)) return false;
     if (calendarById?.size) {
         const cal = calendarById.get(parsed.tournamentId);
-        if (cal && !isMainTourTier(cal.tier)) return false;
+        if (cal && !isMainTourTier(cal.tier, cal.name)) return false;
     }
     return true;
 }

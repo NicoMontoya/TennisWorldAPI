@@ -7,12 +7,19 @@ const GUARD = `NOT EXISTS (SELECT 1 FROM pick_matches m
         WHERE m.match_key = ? AND (m.tour = ? OR ? = '')
           AND (m.locked_at IS NOT NULL OR (m.lock_at IS NOT NULL AND m.lock_at <= ?)))`;
 
-export const UPSERT_PICK_SQL = `INSERT INTO picks (${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock)
-SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?, ?, ?, ?, ?, 1
+// Omitted confidence is kept only for the same player against the same opponent.
+const KEEP_CONFIDENCE_SQL = `CASE WHEN picks.picked_player_key <> excluded.picked_player_key
+        OR picks.pick_player_lo <> excluded.pick_player_lo
+        OR picks.pick_player_hi <> excluded.pick_player_hi
+    THEN NULL ELSE picks.confidence END`;
+
+const buildUpsertSql = (explicitConfidence) => `INSERT INTO picks (${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock, confidence)
+SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?, ?, ?, ?, ?, 1, ?
 WHERE ? > ?
   AND ${GUARD}
 ON CONFLICT(member_id, match_key) DO UPDATE SET
     picked_player_key = excluded.picked_player_key,
+    confidence = ${explicitConfidence ? 'excluded.confidence' : KEEP_CONFIDENCE_SQL},
     updated_at = CASE
         WHEN picks.picked_player_key = excluded.picked_player_key THEN picks.updated_at
         ELSE excluded.updated_at
@@ -37,8 +44,15 @@ WHERE picks.locked_at IS NULL AND excluded.lock_at > ?
        OR picks.pick_player_lo <> excluded.pick_player_lo
        OR picks.pick_player_hi <> excluded.pick_player_hi
        OR picks.under_match_lock <> 1
+       OR picks.confidence IS NOT (${explicitConfidence ? 'excluded.confidence' : KEEP_CONFIDENCE_SQL})
        OR (picks.result = 'void' AND picks.void_reason = 'player_changed'))
   AND ${GUARD}`;
+
+export const UPSERT_PICK_SQL = buildUpsertSql(false);
+
+export function validConfidence(value) {
+    return Number.isInteger(value) && value >= 50 && value <= 99;
+}
 
 const LOCK_SQL = `UPDATE picks SET locked_at = ?, player1_key = ?, player2_key = ?, rank_gap = ?
 WHERE member_id = ? AND match_key = ? AND locked_at IS NULL`;
@@ -47,7 +61,7 @@ const GRADE_SQL = `UPDATE picks SET result = ?, void_reason = ?, scoreless_first
 WHERE member_id = ? AND match_key = ?
 AND (result != ? OR void_reason != ? OR IFNULL(scoreless_first_seen_at, -1) != IFNULL(?, -1) OR scoreless_status_as_of != ?)`;
 
-const SELECT_SQL = `SELECT ${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock, count_eligible FROM picks`;
+const SELECT_SQL = `SELECT ${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock, count_eligible, confidence FROM picks`;
 
 function db(env) {
     if (!env?.DB || typeof env.DB.prepare !== 'function') {
@@ -62,9 +76,14 @@ function changesOf(result) {
 }
 
 export async function upsertPick(env, row, nowMs) {
+    const explicitConfidence = row.confidence !== undefined;
+    const confidence = explicitConfidence ? row.confidence : null;
+    if (confidence !== null && !validConfidence(confidence)) {
+        throw new Error('Invalid stored confidence');
+    }
     const tour = row.tour || '';
     const guard = [row.matchKey, tour, tour, nowMs];
-    const result = await db(env).prepare(UPSERT_PICK_SQL).bind(
+    const result = await db(env).prepare(buildUpsertSql(explicitConfidence)).bind(
         row.memberId,
         row.matchKey,
         row.playerKey,
@@ -76,6 +95,7 @@ export async function upsertPick(env, row, nowMs) {
         row.pairLo || '',
         row.pairHi || '',
         nowMs,
+        confidence,
         row.lockAt,
         nowMs,
         ...guard,
