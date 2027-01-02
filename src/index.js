@@ -25,7 +25,7 @@ import { activeGroupCap, GROUP_EVENTS as EVENTS_GROUP } from './feedBudget.js';
 import { cache } from './cache.js';
 import { refreshLiveScores } from './liveRefresh.js';
 import { runScheduledRefresh, resetCronDay, RANK_SEED_UTC_HOUR as SCHEDULED_RANK_SEED_UTC_HOUR } from './cronSchedule.js';
-import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS } from './feedBudget.js';
+import { FEED_LIMITS, GROUP_EVENTS, GROUP_LIVE, GROUP_RANKINGS, GROUP_SCHEDULE } from './feedBudget.js';
 import { isQuotaStop } from './quotaStop.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, takeFetchedAt } from './fetchedAt.js';
 import { readAsOf } from './asOf.js';
@@ -47,7 +47,7 @@ import { handleFavorites, handleFavoritesToggle }              from './routes/fa
 import { handlePicksOpen, handlePicksSave, handlePicksMine, handleLeaderboard } from './routes/picks.js';
 import { handlePredict }      from './routes/predict.js';
 import { guardPublicGet, isEmptyPublicPayload } from './publicGetGuard.js';
-import { UPSTREAM_PUBLIC, UPSTREAM_RESULTS, UPSTREAM_SCHEDULED, visitorChoseIdOrDate, withPublicRead, withUpstreamClass } from './upstreamClass.js';
+import { UPSTREAM_PUBLIC, UPSTREAM_RESULTS, UPSTREAM_SCHEDULED, visitorChoseIdOrDate, withPublicRead, withScheduleSlot, withUpstreamClass } from './upstreamClass.js';
 import { handleBracketSave, handleBracketMine, handleBracketLeaders, handleBracketPublic } from './routes/userBrackets.js';
 
 // ── Route table (GET) ─────────────────────────────────────────────────────────
@@ -386,13 +386,13 @@ export async function handleScheduled(env, event) {
     const cron = typeof event?.cron === 'string' ? event.cron : '';
     const frequent = cron !== '' && cron !== '0 */6 * * *';
     if (frequent) {
-        env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_LIVE, UPSTREAM_NOW: when };
+        env = withScheduleSlot({ ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_LIVE, UPSTREAM_NOW: when }, when, GROUP_LIVE);
         const live = await refreshLiveScores(env, when);
         console.log('[cron] live refresh complete:', live.ok ? 'ok' : 'skip');
         return;
     }
 
-    env = { ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when };
+    env = withScheduleSlot({ ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when }, when, GROUP_EVENTS);
     try {
         const day = when.toISOString().slice(0, 10);
         let state = {};
@@ -410,7 +410,7 @@ export async function handleScheduled(env, event) {
         console.log('[cron] event refresh failed:', e.message);
     }
 
-    env = { ...env, UPSTREAM_GROUP: GROUP_RANKINGS };
+    env = withScheduleSlot({ ...env, UPSTREAM_GROUP: GROUP_RANKINGS }, when, GROUP_RANKINGS);
     await runScheduledRefresh(env, when);
 }
 
@@ -422,7 +422,13 @@ export default {
         // first on the 6-hour cron, and when a caller omits the cron name.
         if (cron === '' || cron === '0 */6 * * *') {
             try {
-                await refreshFixturesSchedule(env);
+                const when = scheduledInstant(event);
+                const scheduleEnv = withScheduleSlot({
+                    ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
+                    UPSTREAM_GROUP: GROUP_SCHEDULE,
+                    UPSTREAM_NOW: when,
+                }, when, GROUP_SCHEDULE);
+                await refreshFixturesSchedule(scheduleEnv);
             } catch (e) {
                 console.warn('[cron] fixtures refresh failed:', e.message);
             }

@@ -217,6 +217,29 @@ function utcDayOffset(now, days) {
         .slice(0, 10);
 }
 
+// Keys come only from the windowed fixture rows already in hand. Unfinished
+// events sort first, then keys compare as numbers so a short id such as 9 is
+// kept ahead of longer ids. Events with no window fixtures stay out.
+function overlayDrawKeys(fixtureRows) {
+    const byKey = new Map();
+    for (const row of fixtureRows || []) {
+        const id = String(row?.tournamentKey || '');
+        if (!/^\d{1,20}$/.test(id)) continue;
+        const entry = byKey.get(id) || { id, unfinished: false, fixtures: 0 };
+        entry.fixtures += 1;
+        if (!cacheRowFinal(row)) entry.unfinished = true;
+        byKey.set(id, entry);
+    }
+    return [...byKey.values()]
+        .filter(entry => entry.fixtures > 0)
+        .sort((a, b) => {
+            if (a.unfinished !== b.unfinished) return a.unfinished ? -1 : 1;
+            return Number(a.id) - Number(b.id);
+        })
+        .slice(0, 16)
+        .map(entry => entry.id);
+}
+
 function recallMerged(cacheKey, fetchedAt) {
     const hit = mergedMemo.get(fetchMemoryKey(cacheKey));
     if (!hit || Date.now() > hit.until) {
@@ -458,11 +481,7 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
             if (draw) pushDraw(draw, String(tournamentKey));
         } catch { /* stored draw only */ }
     } else {
-        const keys = [...new Set((fixtureRows || [])
-            .map(row => String(row?.tournamentKey || ''))
-            .filter(id => /^\d{1,20}$/.test(id)))]
-            .sort()
-            .slice(0, 16);
+        const keys = overlayDrawKeys(fixtureRows);
         try {
             for (const draw of await readDraws(env, tour, keys)) pushDraw(draw, draw.tournamentKey);
         } catch { /* stored draws only */ }

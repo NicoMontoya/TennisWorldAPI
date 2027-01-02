@@ -40,3 +40,47 @@ export async function claimCallSlot(env, provider, cap, now = new Date()) {
     }
     return Number(results[0].count);
 }
+
+export function slotMarkerProvider(group, slot) {
+    return `slot:${group}:${slot}`;
+}
+
+/** Current D1 count for one provider on this UTC day. Throws when D1 cannot be read. */
+export async function readCallCount(env, provider, now = new Date()) {
+    const db = env?.DB;
+    if (!db || typeof db.prepare !== 'function') throw new QuotaStopError();
+    try {
+        const res = await db.prepare(
+            'SELECT count FROM call_tally WHERE provider = ? AND utc_day = ?',
+        ).bind(provider, utcDay(now)).all();
+        return Number(res?.results?.[0]?.count || 0);
+    } catch {
+        throw new QuotaStopError();
+    }
+}
+
+/**
+ * Record that this cron slot already claimed its group budget.
+ * Returns true on the first claim and false when the same slot is claimed again.
+ */
+export async function claimSlotMarker(env, provider, now = new Date()) {
+    try {
+        await claimCallSlot(env, provider, 1, now);
+        return true;
+    } catch (err) {
+        const count = await readCallCount(env, provider, now);
+        if (count >= 1) return false;
+        throw err;
+    }
+}
+
+/** Drop a slot marker after the group claim fails, so a later retry can claim it. */
+export async function releaseSlotMarker(env, provider, now = new Date()) {
+    const db = env?.DB;
+    if (!db || typeof db.prepare !== 'function') return;
+    try {
+        await db.prepare(
+            'DELETE FROM call_tally WHERE provider = ? AND utc_day = ?',
+        ).bind(provider, utcDay(now)).run();
+    } catch { /* a leftover marker only skips a later group increment */ }
+}

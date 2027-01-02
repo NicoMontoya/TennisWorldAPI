@@ -2,7 +2,7 @@
 // Public page requests never claim a slot. Live scores and results may claim
 // only the results share. Scheduled refreshes may use the rest of the cap.
 
-import { claimCallSlot } from './callTally.js';
+import { claimCallSlot, claimSlotMarker, readCallCount, releaseSlotMarker, slotMarkerProvider } from './callTally.js';
 import { QuotaStopError, rapidDailyCallCap } from './quotaStop.js';
 import { activeGroupCap, groupProvider, higherPriorityGroups } from './feedBudget.js';
 
@@ -73,6 +73,27 @@ async function tallyCount(env, provider, when) {
     }
 }
 
+function takeSlotId(env, group) {
+    const base = env?.UPSTREAM_SLOT_BASE;
+    if (!base || !group) return '';
+    if (!env.UPSTREAM_SLOT_SEQ || typeof env.UPSTREAM_SLOT_SEQ !== 'object') {
+        env.UPSTREAM_SLOT_SEQ = { n: 0 };
+    }
+    env.UPSTREAM_SLOT_SEQ.n += 1;
+    return `${base}:${group}:${env.UPSTREAM_SLOT_SEQ.n}`;
+}
+
+export function withScheduleSlot(env, when, group) {
+    const at = when instanceof Date ? when : new Date(when);
+    return {
+        ...(env || {}),
+        UPSTREAM_NOW: at,
+        UPSTREAM_GROUP: group,
+        UPSTREAM_SLOT_BASE: at.toISOString(),
+        UPSTREAM_SLOT_SEQ: { n: 0 },
+    };
+}
+
 async function assertHigherPriorityReserve(env, group, cap, when) {
     let reserved = 0;
     for (const higher of higherPriorityGroups(group)) {
@@ -92,8 +113,28 @@ export async function claimRapidSlot(env) {
     if (cls === UPSTREAM_SCHEDULED) {
         const limit = await activeGroupCap(env, group, when);
         if (limit <= 0) throw new QuotaStopError();
-        await assertHigherPriorityReserve(env, group, cap, when);
-        await claimCallSlot(env, groupProvider(group), limit, when);
+        const slot = takeSlotId(env, group);
+        let already = false;
+        if (slot) {
+            const marker = slotMarkerProvider(group, slot);
+            already = (await readCallCount(env, marker, when)) >= 1;
+            if (!already) {
+                const first = await claimSlotMarker(env, marker, when);
+                if (!first) already = true;
+                else {
+                    try {
+                        await assertHigherPriorityReserve(env, group, cap, when);
+                        await claimCallSlot(env, groupProvider(group), limit, when);
+                    } catch (err) {
+                        await releaseSlotMarker(env, marker, when);
+                        throw err;
+                    }
+                }
+            }
+        } else {
+            await assertHigherPriorityReserve(env, group, cap, when);
+            await claimCallSlot(env, groupProvider(group), limit, when);
+        }
     }
     await claimCallSlot(env, 'rapidapi', cap, when);
 }
