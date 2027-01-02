@@ -32,6 +32,23 @@ export function parseTour(raw) {
     return tour;
 }
 
+// A tournament id is only meaningful with its tour. Omitted tour still
+// defaults to ATP for tour-wide lists; a specific id must name ATP or WTA.
+export function parseTourForId(raw) {
+    if (raw == null || String(raw).trim() === '') {
+        httpError(400, 'tour is required with tournamentKey. Expected ATP or WTA.');
+    }
+    return parseTour(raw);
+}
+
+export function requireFeedTour(tour) {
+    const value = String(tour || '').trim().toUpperCase();
+    if (value !== 'ATP' && value !== 'WTA') {
+        throw Object.assign(new Error('Invalid tour. Expected ATP or WTA.'), { status: 400 });
+    }
+    return value;
+}
+
 // ── tournamentKey: digits only; optional unless { required: true } ────────────
 // Absent (null) + not required → undefined (caller uses "all").
 // Empty / non-digit / too long → 400.

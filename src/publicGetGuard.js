@@ -2,7 +2,7 @@
 // return stored data or an empty payload. They do not start an upstream call.
 
 import { cache } from './cache.js';
-import { parseTour, parseTournamentKey, rateLimit } from './security.js';
+import { parseTour, parseTourForId, parseTournamentKey, rateLimit } from './security.js';
 import { readDraw, readStandings, readTournaments } from './d1Store.js';
 import { calendarYearInWindow } from './calendarYear.js';
 
@@ -195,7 +195,11 @@ export async function guardPublicGet(request, env, pathname) {
         }
     }
 
-    const tour = parseTour(params.get('tour'));
+    const tournamentKeyParam = params.get('tournamentKey');
+    const keyed = tournamentKeyParam != null && /^\d{1,20}$/.test(String(tournamentKeyParam).trim());
+    const tour = keyed
+        ? parseTourForId(params.get('tour'))
+        : parseTour(params.get('tour'));
 
     if (pathname === '/api/calendar' || pathname === '/api/fixtures') {
         const start = parseOptionalDay(params.get('dateStart'));

@@ -275,9 +275,18 @@ export async function readDraw(env, tour, tournamentKey) {
 
 export async function rememberFixtures(env, tour, fixtures) {
     const fetchedAt = new Date().toISOString();
+    const existing = new Map();
+    try {
+        const saved = await readFixtures(env, { tour });
+        for (const row of saved?.rows || []) {
+            if (row?.matchKey) existing.set(String(row.matchKey), row);
+        }
+    } catch { /* first write */ }
     const rows = [];
     for (const fixture of fixtures || []) {
         if (!fixture?.matchKey) continue;
+        const prev = existing.get(String(fixture.matchKey));
+        if (prev && JSON.stringify(prev) === JSON.stringify(fixture)) continue;
         rows.push({
             tour,
             match_key: String(fixture.matchKey),

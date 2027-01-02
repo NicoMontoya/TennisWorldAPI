@@ -3,7 +3,9 @@ import { rapidAPI } from '../apiClient.js';
 import { TTL }      from '../config.js';
 import { getCalendarYear, calendarYearsAround } from '../calendarYear.js';
 import { LIVESCORE_FETCHED_AT_UNKNOWN, normalizeFetchedAt, stampFetchedAt } from '../fetchedAt.js';
-import { parseTour, parseTournamentKey, rateLimit } from '../security.js';
+import { parseTour, parseTourForId, parseTournamentKey, rateLimit } from '../security.js';
+import { readDraw, readFixtures } from '../d1Store.js';
+import { applyFixtureOverlay } from '../transforms/fixturesFeed.js';
 import {
     ROUND_NAME,
     isMainTourTier,
@@ -194,8 +196,8 @@ export async function handleLivescore(request, env) {
     await rateLimit(env, request, 'livescore');
 
     const { searchParams } = new URL(request.url);
-    const tour          = parseTour(searchParams.get('tour'));
     const tournamentKey = parseTournamentKey(searchParams.get('tournamentKey'));
+    const tour          = tournamentKey ? parseTourForId(searchParams.get('tour')) : parseTour(searchParams.get('tour'));
 
     const cacheKey = ['livescore3', tour, tournamentKey || 'all'];
 
@@ -205,7 +207,7 @@ export async function handleLivescore(request, env) {
     } catch {
         // A KV read error must not 500 the ticker. Serve the last saved
         // board, or the empty epoch board when nothing was saved.
-        return serveLivescoreFallback(cacheKey);
+        return serveLivescoreFallback(cacheKey, env, tour, tournamentKey);
     }
     if (cached && Array.isArray(cached.data)) {
         // Edge hit (and a KV primary, if one exists) keeps the original
@@ -215,11 +217,14 @@ export async function handleLivescore(request, env) {
         // This isolate can still answer after the short edge TTL, without a
         // KV write. The list is the one stored with that fetch time.
         rememberBoard(cacheKey, cached.data, at);
-        return stampFetchedAt(cached.data, at);
+        const merged = env?.PUBLIC_READ
+            ? await overlayStoredResults(env, tour, tournamentKey, cached.data)
+            : cached.data;
+        return stampFetchedAt(merged, at);
     }
 
     if (env?.PUBLIC_READ) {
-        return serveLivescoreFallback(cacheKey);
+        return serveLivescoreFallback(cacheKey, env, tour, tournamentKey);
     }
 
     const now      = new Date();
@@ -284,7 +289,7 @@ export async function handleLivescore(request, env) {
     // No successful upstream response. Skip seen/sticky: empty live rows
     // would mark every previously in-play match Finished, write
     // tw:livescore3:…:done, and overwrite the 12h seen snapshot.
-    if (!fetchedAt) return serveLivescoreFallback(cacheKey);
+    if (!fetchedAt) return serveLivescoreFallback(cacheKey, env, tour, tournamentKey);
 
     const coreIndex = indexCoreMatches(fixturesByTid, resultsByTid);
     const liveRows = liveFiltered
@@ -356,22 +361,62 @@ export async function handleLivescore(request, env) {
 // No successful upstream response. Serve the last saved list. Do not write
 // an empty board onto the primary edge key — that would hide the saved
 // matches for the rest of a multi-hour stop.
-async function serveLivescoreFallback(cacheKey) {
+async function storedResultRows(env, tour, tournamentKey) {
+    const overlays = [];
+    try {
+        const saved = await readFixtures(env, { tour, tournamentKey });
+        for (const row of saved?.rows || []) {
+            if (row?.matchKey) overlays.push(row);
+        }
+    } catch { /* stored fixtures only */ }
+    const ids = new Set();
+    if (tournamentKey) ids.add(String(tournamentKey));
+    for (const row of overlays) {
+        if (row?.tournamentKey) ids.add(String(row.tournamentKey));
+    }
+    for (const id of ids) {
+        try {
+            const draw = await readDraw(env, tour, id);
+            for (const round of draw?.payload?.rounds || []) {
+                for (const match of round?.matches || []) {
+                    if (!match || match.synthetic || !match.matchKey) continue;
+                    overlays.push({ ...match, tournamentKey: match.tournamentKey || id });
+                }
+            }
+        } catch { /* stored draw only */ }
+    }
+    return overlays;
+}
+
+async function overlayStoredResults(env, tour, tournamentKey, rows) {
+    const base = Array.isArray(rows) ? rows : [];
+    const stored = await storedResultRows(env, tour, tournamentKey);
+    if (!stored.length) return base;
+    if (!base.length) {
+        return applyFixtureOverlay(stored, stored, { now: new Date(), statusAsOf: '' });
+    }
+    return applyFixtureOverlay(base, stored, { now: new Date(), statusAsOf: '' });
+}
+
+async function serveLivescoreFallback(cacheKey, env, tour, tournamentKey) {
     try {
         const backup = await cache.getEdge(...cacheKey, 'last');
         if (backup && Array.isArray(backup.data)) {
             const at = backup.fetchedAt || null;
             rememberBoard(cacheKey, backup.data, at);
-            return stampFetchedAt(cloneBoard(backup.data) || backup.data, at);
+            const merged = await overlayStoredResults(env, tour, tournamentKey, cloneBoard(backup.data) || backup.data);
+            return stampFetchedAt(merged, at);
         }
     } catch { /* try isolate memory */ }
 
     const saved = recallBoard(cacheKey);
     if (saved && Array.isArray(saved.data)) {
-        return stampFetchedAt(cloneBoard(saved.data) || saved.data, saved.fetchedAt);
+        const merged = await overlayStoredResults(env, tour, tournamentKey, cloneBoard(saved.data) || saved.data);
+        return stampFetchedAt(merged, saved.fetchedAt);
     }
 
-    return [];
+    const stored = await overlayStoredResults(env, tour, tournamentKey, []);
+    return stored;
 }
 
 /** 60s while anything is live, scheduled, or delayed; 120s only when nothing can go InPlay. */

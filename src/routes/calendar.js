@@ -1,7 +1,8 @@
 import { getCalendarYear } from '../calendarYear.js';
 import { parseTour } from '../security.js';
 import { tagAsOf } from '../asOf.js';
-import { readTournaments } from '../d1Store.js';
+import { readFixtures, readTournaments } from '../d1Store.js';
+import { withEffectiveStart } from '../effectiveStart.js';
 import { isMainTourTier } from '../transforms/matchstatLive.js';
 
 // court.name → surface label
@@ -137,18 +138,27 @@ export async function handleCalendar(request, env) {
 
     const merged = pages.flatMap(pageRows);
     if (!merged.length) return serveStoredCalendar(env, tour, dateStart, dateStop, pages);
-    return shapeCalendar(merged, dateStart, dateStop);
+    return shapeCalendar(await withStoredFixtureStarts(env, tour, merged), dateStart, dateStop);
+}
+
+async function withStoredFixtureStarts(env, tour, rows) {
+    let fixtures = [];
+    try {
+        const saved = await readFixtures(env, { tour });
+        if (saved?.rows) fixtures = saved.rows;
+    } catch { /* calendar dates stay as stored */ }
+    return (rows || []).map(row => withEffectiveStart(row, fixtures));
 }
 
 async function serveStoredCalendar(env, tour, dateStart, dateStop, pages) {
     const saved = await readTournaments(env, tour);
     if (saved?.hadRows) {
-        return tagAsOf(shapeCalendar(saved.rows, dateStart, dateStop), saved.asOf);
+        return tagAsOf(shapeCalendar(await withStoredFixtureStarts(env, tour, saved.rows), dateStart, dateStop), saved.asOf);
     }
     const staleRows = (pages || []).flatMap(pageRows);
     if (staleRows.length) {
         const asOf = (pages || []).map(page => page?.fetchedAt).filter(Boolean).sort().at(-1);
-        const shaped = shapeCalendar(staleRows, dateStart, dateStop);
+        const shaped = shapeCalendar(await withStoredFixtureStarts(env, tour, staleRows), dateStart, dateStop);
         return asOf ? tagAsOf(shaped, asOf) : shaped;
     }
     return [];

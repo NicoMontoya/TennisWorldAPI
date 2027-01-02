@@ -1,6 +1,6 @@
 import { cache }    from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
-import { parseTour, parseTournamentKey } from '../security.js';
+import { parseTourForId, parseTournamentKey } from '../security.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { tagAsOf } from '../asOf.js';
 import { stampFetchedAt } from '../fetchedAt.js';
@@ -35,7 +35,7 @@ async function loadRankMap(env, tour) {
 export async function handleDraws(request, env) {
     const { searchParams } = new URL(request.url);
     const tournamentKey = parseTournamentKey(searchParams.get('tournamentKey'), { required: true });
-    const tour = parseTour(searchParams.get('tour'));
+    const tour = parseTourForId(searchParams.get('tour'));
 
     const cacheKey = [DRAWS_CACHE_RESOURCE, tournamentKey, tour];
     const cached   = await cache.get(env, ...cacheKey);

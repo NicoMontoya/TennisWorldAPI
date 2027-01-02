@@ -1,7 +1,7 @@
 import { cache } from '../cache.js';
 import { rapidAPI } from '../apiClient.js';
 import { TTL } from '../config.js';
-import { parseTour, parseTournamentKey } from '../security.js';
+import { parseTour, parseTourForId, parseTournamentKey, requireFeedTour } from '../security.js';
 import {
     applyFixtureOverlay,
     fixtureCompositeKey,
@@ -14,7 +14,7 @@ import { activeTourEvents, dedupeFixtures, fixtureTier, orderFixturesByTier, sel
 import { readAsOf, tagAsOf } from '../asOf.js';
 import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js';
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
-import { readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
+import { readDraw, readFixtures, readTournaments, rememberFixtures } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
@@ -95,7 +95,7 @@ function rowInRange(row, { dateStart, dateStop }) {
 export async function pullFixtures(env, query) {
     const { tour, tournamentKey, dateStart, dateStop } = query;
     if (tournamentKey) {
-        const raw = await rapidAPI.tournamentFixtures(env, tour, tournamentKey);
+        const raw = await rapidAPI.tournamentFixtures(env, requireFeedTour(tour), tournamentKey);
         return orderFixturesByTier(normalizeFixturesFeed(raw, query));
     }
 
@@ -132,8 +132,8 @@ export async function pullFixtures(env, query) {
 // Mapping them with the api-tennis event_key normalizer yields blank keys.
 export async function handleFixtures(request, env) {
     const { searchParams } = new URL(request.url);
-    const tour = parseTour(searchParams.get('tour'));
     const tournamentKey = parseTournamentKey(searchParams.get('tournamentKey'));
+    const tour = tournamentKey ? parseTourForId(searchParams.get('tour')) : parseTour(searchParams.get('tour'));
     const dateStart = parseDay(searchParams.get('dateStart'));
     const dateStop = parseDay(searchParams.get('dateStop'));
 
@@ -396,6 +396,12 @@ async function loadCachedOverlay(env, query, rows) {
     for (const tid of drawTournamentIds(query, rows)) {
         const envelope = await readCache(env, [DRAWS_CACHE_RESOURCE, tid, tour]);
         take(envelope, drawRows(envelope, tid));
+        // Public reads may use a stored draw when the cache has no result.
+        // This is a D1 read only.
+        try {
+            const saved = await readDraw(env, tour, tid);
+            if (saved?.payload) take({ fetchedAt: saved.asOf }, drawRows({ data: saved.payload }, tid));
+        } catch { /* stored copy only */ }
     }
     return { overlays, statusAsOf, fetchedAts };
 }

@@ -5,7 +5,9 @@ import { cache } from './cache.js';
 import { rapidAPI } from './apiClient.js';
 import { TTL } from './config.js';
 import { DRAWS_CACHE_RESOURCE } from './officialDraw.js';
-import { readDraw, readTournaments, rememberDraw, rememberFixtures } from './d1Store.js';
+import { readDraw, readFixtures, readTournaments, rememberDraw, rememberFixtures } from './d1Store.js';
+import { withEffectiveStart } from './effectiveStart.js';
+import { requireFeedTour } from './security.js';
 import { fixtureTier } from './transforms/fixtureTier.js';
 import { normalizeFixturesFeed } from './transforms/fixturesFeed.js';
 import { GROUP_EVENTS, GROUP_LIVE } from './feedBudget.js';
@@ -40,11 +42,13 @@ function isTourEvent(item) {
     }) === 'tour';
 }
 
-function eventBounds(item) {
+function eventBounds(item, calendarItem = item) {
     const start = Date.parse(item?.date || item?.startDate || '');
+    const calendarStart = Date.parse(calendarItem?.date || calendarItem?.startDate || '');
     if (!Number.isFinite(start)) return null;
     const slam = /\bgrand slam\b|\baustralian open\b/i.test(`${item?.name || ''} ${item?.tier || ''}`);
-    return { start, end: start + (slam ? 14 : 8) * DAY_MS };
+    const endAnchor = Number.isFinite(calendarStart) ? Math.max(start, calendarStart) : start;
+    return { start, end: endAnchor + (slam ? 14 : 8) * DAY_MS };
 }
 
 async function storedCalendar(env, tour, now) {
@@ -177,11 +181,17 @@ export async function listActiveTourEvents(env, now = new Date()) {
     const out = [];
     for (const tour of ['ATP', 'WTA']) {
         const seen = new Set();
-        for (const item of await storedCalendar(env, tour, now)) {
+        let fixtureRows = [];
+        try {
+            const savedFixtures = await readFixtures(env, { tour });
+            if (savedFixtures?.rows) fixtureRows = savedFixtures.rows;
+        } catch { /* stored fixtures only */ }
+        for (const raw of await storedCalendar(env, tour, now)) {
+            const item = withEffectiveStart(raw, fixtureRows);
             const id = item?.id ?? item?.tournamentKey;
             if (id == null || id === '' || seen.has(String(id))) continue;
             if (!isTourEvent(item)) continue;
-            const bounds = eventBounds(item);
+            const bounds = eventBounds(item, raw);
             if (!bounds) continue;
             if (now.getTime() < bounds.start - DAY_MS || now.getTime() > bounds.end) continue;
             seen.add(String(id));
@@ -236,8 +246,9 @@ export async function refreshActiveEvents(env, now = new Date(), { live = false 
         let resultsData;
         let fixturesData;
         try {
-            resultsData = await rapidAPI.tournamentResults(callEnv, event.tour, event.id);
-            fixturesData = await rapidAPI.tournamentFixtures(callEnv, event.tour, event.id);
+            const tour = requireFeedTour(event.tour);
+            resultsData = await rapidAPI.tournamentResults(callEnv, tour, event.id);
+            fixturesData = await rapidAPI.tournamentFixtures(callEnv, tour, event.id);
         } catch {
             break;
         }

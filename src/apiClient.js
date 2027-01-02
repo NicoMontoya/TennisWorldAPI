@@ -258,19 +258,33 @@ async function rapidFetch(env, path) {
 export const rapidAPI = {
     // Tournament results (completed matches): data.singles[], data.doubles[]
     // Each match: { id, date, roundId, player1Id, player2Id, match_winner, result, player1, player2 }
-    tournamentResults: (env, tour, tournamentId) =>
-        rapidFetch(env, `/${tour.toLowerCase()}/tournament/results/${tournamentId}?pageSize=500`),
+    tournamentResults: (env, tour, tournamentId) => {
+        const named = String(tour || '').trim().toUpperCase();
+        if (named !== 'ATP' && named !== 'WTA') {
+            throw Object.assign(new Error('Invalid tour. Expected ATP or WTA.'), { status: 400 });
+        }
+        return rapidFetch(env, `/${named.toLowerCase()}/tournament/results/${tournamentId}?pageSize=500`);
+    },
 
     // Remaining fixtures (upcoming matches, includes seeds):
     // { data: [{id, roundId, seed1, seed2, player1, player2, ...}], hasNextPage }
-    tournamentFixtures: (env, tour, tournamentId) =>
-        rapidFetch(env, `/${tour.toLowerCase()}/fixtures/tournament/${tournamentId}?pageSize=200`),
+    tournamentFixtures: (env, tour, tournamentId) => {
+        const named = String(tour || '').trim().toUpperCase();
+        if (named !== 'ATP' && named !== 'WTA') {
+            throw Object.assign(new Error('Invalid tour. Expected ATP or WTA.'), { status: 400 });
+        }
+        return rapidFetch(env, `/${named.toLowerCase()}/fixtures/tournament/${tournamentId}?pageSize=200`);
+    },
 
     // Today, one date, or a date range. Same item shape as tournament fixtures,
     // plus tournament when include=tournament. { data: [...], hasNextPage }.
     // Date pieces are YYYY-MM-DD only; callers validate before they get here.
     fixturesFeed: (env, tour, { dateStart, dateStop, pageNo = 1, pageSize = 100 } = {}) => {
-        const t = String(tour || 'ATP').toLowerCase();
+        const named = String(tour || '').trim().toUpperCase();
+        if (named !== 'ATP' && named !== 'WTA') {
+            throw Object.assign(new Error('Invalid tour. Expected ATP or WTA.'), { status: 400 });
+        }
+        const t = named.toLowerCase();
         const page = Math.max(1, Math.floor(Number(pageNo) || 1));
         const size = Math.max(1, Math.min(200, Math.floor(Number(pageSize) || 100)));
         let path = `/${t}/fixtures`;
