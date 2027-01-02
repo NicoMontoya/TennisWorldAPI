@@ -481,6 +481,7 @@ export async function handleLivescore(request, env) {
 // matches for the rest of a multi-hour stop.
 async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetchedAt = '') {
     const overlays = [];
+    const neverFetchedFinals = [];
     const now = new Date();
     let fixtureRows = [];
     try {
@@ -507,8 +508,19 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
             for (const match of round?.matches || []) {
                 if (!match || match.synthetic || !match.matchKey) continue;
                 const cached = cachedAtByMatch.get(String(match.matchKey));
-                if (!d1MayReplace(cached, match, draw.asOf)) continue;
-                overlays.push({ ...match, tournamentKey: match.tournamentKey || id });
+                if (d1MayReplace(cached, match, draw.asOf)) {
+                    overlays.push({ ...match, tournamentKey: match.tournamentKey || id, fromDraw: true });
+                    continue;
+                }
+                // Display-only: an ITF or Challenger row may show a stored
+                // final with a winner even when the cached board is newer.
+                // Tour-tier rows and walkovers stay on the cache rule.
+                if (tournamentKey || !cached || cached.final) continue;
+                if (!resultsNeverFetched(cached.row)) continue;
+                if (String(cached.row?.status || '') !== 'Not Started') continue;
+                if (String(match.status || '') === 'Walkover' || !match.winner) continue;
+                if (String(match.status || '') !== 'Finished') continue;
+                neverFetchedFinals.push({ ...match, tournamentKey: match.tournamentKey || id });
             }
         }
     };
@@ -523,20 +535,95 @@ async function storedResultRows(env, tour, tournamentKey, boardRows, boardFetche
             for (const draw of await readDraws(env, tour, keys)) pushDraw(draw, draw.tournamentKey);
         } catch { /* stored draws only */ }
     }
-    return overlays;
+    return { overlays, neverFetchedFinals };
+}
+
+function applyNeverFetchedFinals(board, finals) {
+    if (!finals?.length) return board;
+    const byKey = new Map(finals.filter(row => row?.matchKey).map(row => [String(row.matchKey), row]));
+    return (board || []).map(row => {
+        if (!resultsNeverFetched(row) || cacheRowFinal(row)) return row;
+        if (String(row?.status || '') !== 'Not Started') return row;
+        const fin = byKey.get(String(row?.matchKey || ''));
+        if (!fin || !fin.winner || String(fin.status || '') === 'Walkover') return row;
+        return {
+            ...row,
+            status: 'Finished',
+            winner: fin.winner,
+            setScores: Array.isArray(fin.setScores) ? fin.setScores : row.setScores,
+        };
+    });
+}
+
+function drawOnlyMayAdd(row, now) {
+    if (!row?.fromDraw || !row.matchKey || !row.winner) return false;
+    const status = String(row.status || '');
+    if (status !== 'Finished' && status !== 'Walkover') return false;
+    const date = String(row.date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+    return date >= utcDayOffset(now, -2) && date <= utcDayOffset(now, 1);
+}
+
+function stripDrawFlag(rows) {
+    return (rows || []).map(row => {
+        if (!row || typeof row !== 'object' || !('fromDraw' in row)) return row;
+        const { fromDraw, ...rest } = row;
+        return rest;
+    });
+}
+
+// applyFixtureOverlay only updates rows already on the board. A cached
+// tour-wide list can miss a stored draw result that has no fixture row.
+// Only a finished or walkover result with a winner and a date in the
+// fixture window is added; undated and unplayed draw rows stay off.
+function withMissingDrawResults(board, stored, now) {
+    const seen = new Set((board || []).filter(row => row?.matchKey).map(row => String(row.matchKey)));
+    const extra = [];
+    for (const row of stored || []) {
+        if (!drawOnlyMayAdd(row, now)) continue;
+        const key = String(row.matchKey);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+    }
+    return extra.length ? [...board, ...extra] : board;
 }
 
 async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetchedAt = '') {
     const now = new Date();
     const base = Array.isArray(rows) ? rows : [];
-    const stored = await storedResultRows(env, tour, tournamentKey, base, boardFetchedAt);
-    if (!stored.length) return tournamentKey ? base : dropStaleUnfetched(base, now);
-    if (!base.length) {
-        const filled = applyFixtureOverlay(stored, stored, { now, statusAsOf: '' });
-        return tournamentKey ? filled : dropStaleUnfetched(filled, now);
+    const saved = await storedResultRows(env, tour, tournamentKey, base, boardFetchedAt);
+    const stored = saved.overlays;
+    const neverFetchedFinals = tournamentKey ? [] : saved.neverFetchedFinals;
+    if (!stored.length) {
+        const shown = applyNeverFetchedFinals(base, neverFetchedFinals);
+        return tournamentKey ? shown : dropStaleUnfetched(shown, now);
     }
-    const merged = applyFixtureOverlay(base, stored, { now, statusAsOf: '' });
-    return tournamentKey ? merged : dropStaleUnfetched(merged, now);
+    if (!base.length) {
+        // A keyed read with an empty board still shows every stored draw row
+        // that passed d1MayReplace, including unplayed matches. The winner
+        // and date-window add filter is tour-wide only.
+        if (tournamentKey) {
+            return stripDrawFlag(applyFixtureOverlay(stored, stored, { now, statusAsOf: '' }));
+        }
+        const fixtureBase = stored.filter(row => !row?.fromDraw);
+        const filled = withMissingDrawResults(
+            fixtureBase.length ? applyFixtureOverlay(fixtureBase, stored, { now, statusAsOf: '' }) : [],
+            stored,
+            now,
+        );
+        const cleaned = applyNeverFetchedFinals(stripDrawFlag(filled), neverFetchedFinals);
+        return dropStaleUnfetched(cleaned, now);
+    }
+    const merged = tournamentKey
+        ? applyFixtureOverlay(base, stored, { now, statusAsOf: '' })
+        : withMissingDrawResults(
+            applyFixtureOverlay(base, stored, { now, statusAsOf: '' }),
+            stored,
+            now,
+        );
+    const cleaned = applyNeverFetchedFinals(stripDrawFlag(merged), neverFetchedFinals);
+    return tournamentKey ? cleaned : dropStaleUnfetched(cleaned, now);
 }
 
 async function serveLivescoreFallback(cacheKey, env, tour, tournamentKey) {
