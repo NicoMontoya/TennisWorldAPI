@@ -213,6 +213,43 @@ describe('fresh card after a player change', () => {
         });
     });
 
+    it('re-picks the same player after the opponent changes', async () => {
+        expect((await post(cookie, { confidence: 70 }))[0]).toBe(200);
+        await rememberFixtures(env, 'ATP', [fixture({ player2Key: '12', player2Name: 'Zverev' })]);
+
+        expect((await post(cookie, { playerKey: '10' }))[0]).toBe(200);
+        expect(stored()).toMatchObject({
+            picked_player_key: '10', pick_player_lo: '10', pick_player_hi: '12',
+            result: 'pending', confidence: null,
+        });
+        expect((await mine()).picks[0]).toMatchObject({
+            pickedPlayerKey: '10', result: 'pending', voidReason: null, confidence: null,
+        });
+
+        expect((await post(cookie, { playerKey: '10', confidence: 80 }))[0]).toBe(200);
+        expect(stored()).toMatchObject({ picked_player_key: '10', result: 'pending', confidence: 80 });
+        expect((await mine()).picks[0]).toMatchObject({
+            pickedPlayerKey: '10', result: 'pending', confidence: 80,
+        });
+    });
+
+    it('hides confidence on a player_changed void after the match locks', async () => {
+        expect((await post(cookie, { confidence: 70 }))[0]).toBe(200);
+        await rememberFixtures(env, 'ATP', [fixture({ player2Key: '12', player2Name: 'Zverev' })]);
+        expect((await mine()).picks[0]).toMatchObject({
+            result: 'void', voidReason: 'player_changed', confidence: null,
+        });
+
+        vi.setSystemTime(new Date('2026-11-18T17:45:00.000Z'));
+        const data = await mine();
+        expect(data.picks[0]).toMatchObject({
+            result: 'void', voidReason: 'player_changed', confidence: null, pickPoints: 0,
+        });
+        expect(stored()).toMatchObject({
+            picked_player_key: '10', confidence: 70, result: 'void', void_reason: 'player_changed',
+        });
+    });
+
     it('leaves other members, unchanged matches, and lock behavior alone', async () => {
         const other = await member(env, 'other-changed@example.test', 'Bea', '203.0.113.81');
         await rememberFixtures(env, 'ATP', [

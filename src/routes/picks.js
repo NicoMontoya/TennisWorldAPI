@@ -357,7 +357,9 @@ function mineView(pick, match) {
         player2Name: match?.player2Name || '',
         updatedAt: Number(pick.updated_at),
         lockedAt: pick.locked_at == null ? null : Number(pick.locked_at),
-        confidence: pick.confidence == null ? null : Number(pick.confidence),
+        confidence: pick.result === 'void' && publicVoidReason(pick.void_reason) === 'player_changed'
+            ? null
+            : (pick.confidence == null ? null : Number(pick.confidence)),
     };
 }
 
