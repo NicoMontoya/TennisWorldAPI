@@ -91,6 +91,8 @@ async function seedMatch(env, tour, start, id, extra = {}) {
 }
 
 beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-01-19T12:00:00.000Z'));
     installCaches();
     liveEvents.mockReset();
     liveEvents.mockImplementation(async (env) => {
@@ -100,6 +102,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.useRealTimers();
     delete globalThis.caches;
     vi.restoreAllMocks();
 });

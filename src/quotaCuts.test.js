@@ -382,6 +382,11 @@ describe('livescore TTL stays edge-only', () => {
 describe('cron rank snapshots', () => {
     let env;
     beforeEach(() => {
+        // July 15 2026 is Wednesday, the ATP current-year calendar slot.
+        // The same calendar date in 2027 is Thursday (WTA), so a wall-clock
+        // year makes `tw:calendar-year:ATP:${y}` disappear.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-07-15T06:00:00.000Z'));
         env = mockEnv();
         installMockCaches();
         globalThis.fetch = vi.fn(async () => { throw new Error('real fetch is not allowed'); });
@@ -412,6 +417,7 @@ describe('cron rank snapshots', () => {
         }));
     });
     afterEach(() => {
+        vi.useRealTimers();
         delete globalThis.caches;
         delete globalThis.fetch;
         vi.restoreAllMocks();

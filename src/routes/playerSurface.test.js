@@ -15,8 +15,12 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const sinnerArchive = JSON.parse(readFileSync(join(here, '../fixtures/surface/sinner-tour-level.json'), 'utf8'));
 
-const YEAR = new Date().getFullYear();
-const PREV = YEAR - 1;
+// Pin to 2026 so PREV stays 2025, the last season whose surfaces come from
+// the career log (LOG_SURFACE_THROUGH_YEAR). YEAR/PREV are filled in beforeEach
+// after the clock is set; module-load `new Date()` would follow the wall year.
+const PINNED_NOW = new Date('2026-06-15T12:00:00.000Z');
+let YEAR;
+let PREV;
 const SINNER = '47275';
 const SABALENKA = '18455';
 
@@ -113,12 +117,17 @@ describe('player surface splits', () => {
     let fetchCalls;
 
     beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(PINNED_NOW);
+        YEAR = new Date().getFullYear();
+        PREV = YEAR - 1;
         env = mockEnv();
         installMockCaches();
         fetchCalls = [];
     });
 
     afterEach(() => {
+        vi.useRealTimers();
         delete globalThis.caches;
         delete globalThis.fetch;
         vi.restoreAllMocks();
@@ -157,31 +166,33 @@ describe('player surface splits', () => {
         await cache.set(env, 3600, { data: rows }, 'calendar-year', tour, String(YEAR));
     }
 
-    const atpPrevMatches = [
-        match({
-            id: 1, date: `${PREV}-05-28`, winner: Number(SINNER), tournamentId: 520,
-            name: 'Roland Garros', opponent: 11,
-        }),
-        match({
-            id: 2, date: `${PREV}-06-30`, winner: 12, tournamentId: 540,
-            name: 'Wimbledon', opponent: 12,
-        }),
-        match({
-            id: 3, date: `${PREV}-08-25`, winner: Number(SINNER), tournamentId: 560,
-            name: 'US Open', opponent: 13,
-        }),
-        match({
-            id: 4, date: `${YEAR}-01-20`, winner: Number(SINNER), tournamentId: 1001,
-            name: 'Australian Open', court: 'Hard', opponent: 14,
-        }),
-    ];
+    function atpPrevMatches() {
+        return [
+            match({
+                id: 1, date: `${PREV}-05-28`, winner: Number(SINNER), tournamentId: 520,
+                name: 'Roland Garros', opponent: 11,
+            }),
+            match({
+                id: 2, date: `${PREV}-06-30`, winner: 12, tournamentId: 540,
+                name: 'Wimbledon', opponent: 12,
+            }),
+            match({
+                id: 3, date: `${PREV}-08-25`, winner: Number(SINNER), tournamentId: 560,
+                name: 'US Open', opponent: 13,
+            }),
+            match({
+                id: 4, date: `${YEAR}-01-20`, winner: Number(SINNER), tournamentId: 1001,
+                name: 'Australian Open', court: 'Hard', opponent: 14,
+            }),
+        ];
+    }
 
     it.each([
         ['ATP', SINNER],
         ['WTA', SABALENKA],
     ])('counts a past %s season on clay and grass instead of hard', async (tour, playerKey) => {
         const winner = Number(playerKey);
-        const matches = atpPrevMatches.map(m => ({
+        const matches = atpPrevMatches().map(m => ({
             ...m,
             match_winner: m.match_winner === Number(SINNER) ? winner : m.match_winner,
             player1Id: m.player1Id === Number(SINNER) ? winner : m.player1Id,
@@ -283,7 +294,7 @@ describe('player surface splits', () => {
         ]);
         installUpstream({
             playerKey: SINNER,
-            matches: atpPrevMatches.filter(m => String(m.date).startsWith(String(PREV))),
+            matches: atpPrevMatches().filter(m => String(m.date).startsWith(String(PREV))),
             calendars: { [String(YEAR)]: [] },
         });
 
