@@ -1,7 +1,7 @@
 import { getCalendarYear } from '../calendarYear.js';
 import { parseTour } from '../security.js';
 import { tagAsOf } from '../asOf.js';
-import { readFixtures, readTournaments } from '../d1Store.js';
+import { readFixtureMinDates, readFixtures, readTournaments } from '../d1Store.js';
 import { withEffectiveStart } from '../effectiveStart.js';
 import { isMainTourTier } from '../transforms/matchstatLive.js';
 
@@ -147,6 +147,11 @@ async function withStoredFixtureStarts(env, tour, rows, dateStart, dateStop) {
         const saved = await readFixtures(env, { tour, dateStart, dateStop });
         if (saved?.rows) fixtures = saved.rows;
     } catch { /* calendar dates stay as stored */ }
+    try {
+        const ids = (rows || []).map(row => row?.id ?? row?.tournamentKey);
+        const mins = await readFixtureMinDates(env, tour, ids);
+        for (const [tournamentKey, date] of mins) fixtures.push({ tournamentKey, date });
+    } catch { /* earliest stored day is optional */ }
     return (rows || []).map(row => withEffectiveStart(row, fixtures));
 }
 

@@ -249,9 +249,9 @@ export async function readTournaments(env, tour) {
     return { rows, asOf: maxFetched(results), hadRows: true };
 }
 
-export async function rememberDraw(env, tour, tournamentKey, payload) {
+export async function rememberDraw(env, tour, tournamentKey, payload, fetchedAt = new Date().toISOString()) {
     if (!payload || tournamentKey == null || tournamentKey === '') return { written: 0 };
-    const fetchedAt = new Date().toISOString();
+    fetchedAt = typeof fetchedAt === 'string' && fetchedAt ? fetchedAt : new Date().toISOString();
     return writeRows(env, 'draws', [{
         tour,
         tournament_key: String(tournamentKey),
@@ -357,6 +357,26 @@ export async function readFixtures(env, { tour, tournamentKey, dateStart, dateSt
         rows.push(payload);
     }
     return { rows, asOf, hadRows: true, fetchedAtByKey };
+}
+
+// One indexed MIN(match_date) per shown tournament. Does not read fixture payloads.
+export async function readFixtureMinDates(env, tour, tournamentKeys) {
+    const keys = [...new Set((tournamentKeys || []).map(value => String(value || '')).filter(key => /^\d{1,20}$/.test(key)))];
+    const out = new Map();
+    for (let i = 0; i < keys.length; i += 90) {
+        const part = keys.slice(i, i + 90);
+        const results = await selectAll(
+            env,
+            `SELECT tournament_key, MIN(match_date) AS match_date FROM fixtures WHERE tour = ? AND tournament_key IN (${part.map(() => '?').join(', ')}) GROUP BY tournament_key`,
+            tour,
+            ...part,
+        );
+        for (const row of results || []) {
+            const day = String(row?.match_date || '').slice(0, 10);
+            if (row?.tournament_key && /^\d{4}-\d{2}-\d{2}$/.test(day)) out.set(String(row.tournament_key), day);
+        }
+    }
+    return out;
 }
 
 export async function rememberStandings(env, tour, standings, { replace = false } = {}) {

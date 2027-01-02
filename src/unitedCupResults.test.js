@@ -357,6 +357,18 @@ describe('early-start United Cup results', () => {
         }), env, { waitUntil() {} });
         expect(cached.status).toBe(200);
         expect(again()).toBe(0);
+
+        resetLivescoreFetchMemoryForTests();
+        const { cache } = await import('./cache.js');
+        await cache.set(env, 3600, [{
+            matchKey: '9002', tournamentKey: '22340', player1Key: '11', player2Key: '22', status: 'Not Started',
+        }], 'livescore3', 'ATP', 'all', { fetchedAt: '2027-01-02T03:00:00.000Z' });
+        const warm = countReads();
+        const warmRes = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP', {
+            headers: { 'CF-Connecting-IP': '203.0.113.54' },
+        }), env, { waitUntil() {} });
+        expect(warmRes.status).toBe(200);
+        expect(warm()).toBe(3);
     });
 
     it('pins the calendar fixture read to the shown date range', async () => {
@@ -375,8 +387,103 @@ describe('early-start United Cup results', () => {
             headers: { 'CF-Connecting-IP': '203.0.113.52' },
         }), env, { waitUntil() {} });
         expect(res.status).toBe(200);
-        expect(fixtureReads).toBe(1);
-        expect(fixtureSql).toMatch(/match_date >= \?/);
-        expect(fixtureSql).toMatch(/match_date <= \?/);
+        expect(fixtureReads).toBe(2);
+        expect(fixtureSql).toMatch(/MIN\(match_date\)/);
+        expect(fixtureSql).toMatch(/tournament_key IN/);
+    });
+
+    it('bounded reads and calendar', async () => {
+        vi.setSystemTime(new Date('2027-01-02T04:00:00.000Z'));
+        await rememberTournaments(env, 'WTA', [
+            { id: 17470, name: 'United Cup - Australia', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z' },
+            { id: 17471, name: 'Brisbane International', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z' },
+            { id: 17472, name: 'Adelaide International', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z' },
+            { id: 17473, name: 'Hobart International', tier: 'WTA 250', date: '2027-01-04T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'WTA', [
+            fixture('WTA', '17470', '8001', '2027-01-01'),
+            fixture('WTA', '17470', '8002', '2027-01-02'),
+            fixture('WTA', '17471', '8101', '2027-01-02', { status: 'Finished', winner: '11', setScores: ['6-4', '6-3'] }),
+            fixture('WTA', '17471', '8102', '2027-01-02'),
+            fixture('WTA', '17472', '8201', '2027-01-02'),
+            fixture('WTA', '17473', '8301', '2027-01-02'),
+        ]);
+        const finished = (tournamentKey, matchKey) => ({
+            tournamentKey,
+            name: 'Draw',
+            rounds: [{
+                round: 'Round Robin',
+                roundId: 8,
+                matches: [{
+                    matchKey,
+                    player1Key: '11',
+                    player2Key: '22',
+                    winner: 'player2',
+                    setScores: ['4-6', '3-6'],
+                    status: 'Finished',
+                    tournamentKey,
+                }],
+            }],
+        });
+        await rememberDraw(env, 'WTA', '17470', finished('17470', '8002'), '2027-01-02T04:00:00.000Z');
+        await rememberDraw(env, 'WTA', '17471', finished('17471', '8101'), '2027-01-02T04:00:00.000Z');
+
+        const countReads = () => {
+            let n = 0;
+            const prepare = env.DB.prepare.bind(env.DB);
+            env.DB.prepare = (sql) => {
+                if (/^\s*SELECT/i.test(String(sql))) n += 1;
+                return prepare(sql);
+            };
+            return () => n;
+        };
+        const first = countReads();
+        const wide = await worker.fetch(new Request('https://example.test/api/livescore?tour=WTA', {
+            headers: { 'CF-Connecting-IP': '203.0.113.60' },
+        }), env, { waitUntil() {} });
+        expect(wide.status).toBe(200);
+        const coldFirst = first();
+        const wideBody = await wide.json();
+        for (const key of ['8002', '8101']) {
+            const row = (wideBody.data || []).find(item => String(item.matchKey) === key);
+            expect(row?.status).toBe('Finished');
+            expect(String(row?.winner)).toBe('22');
+        }
+        const repeat = countReads();
+        const again = await worker.fetch(new Request('https://example.test/api/livescore?tour=WTA', {
+            headers: { 'CF-Connecting-IP': '203.0.113.61' },
+        }), env, { waitUntil() {} });
+        expect(again.status).toBe(200);
+        expect(repeat()).toBe(0);
+
+        const keyedRes = await worker.fetch(new Request('https://example.test/api/livescore?tour=WTA&tournamentKey=17470', {
+            headers: { 'CF-Connecting-IP': '203.0.113.62' },
+        }), env, { waitUntil() {} });
+        const keyedBody = await keyedRes.json();
+        const keyedRow = (keyedBody.data || []).find(item => String(item.matchKey) === '8002');
+        expect(keyedRow?.status).toBe('Finished');
+        expect(String(keyedRow?.winner)).toBe('22');
+        process.stderr.write(`COLD_WTA_D1 first=${coldFirst} repeat=0\n`);
+        expect(coldFirst).toBe(4);
+        expect(tournamentResults).not.toHaveBeenCalled();
+        expect(env.TENNIS_CACHE._puts).toEqual([]);
+    });
+
+    it('keeps the United Cup start on Jan 1 for both shown ranges', async () => {
+        await rememberTournaments(env, 'WTA', [{
+            id: 17470, name: 'United Cup - Australia', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'WTA', [
+            fixture('WTA', '17470', '8001', '2027-01-01'),
+            fixture('WTA', '17470', '8002', '2027-01-02'),
+        ]);
+        for (const range of ['dateStart=2027-01-02&dateStop=2027-01-03', 'dateStart=2027-01-04&dateStop=2027-01-10']) {
+            const res = await worker.fetch(new Request(`https://example.test/api/calendar?tour=WTA&${range}`, {
+                headers: { 'CF-Connecting-IP': '203.0.113.63' },
+            }), env, { waitUntil() {} });
+            const body = await res.json();
+            const row = (body.data || []).find(item => String(item.tournamentKey) === '17470');
+            expect(row?.startDate).toBe('2027-01-01');
+        }
     });
 });

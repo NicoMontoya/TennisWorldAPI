@@ -258,6 +258,19 @@ export function createMemoryD1() {
                 .filter(row => row.resource === args[0] && row.tour === args[1])
                 .map(row => ({ ...row }));
         }
+        if (sql.startsWith('SELECT') && sql.includes('MIN(match_date)') && sql.includes('FROM fixtures WHERE tour = ?')) {
+            const tour = args[0];
+            const keys = new Set(args.slice(1).map(String));
+            const mins = new Map();
+            for (const row of tables.fixtures) {
+                if (row.tour !== tour || !keys.has(String(row.tournament_key))) continue;
+                const day = String(row.match_date || '');
+                if (!day) continue;
+                const prev = mins.get(String(row.tournament_key));
+                if (!prev || day < prev) mins.set(String(row.tournament_key), day);
+            }
+            return [...mins.entries()].map(([tournament_key, match_date]) => ({ tournament_key, match_date }));
+        }
         if (sql.startsWith('SELECT') && sql.includes('FROM fixtures WHERE tour = ?')) {
             let rows = tables.fixtures.filter(row => row.tour === args[0]);
             let i = 1;

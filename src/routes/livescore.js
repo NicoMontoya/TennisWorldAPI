@@ -418,7 +418,12 @@ export async function handleLivescore(request, env) {
 // No successful upstream response. Serve the last saved list. Do not write
 // an empty board onto the primary edge key — that would hide the saved
 // matches for the rest of a multi-hour stop.
-async function drawIdsForBoard(env, tour, tournamentKey, rows) {
+function fixtureTerminal(row) {
+    const status = String(row?.status || '');
+    return status === 'Finished' || status === 'Retired' || status === 'Walkover' || status === 'Cancelled';
+}
+
+async function drawIdsForBoard(env, tour, tournamentKey, rows, fixtureRows) {
     const ids = [];
     const add = (value) => {
         const id = value == null ? '' : String(value);
@@ -426,7 +431,20 @@ async function drawIdsForBoard(env, tour, tournamentKey, rows) {
         ids.push(id);
     };
     add(tournamentKey);
-    for (const row of rows || []) add(row?.tournamentKey);
+    const board = Array.isArray(rows) ? rows : [];
+    if (!board.length && !tournamentKey) {
+        const open = [];
+        const done = [];
+        for (const row of fixtureRows || []) {
+            const id = row?.tournamentKey == null ? '' : String(row.tournamentKey);
+            if (!/^\d{1,20}$/.test(id)) continue;
+            (fixtureTerminal(row) ? done : open).push(id);
+        }
+        for (const id of open) add(id);
+        for (const id of done) add(id);
+        return ids;
+    }
+    for (const row of board) add(row?.tournamentKey);
     if (!tournamentKey && ids.length < 3) {
         try {
             const saved = await readTournaments(env, tour);
@@ -440,6 +458,7 @@ async function drawIdsForBoard(env, tour, tournamentKey, rows) {
 async function storedResultRows(env, tour, tournamentKey, boardRows) {
     const overlays = [];
     const now = new Date();
+    let fixtureRows = [];
     try {
         const saved = await readFixtures(env, {
             tour,
@@ -447,15 +466,16 @@ async function storedResultRows(env, tour, tournamentKey, boardRows) {
             dateStart: utcDayOffset(now, -2),
             dateStop: utcDayOffset(now, 1),
         });
+        fixtureRows = saved?.rows || [];
         const onBoard = new Set((boardRows || []).filter(row => row?.matchKey).map(row => String(row.matchKey)));
-        for (const row of saved?.rows || []) {
+        for (const row of fixtureRows) {
             if (row?.matchKey && !onBoard.has(String(row.matchKey))) overlays.push(row);
         }
     } catch { /* stored fixtures only */ }
     const held = new Set((boardRows || [])
         .filter(row => row?.matchKey)
         .map(row => String(row.matchKey)));
-    for (const id of await drawIdsForBoard(env, tour, tournamentKey, boardRows)) {
+    for (const id of await drawIdsForBoard(env, tour, tournamentKey, boardRows, fixtureRows)) {
         try {
             const draw = await readDraw(env, tour, id);
             for (const round of draw?.payload?.rounds || []) {
