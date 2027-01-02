@@ -101,13 +101,25 @@ function takeSlotId(env, group, requestId = '') {
 
 export function withScheduleSlot(env, when, group) {
     const at = when instanceof Date ? when : new Date(when);
-    return {
+    const next = {
         ...(env || {}),
         UPSTREAM_NOW: at,
         UPSTREAM_GROUP: group,
         UPSTREAM_SLOT_BASE: at.toISOString(),
         UPSTREAM_SLOT_SEQ: { n: 0 },
     };
+    // Each group gets its own per-run copy. A draws cap must not travel
+    // onto rankings, calendar, schedule, or live.
+    delete next.UPSTREAM_SLOT_CAP;
+    return next;
+}
+
+export function slotCapForGroup(env, group) {
+    const raw = env?.UPSTREAM_SLOT_CAP;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (raw.group !== group) return null;
+    const cap = Number(raw.cap);
+    return Number.isFinite(cap) && cap >= 0 ? cap : null;
 }
 
 async function assertHigherPriorityReserve(env, group, cap, when) {
@@ -130,8 +142,8 @@ export async function claimRapidSlot(env, requestId = '') {
         const limit = await activeGroupCap(env, group, when);
         if (limit <= 0) throw new QuotaStopError();
         const base = env?.UPSTREAM_SLOT_BASE;
-        const slotCap = Number(env?.UPSTREAM_SLOT_CAP);
-        if (base && group && Number.isFinite(slotCap) && slotCap >= 0) {
+        const slotCap = slotCapForGroup(env, group);
+        if (base && group && slotCap != null) {
             const spent = await readCallCount(env, `slotspend:${group}:${base}`, when);
             if (spent >= slotCap) throw new QuotaStopError({ heldMarker: true });
         }
@@ -147,7 +159,7 @@ export async function claimRapidSlot(env, requestId = '') {
                     try {
                         await assertHigherPriorityReserve(env, group, cap, when);
                         await claimCallSlot(env, groupProvider(group), limit, when);
-                        if (base && Number.isFinite(slotCap) && slotCap >= 0) {
+                        if (base && slotCap != null) {
                             await claimCallSlot(env, `slotspend:${group}:${base}`, slotCap, when);
                         }
                     } catch (err) {

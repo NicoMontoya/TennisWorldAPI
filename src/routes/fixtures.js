@@ -16,7 +16,7 @@ import { oldestFetchedAt, stampFetchedAt, takeFetchedAt } from '../fetchedAt.js'
 import { DRAWS_CACHE_RESOURCE } from '../officialDraw.js';
 import { readDraw, readFixtures, readTournaments, rememberFixtures, touchFixtureFreshness } from '../d1Store.js';
 import { picksNow } from '../picksClock.js';
-import { earlierSlotJobs, lastChosenSlot, readSlotJobs, slotWhen, writeSlotJobs } from '../slotJobs.js';
+import { chosenCount, earlierSlotJobs, lastChosenSlot, readSlotJobs, slotWhen, writeSlotJobs } from '../slotJobs.js';
 import { GROUP_SCHEDULE } from '../feedBudget.js';
 
 // Two upstream calls, same as before. The first is a tournament-specific
@@ -559,8 +559,9 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
         // updates freshness.
         const earlier = await earlierSlotJobs(env, GROUP_SCHEDULE, slot);
         const chosenAt = event => lastChosenSlot(earlier, event.tour, event.id);
+        const chosenTimes = event => chosenCount(earlier, event.tour, event.id);
         const keyCmp = (x, y) => String(x.tour).localeCompare(String(y.tour)) || Number(x.id) - Number(y.id);
-        const rotateCmp = (x, y) => chosenAt(x).localeCompare(chosenAt(y));
+        const rotateCmp = (x, y) => chosenTimes(x) - chosenTimes(y) || chosenAt(x).localeCompare(chosenAt(y));
         const events = tours.flatMap(tour => found[tour].events);
         const unstored = events.filter(event => !Number.isFinite(event.nextMs))
             .sort((x, y) => rotateCmp(x, y) || startOf(x) - startOf(y) || keyCmp(x, y));
@@ -585,7 +586,7 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
     // A re-fire of this slot may not spend more schedule calls than this
     // run's job list, even if a later selection would differ.
     const slotCap = Number.isFinite(Number(held?.cap)) ? Number(held.cap) : jobs.length;
-    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = slotCap;
+    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = { group: GROUP_SCHEDULE, cap: slotCap };
 
     const results = [];
     const rows = Object.fromEntries(tours.map(tour => [tour, []]));

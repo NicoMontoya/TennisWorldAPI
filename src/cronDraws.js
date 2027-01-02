@@ -272,7 +272,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     const slotCap = Number.isFinite(Number(held?.cap))
         ? Number(held.cap)
         : planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
-    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = Math.max(0, slotCap);
+    if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = { group: GROUP_EVENTS, cap: Math.max(0, slotCap) };
 
     for (const event of planned) {
         const info = event.info || await cachedInfo(env, event.tour, event.id);
@@ -287,34 +287,54 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         let resultsData;
         let fixturesData;
         let infoData = event.info ? { data: event.info } : null;
+        const pull = async (fn) => {
+            try {
+                return { data: await fn(), held: false };
+            } catch (err) {
+                if (err?.heldMarker) return { data: null, held: true };
+                throw err;
+            }
+        };
         try {
             const tour = requireFeedTour(event.tour);
-            resultsData = await rapidAPI.tournamentResults(env, tour, event.id);
-            used += 1;
-            left -= 1;
-            fixturesData = await rapidAPI.tournamentFixtures(env, tour, event.id);
-            used += 1;
-            left -= 1;
+            const results = await pull(() => rapidAPI.tournamentResults(env, tour, event.id));
+            if (!results.held) {
+                used += 1;
+                left -= 1;
+                resultsData = results.data;
+            }
+            const fixtures = await pull(() => rapidAPI.tournamentFixtures(env, tour, event.id));
+            if (!fixtures.held) {
+                used += 1;
+                left -= 1;
+                fixturesData = fixtures.data;
+            }
             if (!event.info) {
                 let fetched = null;
+                let infoHeld = false;
                 try {
                     fetched = await rapidAPI.tournamentInfo(env, requireFeedTour(event.tour), event.id);
                 } catch (err) {
-                    if (err?.heldMarker) throw err;
+                    if (err?.heldMarker) infoHeld = true;
                 }
-                used += 1;
-                left -= 1;
-                const name = fetched?.data?.name || event.name;
-                infoData = { data: { name } };
-                if (fetched?.data?.name) await rememberInfo(env, event.tour, event.id, { name: fetched.data.name });
+                if (!infoHeld) {
+                    used += 1;
+                    left -= 1;
+                    const name = fetched?.data?.name || event.name;
+                    infoData = { data: { name } };
+                    if (fetched?.data?.name) await rememberInfo(env, event.tour, event.id, { name: fetched.data.name });
+                }
             }
         } catch (err) {
-            // A held slot marker means this request already went out on the
-            // first fire. Stop this fire so it cannot walk on to a later event
-            // the first fire has not reached, and do not spend local budget.
-            if (err?.heldMarker) break;
             used += 1;
             left -= 1;
+            continue;
+        }
+        // A held marker means that request already went out on the first fire.
+        // Keep walking the stored job list so later events are not left until
+        // the next day, and do not spend local budget for the held call.
+        if (!resultsData || !fixturesData) {
+            if (!resultsData && !fixturesData) await markRefreshed(env, event.tour, event.id, now);
             continue;
         }
 

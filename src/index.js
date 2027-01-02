@@ -392,26 +392,34 @@ export async function handleScheduled(env, event) {
         return;
     }
 
-    env = withScheduleSlot({ ...withUpstreamClass(env, UPSTREAM_SCHEDULED), UPSTREAM_GROUP: GROUP_EVENTS, UPSTREAM_NOW: when }, when, GROUP_EVENTS);
+    const drawsEnv = withScheduleSlot({
+        ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
+        UPSTREAM_GROUP: GROUP_EVENTS,
+        UPSTREAM_NOW: when,
+    }, when, GROUP_EVENTS);
     try {
         const day = when.toISOString().slice(0, 10);
         let state = {};
         try {
-            const cached = await cache.get(env, 'cron-schedule');
+            const cached = await cache.get(drawsEnv, 'cron-schedule');
             if (cached?.data && typeof cached.data === 'object') state = cached.data;
         } catch { /* first run */ }
         state = resetCronDay(state, day);
-        const eventCap = await activeGroupCap(env, EVENTS_GROUP, when);
+        const eventCap = await activeGroupCap(drawsEnv, EVENTS_GROUP, when);
         const left = Math.max(0, eventCap - (Number(state.drawCalls) || 0));
-        const draws = await warmWeekDraws(env, when, left);
+        const draws = await warmWeekDraws(drawsEnv, when, left);
         state.drawCalls = (Number(state.drawCalls) || 0) + draws.used;
-        try { await cache.set(env, 21 * 24 * 60 * 60, state, 'cron-schedule', { skipStale: true }); } catch { /* marker is best-effort */ }
+        try { await cache.set(drawsEnv, 21 * 24 * 60 * 60, state, 'cron-schedule', { skipStale: true }); } catch { /* marker is best-effort */ }
     } catch (e) {
         console.log('[cron] event refresh failed:', e.message);
     }
 
-    env = withScheduleSlot({ ...env, UPSTREAM_GROUP: GROUP_RANKINGS }, when, GROUP_RANKINGS);
-    await runScheduledRefresh(env, when);
+    const rankEnv = withScheduleSlot({
+        ...withUpstreamClass(env, UPSTREAM_SCHEDULED),
+        UPSTREAM_GROUP: GROUP_RANKINGS,
+        UPSTREAM_NOW: when,
+    }, when, GROUP_RANKINGS);
+    await runScheduledRefresh(rankEnv, when);
 }
 
 // ── Main fetch handler ────────────────────────────────────────────────────────

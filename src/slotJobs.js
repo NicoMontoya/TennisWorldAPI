@@ -41,16 +41,25 @@ export async function writeSlotJobs(env, group, when, data) {
     } catch { /* slot list is best-effort */ }
 }
 
+function utcDayOffset(when, days) {
+    const at = when instanceof Date ? when : new Date(when);
+    return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + days))
+        .toISOString()
+        .slice(0, 10);
+}
+
 export async function earlierSlotJobs(env, group, when) {
     const at = when instanceof Date ? when : new Date(when);
-    const day = slotStamp(at).slice(0, 10);
     const current = at.getTime();
+    const days = [utcDayOffset(at, -1), slotStamp(at).slice(0, 10)];
     const out = [];
-    for (const hour of SLOT_HOURS) {
-        const stamp = `${day}T${String(hour).padStart(2, '0')}:00:00.000Z`;
-        if (Date.parse(stamp) >= current) break;
-        const data = await readSlotJobs(env, group, new Date(stamp));
-        if (data) out.push({ slot: stamp, ...data });
+    for (const day of days) {
+        for (const hour of SLOT_HOURS) {
+            const stamp = `${day}T${String(hour).padStart(2, '0')}:00:00.000Z`;
+            if (Date.parse(stamp) >= current) continue;
+            const data = await readSlotJobs(env, group, new Date(stamp));
+            if (data) out.push({ slot: stamp, ...data });
+        }
     }
     return out;
 }
@@ -65,4 +74,16 @@ export function lastChosenSlot(earlier, tour, id) {
         }
     }
     return last;
+}
+
+export function chosenCount(earlier, tour, id) {
+    const key = `${tour}:${id}`;
+    let count = 0;
+    for (const slot of earlier || []) {
+        for (const job of slot.jobs || []) {
+            if (job?.general) continue;
+            if (`${job.tour}:${job.id}` === key) count += 1;
+        }
+    }
+    return count;
 }

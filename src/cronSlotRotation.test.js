@@ -5,6 +5,10 @@ import { createMemoryD1 } from './d1Memory.js';
 import { rememberDraw, rememberFixtures, rememberTournaments } from './d1Store.js';
 import { resetQuotaStopStateForTests } from './quotaStop.js';
 import { resetLivescoreFetchMemoryForTests } from './routes/livescore.js';
+import { readFixtureBoard } from './routes/fixtures.js';
+import { decideGrade } from './picksGrade.js';
+import { slotMarkerProvider } from './callTally.js';
+import { canonicalRequestId } from './upstreamClass.js';
 
 const BUSY_EIGHT = {
     ATP: [
@@ -319,13 +323,13 @@ describe('slot rotation and per-slot caps', () => {
                     {
                         matchKey: '9002', player1Key: '11', player2Key: '22',
                         winner: '22', setScores: ['6-4', '6-3'], status: 'Finished',
-                        tournamentKey: '22340',
+                        tournamentKey: '22340', date: '2027-01-02',
                     },
                     {
                         matchKey: '9999', player1Key: '33', player2Key: '44',
                         player1Name: 'Cara', player2Name: 'Dee',
                         winner: '33', setScores: ['6-1', '6-2'], status: 'Finished',
-                        tournamentKey: '22340',
+                        tournamentKey: '22340', date: '2027-01-01',
                     },
                 ],
             }],
@@ -382,5 +386,308 @@ describe('slot rotation and per-slot caps', () => {
         expect(repeatReads()).toBe(0);
         expect(globalThis.fetch).not.toHaveBeenCalled();
         expect(env.TENNIS_CACHE._puts.length).toBe(putsAfterSeed);
+    });
+
+    it('recovers calendar pages 3-6 at 06:00 after a 00:00 page-3 failure', async () => {
+        const day = '2027-03-13';
+        const env = mockEnv();
+        const calls = [];
+        let failPage3 = true;
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        const baseFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(async (url) => {
+            const href = String(url);
+            if (href.includes('/tournament/calendar/')) {
+                const page = Number(new URL(href).searchParams.get('pageNo') || 1);
+                const headers = {
+                    'content-type': 'application/json',
+                    'x-ratelimit-requests-remaining': '900',
+                    'x-ratelimit-requests-limit': '1000',
+                };
+                if (failPage3 && page === 3) {
+                    calls.push(href);
+                    return new Response(JSON.stringify({ error: true }), { status: 500, headers });
+                }
+                const data = page <= 6 ? [{ id: 8000 + page, name: `Cal ${page}`, date: '2027-03-20', rank: { name: 'WTA 250' } }] : [];
+                calls.push(href);
+                return new Response(JSON.stringify({ data }), { status: 200, headers });
+            }
+            return baseFetch(url);
+        });
+        await seedSlate(env, day, BUSY_EIGHT);
+        const midnight = Date.parse(`${day}T00:00:00.000Z`);
+        vi.setSystemTime(midnight);
+        await worker.scheduled({ scheduledTime: midnight, cron: '0 */6 * * *' }, env);
+        const pagesAfterFirst = calls
+            .filter(url => url.includes('/tournament/calendar/'))
+            .map(url => Number(new URL(url).searchParams.get('pageNo') || 1));
+        expect(pagesAfterFirst).toEqual([1, 2, 3]);
+
+        failPage3 = false;
+        const morning = Date.parse(`${day}T06:00:00.000Z`);
+        vi.setSystemTime(morning);
+        const before = calls.length;
+        await worker.scheduled({ scheduledTime: morning, cron: '0 */6 * * *' }, env);
+        const recovered = calls.slice(before)
+            .filter(url => url.includes('/tournament/calendar/'))
+            .map(url => Number(new URL(url).searchParams.get('pageNo') || 1));
+        expect(recovered.slice(0, 4)).toEqual([3, 4, 5, 6]);
+        expect(recovered.every(page => page >= 3)).toBe(true);
+    });
+
+    it('finishes the stored draws job list when earlier markers are already held', async () => {
+        const day = '2027-03-13';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        await seedSlate(env, day, BUSY_EIGHT);
+        const slot = `${day}T00:00:00.000Z`;
+        await cache.set(env, 3600, {
+            jobs: [
+                { tour: 'ATP', id: '30000', name: 'ATP 30000', finalDue: false, inProgress: true, followUp: false },
+                { tour: 'ATP', id: '30001', name: 'ATP 30001', finalDue: false, inProgress: true, followUp: false },
+                { tour: 'ATP', id: '30002', name: 'ATP 30002', finalDue: false, inProgress: true, followUp: false },
+            ],
+            cap: 9,
+        }, 'cron-slot-jobs', 'events', slot);
+        for (const path of [
+            '/atp/tournament/results/30000?pageSize=500',
+            '/atp/fixtures/tournament/30000?pageSize=200',
+            '/atp/tournament/info/30000',
+        ]) {
+            env.DB._tables.call_tally.push({
+                provider: slotMarkerProvider('events', `${slot}:${canonicalRequestId(path)}`),
+                utc_day: day,
+                count: 1,
+            });
+        }
+        env.DB._tables.call_tally.push(
+            { provider: `slotspend:events:${slot}`, utc_day: day, count: 3 },
+            { provider: 'rapidapi-events', utc_day: day, count: 3 },
+            { provider: 'rapidapi', utc_day: day, count: 3 },
+        );
+        vi.setSystemTime(Date.parse(slot));
+        await worker.scheduled({ scheduledTime: Date.parse(slot), cron: '0 */6 * * *' }, env);
+        const results = calls.filter(url => url.includes('/tournament/results/'));
+        expect(results.some(url => url.includes('/30000'))).toBe(false);
+        expect(results.some(url => url.includes('/30001'))).toBe(true);
+        expect(results.some(url => url.includes('/30002'))).toBe(true);
+
+        const later = [];
+        for (const hour of [6, 12, 18]) {
+            const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+            vi.setSystemTime(when);
+            const before = calls.length;
+            await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+            later.push(...calls.slice(before).filter(url => url.includes('/tournament/results/')));
+        }
+        expect(later.filter(url => url.includes('/30001') || url.includes('/30002'))).toEqual([]);
+        expect(later.some(url => url.includes('/30002'))).toBe(false);
+    });
+
+    it('keeps each group cap independent when the draws slot cap is 0', async () => {
+        const day = '2027-03-13';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        await seedSlate(env, day, BUSY_EIGHT);
+        env.DB._tables.call_tally.push({ provider: 'rapidapi-events', utc_day: day, count: 9 });
+        const slot = Date.parse(`${day}T18:00:00.000Z`);
+        vi.setSystemTime(slot);
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, env);
+        await worker.scheduled({ scheduledTime: slot, cron: '*/15 * * * *' }, env);
+        const totals = groupTotals(env, day);
+        expect(totals.events).toBe(9);
+        expect(totals.schedule).toBe(6);
+        expect(totals.rankings).toBeGreaterThan(0);
+        expect(calls.some(url => url.includes('/tournament/calendar/'))).toBe(true);
+        expect(totals.live).toBeGreaterThan(0);
+        expect(totals.global).toBe(calls.length);
+    });
+
+    it('rotates schedule jobs across Mar 13-15 without repeating the ATP 4 / WTA 2 split', async () => {
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, '2027-03-13T16:00:00.000Z');
+        await seedSlate(env, '2027-03-13', BUSY_EIGHT);
+        const byDay = {};
+        for (const day of ['2027-03-13', '2027-03-14', '2027-03-15']) {
+            const start = Date.parse(`${day}T00:00:00.000Z`);
+            const perEvent = {};
+            for (let minute = 0; minute < 24 * 60; minute += 15) {
+                const when = start + minute * 60_000;
+                vi.setSystemTime(when);
+                if (minute % (6 * 60) === 0) {
+                    const before = groupTotals(env, day);
+                    const fetchBefore = calls.length;
+                    await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+                    const after = groupTotals(env, day);
+                    const jobs = scheduleJobsFromSlot(calls.slice(fetchBefore), after.schedule - before.schedule);
+                    for (const job of jobs) {
+                        if (job === 'page') continue;
+                        perEvent[job] = (perEvent[job] || 0) + 1;
+                    }
+                }
+                await worker.scheduled({ scheduledTime: when, cron: '*/15 * * * *' }, env);
+            }
+            byDay[day] = perEvent;
+        }
+        for (const day of ['2027-03-13', '2027-03-14', '2027-03-15']) {
+            expect(Object.keys(byDay[day])).toHaveLength(8);
+            for (const id of ['wta:30004', 'wta:30005', 'wta:30006', 'wta:30007']) {
+                expect(byDay[day][id] || 0).toBeGreaterThanOrEqual(2);
+            }
+        }
+        for (const day of ['2027-03-14', '2027-03-15']) {
+            const wta = ['wta:30004', 'wta:30005', 'wta:30006', 'wta:30007']
+                .reduce((sum, id) => sum + (byDay[day][id] || 0), 0);
+            const atp = ['atp:30000', 'atp:30001', 'atp:30002', 'atp:30003']
+                .reduce((sum, id) => sum + (byDay[day][id] || 0), 0);
+            expect(wta).toBeGreaterThanOrEqual(atp - 2);
+            const counts = Object.values(byDay[day]);
+            expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(2);
+        }
+    });
+
+    it('shows a stored ITF final on a newer cached Not Started row and leaves tour grading pending', async () => {
+        const env = mockEnv();
+        installCaches();
+        resetLivescoreFetchMemoryForTests();
+        vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+        globalThis.fetch = vi.fn(async () => { throw new Error('fetch must not run'); });
+        await rememberTournaments(env, 'ATP', [{
+            id: 22340, name: 'United Cup - Australia', tier: 'United Cup', date: '2027-01-04T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [
+            { ...fixtureRow('ATP', '91001', '1001', '2027-01-02T10:00:00.000Z'), tournamentName: 'M15 Monastir', tier: 'itf' },
+            fixtureRow('ATP', '22340', '9002', '2027-01-02T10:00:00.000Z'),
+        ]);
+        await rememberDraw(env, 'ATP', '91001', {
+            tournamentKey: '91001',
+            name: 'M15 Monastir',
+            rounds: [{
+                round: 'Round 1', roundId: 4,
+                matches: [{
+                    matchKey: '1001', player1Key: '11', player2Key: '22',
+                    winner: '22', setScores: ['6-4', '6-3'], status: 'Finished',
+                    tournamentKey: '91001', date: '2027-01-02',
+                }],
+            }],
+        }, '2027-01-02T04:00:00.000Z');
+        await rememberDraw(env, 'ATP', '22340', {
+            tournamentKey: '22340',
+            name: 'United Cup',
+            rounds: [{
+                round: 'Round 1', roundId: 4,
+                matches: [{
+                    matchKey: '9002', player1Key: '11', player2Key: '22',
+                    winner: '22', setScores: ['6-4', '6-3'], status: 'Finished',
+                    tournamentKey: '22340', date: '2027-01-02',
+                }],
+            }],
+        }, '2027-01-02T04:00:00.000Z');
+        await cache.set(env, 3600, [
+            {
+                matchKey: '1001', tournamentKey: '91001', tournamentName: 'M15 Monastir', tier: 'itf',
+                player1Key: '11', player2Key: '22', status: 'Not Started', winner: '', setScores: [],
+                date: '2027-01-02',
+            },
+            {
+                matchKey: '9002', tournamentKey: '22340', tournamentName: 'United Cup - Australia', tier: 'tour',
+                player1Key: '11', player2Key: '22', status: 'Not Started', winner: '', setScores: [],
+                date: '2027-01-02',
+            },
+        ], 'livescore3', 'ATP', 'all', { fetchedAt: '2027-01-02T11:00:00.000Z' });
+
+        const res = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP', {
+            headers: { 'CF-Connecting-IP': '203.0.113.70' },
+        }), env, { waitUntil() {} });
+        expect(res.status).toBe(200);
+        const rows = (await res.json()).data || [];
+        const itf = rows.find(item => String(item.matchKey) === '1001');
+        const tour = rows.find(item => String(item.matchKey) === '9002');
+        expect(itf?.status).toBe('Finished');
+        expect(String(itf?.winner)).toBe('22');
+        expect(tour?.status).toBe('Not Started');
+        expect(tour?.winner || '').toBe('');
+
+        const settled = await readFixtureBoard(env, { tour: 'ATP', tournamentKey: '22340' }, [{
+            matchKey: '9002', tournamentKey: '22340', player1Key: '11', player2Key: '22',
+            status: 'Not Started', winner: '', setScores: [],
+        }], new Date('2027-01-02T12:00:00.000Z'));
+        const grade = decideGrade(settled.rows[0], {
+            picked_player_key: '22', player1_key: '11', player2_key: '22', result: 'pending', void_reason: '',
+        }, Date.parse('2027-01-02T12:00:00.000Z'));
+        expect(grade.result).toBe('pending');
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    it('adds only dated finished draw-only rows inside the fixture window', async () => {
+        const env = mockEnv();
+        installCaches();
+        resetLivescoreFetchMemoryForTests();
+        vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+        globalThis.fetch = vi.fn(async () => { throw new Error('fetch must not run'); });
+        await rememberTournaments(env, 'ATP', [{
+            id: 22340, name: 'United Cup - Australia', tier: 'United Cup', date: '2027-01-04T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [
+            fixtureRow('ATP', '22340', '9002', '2027-01-02T10:00:00.000Z'),
+        ]);
+        await rememberDraw(env, 'ATP', '22340', {
+            tournamentKey: '22340',
+            name: 'United Cup',
+            rounds: [{
+                round: 'Round 1',
+                roundId: 4,
+                matches: [
+                    {
+                        matchKey: '9002', player1Key: '11', player2Key: '22',
+                        winner: '22', setScores: ['6-4', '6-3'], status: 'Finished',
+                        tournamentKey: '22340', date: '2027-01-02',
+                    },
+                    {
+                        matchKey: '7001', player1Key: '33', player2Key: '44',
+                        winner: '33', setScores: ['6-1', '6-2'], status: 'Finished',
+                        tournamentKey: '22340', date: '2026-12-28',
+                    },
+                    {
+                        matchKey: '7002', player1Key: '55', player2Key: '66',
+                        winner: '', setScores: [], status: 'Not Started',
+                        tournamentKey: '22340',
+                    },
+                    {
+                        matchKey: '7003', player1Key: '77', player2Key: '88',
+                        winner: '77', setScores: ['6-0', '6-1'], status: 'Finished',
+                        tournamentKey: '22340', date: '2027-01-01',
+                    },
+                ],
+            }],
+        }, '2027-01-02T04:00:00.000Z');
+
+        const readBoard = async (ip) => {
+            const res = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP', {
+                headers: { 'CF-Connecting-IP': ip },
+            }), env, { waitUntil() {} });
+            expect(res.status).toBe(200);
+            return (await res.json()).data || [];
+        };
+
+        const cold = await readBoard('203.0.113.80');
+        expect(cold.filter(row => String(row.matchKey) === '7001')).toHaveLength(0);
+        expect(cold.filter(row => String(row.matchKey) === '7002')).toHaveLength(0);
+        expect(cold.filter(row => String(row.matchKey) === '7003')).toHaveLength(1);
+
+        resetLivescoreFetchMemoryForTests();
+        installCaches();
+        await cache.set(env, 3600, [{
+            matchKey: '9002', tournamentKey: '22340', player1Key: '11', player2Key: '22',
+            status: 'Not Started', winner: '', setScores: [], date: '2027-01-02',
+        }], 'livescore3', 'ATP', 'all', { fetchedAt: '2027-01-02T03:00:00.000Z' });
+        const warm = await readBoard('203.0.113.81');
+        expect(warm.filter(row => String(row.matchKey) === '7001')).toHaveLength(0);
+        expect(warm.filter(row => String(row.matchKey) === '7002')).toHaveLength(0);
+        expect(warm.filter(row => String(row.matchKey) === '7003')).toHaveLength(1);
+        expect(globalThis.fetch).not.toHaveBeenCalled();
     });
 });
