@@ -600,6 +600,12 @@ async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetched
         return tournamentKey ? shown : dropStaleUnfetched(shown, now);
     }
     if (!base.length) {
+        // A keyed read with an empty board still shows every stored draw row
+        // that passed d1MayReplace, including unplayed matches. The winner
+        // and date-window add filter is tour-wide only.
+        if (tournamentKey) {
+            return stripDrawFlag(applyFixtureOverlay(stored, stored, { now, statusAsOf: '' }));
+        }
         const fixtureBase = stored.filter(row => !row?.fromDraw);
         const filled = withMissingDrawResults(
             fixtureBase.length ? applyFixtureOverlay(fixtureBase, stored, { now, statusAsOf: '' }) : [],
@@ -607,13 +613,15 @@ async function overlayStoredResults(env, tour, tournamentKey, rows, boardFetched
             now,
         );
         const cleaned = applyNeverFetchedFinals(stripDrawFlag(filled), neverFetchedFinals);
-        return tournamentKey ? cleaned : dropStaleUnfetched(cleaned, now);
+        return dropStaleUnfetched(cleaned, now);
     }
-    const merged = withMissingDrawResults(
-        applyFixtureOverlay(base, stored, { now, statusAsOf: '' }),
-        stored,
-        now,
-    );
+    const merged = tournamentKey
+        ? applyFixtureOverlay(base, stored, { now, statusAsOf: '' })
+        : withMissingDrawResults(
+            applyFixtureOverlay(base, stored, { now, statusAsOf: '' }),
+            stored,
+            now,
+        );
     const cleaned = applyNeverFetchedFinals(stripDrawFlag(merged), neverFetchedFinals);
     return tournamentKey ? cleaned : dropStaleUnfetched(cleaned, now);
 }

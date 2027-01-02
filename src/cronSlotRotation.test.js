@@ -690,4 +690,40 @@ describe('slot rotation and per-slot caps', () => {
         expect(warm.filter(row => String(row.matchKey) === '7003')).toHaveLength(1);
         expect(globalThis.fetch).not.toHaveBeenCalled();
     });
+
+    it('keeps an unplayed draw match on a keyed cold read with an empty board', async () => {
+        const env = mockEnv();
+        installCaches();
+        resetLivescoreFetchMemoryForTests();
+        vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+        globalThis.fetch = vi.fn(async () => { throw new Error('fetch must not run'); });
+        await rememberTournaments(env, 'ATP', [{
+            id: 22340, name: 'United Cup - Australia', tier: 'United Cup', date: '2027-01-04T00:00:00.000Z',
+        }], { replace: true, year: '2027' });
+        await rememberDraw(env, 'ATP', '22340', {
+            tournamentKey: '22340',
+            name: 'United Cup',
+            rounds: [{
+                round: 'Round 1',
+                roundId: 4,
+                matches: [{
+                    matchKey: '7002', player1Key: '55', player2Key: '66',
+                    player1Name: 'Cara', player2Name: 'Dee',
+                    winner: '', setScores: [], status: 'Not Started',
+                    tournamentKey: '22340',
+                }],
+            }],
+        }, '2027-01-02T04:00:00.000Z');
+
+        const res = await worker.fetch(new Request('https://example.test/api/livescore?tour=ATP&tournamentKey=22340', {
+            headers: { 'CF-Connecting-IP': '203.0.113.82' },
+        }), env, { waitUntil() {} });
+        expect(res.status).toBe(200);
+        const rows = (await res.json()).data || [];
+        const upcoming = rows.find(row => String(row.matchKey) === '7002');
+        expect(upcoming).toBeTruthy();
+        expect(upcoming.status).toBe('Not Started');
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+        expect(env.TENNIS_CACHE._puts).toEqual([]);
+    });
 });
