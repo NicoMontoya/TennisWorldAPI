@@ -46,14 +46,24 @@ async function writeCronState(env, state) {
     } catch { /* schedule marker is best-effort */ }
 }
 
+// Cron days are UTC. January 1–7 inclusive is the first UTC week of the new
+// year: Friday and Saturday still fall before the first Wednesday/Thursday
+// current-year slots (Jan 6/7 in 2027), so those next-year pulls would
+// otherwise request the following season and leave the new year unrefreshed.
+// After January 7, Friday and Saturday resume next-year warm-up.
+export function isJanuaryFirstUtcWeek(when) {
+    return when.getUTCMonth() === 0 && when.getUTCDate() >= 1 && when.getUTCDate() <= 7;
+}
+
 function plannedItem(when) {
     const dow = when.getUTCDay();
     if (dow === 1) return { kind: 'rankings', tour: 'ATP' };
     if (dow === 2) return { kind: 'rankings', tour: 'WTA' };
     if (dow === 3) return { kind: 'calendar', tour: 'ATP', which: 'current' };
     if (dow === 4) return { kind: 'calendar', tour: 'WTA', which: 'current' };
-    if (dow === 5) return { kind: 'calendar', tour: 'ATP', which: 'next' };
-    if (dow === 6) return { kind: 'calendar', tour: 'WTA', which: 'next' };
+    const nextOrCurrent = isJanuaryFirstUtcWeek(when) ? 'current' : 'next';
+    if (dow === 5) return { kind: 'calendar', tour: 'ATP', which: nextOrCurrent };
+    if (dow === 6) return { kind: 'calendar', tour: 'WTA', which: nextOrCurrent };
     return null;
 }
 

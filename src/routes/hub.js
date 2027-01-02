@@ -54,9 +54,9 @@ function tierPriority(tier) {
 }
 
 const MAIN_TOUR_TIERS = ['Grand Slam', 'ATP Masters 1000', 'WTA 1000', 'ATP 500', 'WTA 500', 'ATP 250', 'WTA 250', 'Finals'];
-function isMainTour(tier) {
-    if (!tier) return false;
-    return MAIN_TOUR_TIERS.some(t => tier.includes(t));
+function isMainTour(tier, name) {
+    if (tier && MAIN_TOUR_TIERS.some(t => String(tier).includes(t))) return true;
+    return /\bunited cup\b|\bdavis cup\b|\bbillie jean\b|\bbjk\b|\bfed cup\b/i.test(`${tier || ''} ${name || ''}`);
 }
 
 function parseScore(result) {
@@ -95,7 +95,7 @@ export async function handleHub(request, env) {
 
     // Find active tournaments: main tour, started within last 21 days (or starts within 1 day)
     const active = calendarItems.filter(t => {
-        if (!t.date || !isMainTour(t.tier)) return false;
+        if (!t.date || !isMainTour(t.tier, t.name)) return false;
         const start = new Date(t.date);
         const daysSince = (now - start) / 86_400_000;
         return daysSince >= -1 && daysSince < 21;

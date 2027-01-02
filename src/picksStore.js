@@ -7,13 +7,19 @@ const GUARD = `NOT EXISTS (SELECT 1 FROM pick_matches m
         WHERE m.match_key = ? AND (m.tour = ? OR ? = '')
           AND (m.locked_at IS NOT NULL OR (m.lock_at IS NOT NULL AND m.lock_at <= ?)))`;
 
+// Omitted confidence is kept only for the same player against the same opponent.
+const KEEP_CONFIDENCE_SQL = `CASE WHEN picks.picked_player_key <> excluded.picked_player_key
+        OR picks.pick_player_lo <> excluded.pick_player_lo
+        OR picks.pick_player_hi <> excluded.pick_player_hi
+    THEN NULL ELSE picks.confidence END`;
+
 const buildUpsertSql = (explicitConfidence) => `INSERT INTO picks (${COLUMNS}, pick_tour, pick_player_lo, pick_player_hi, picked_at, under_match_lock, confidence)
 SELECT ?, ?, ?, ?, ?, NULL, ?, 'pending', NULL, '', '', NULL, '', '', ?, ?, ?, ?, ?, 1, ?
 WHERE ? > ?
   AND ${GUARD}
 ON CONFLICT(member_id, match_key) DO UPDATE SET
     picked_player_key = excluded.picked_player_key,
-    confidence = ${explicitConfidence ? 'excluded.confidence' : 'CASE WHEN picks.picked_player_key <> excluded.picked_player_key THEN NULL ELSE picks.confidence END'},
+    confidence = ${explicitConfidence ? 'excluded.confidence' : KEEP_CONFIDENCE_SQL},
     updated_at = CASE
         WHEN picks.picked_player_key = excluded.picked_player_key THEN picks.updated_at
         ELSE excluded.updated_at
@@ -38,7 +44,7 @@ WHERE picks.locked_at IS NULL AND excluded.lock_at > ?
        OR picks.pick_player_lo <> excluded.pick_player_lo
        OR picks.pick_player_hi <> excluded.pick_player_hi
        OR picks.under_match_lock <> 1
-       OR picks.confidence IS NOT (${explicitConfidence ? 'excluded.confidence' : 'CASE WHEN picks.picked_player_key <> excluded.picked_player_key THEN NULL ELSE picks.confidence END'})
+       OR picks.confidence IS NOT (${explicitConfidence ? 'excluded.confidence' : KEEP_CONFIDENCE_SQL})
        OR (picks.result = 'void' AND picks.void_reason = 'player_changed'))
   AND ${GUARD}`;
 
