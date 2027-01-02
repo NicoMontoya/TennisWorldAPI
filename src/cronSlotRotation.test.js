@@ -911,6 +911,166 @@ describe('slot rotation and per-slot caps', () => {
         expect(settled?.data?.at).toBeTruthy();
     });
 
+    async function seedCappedBudgetCase(env, day) {
+        await rememberTournaments(env, 'ATP', [
+            { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-03-03T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberTournaments(env, 'WTA', [
+            { id: 30001, name: 'WTA 30001', tier: 'WTA 250', date: '2027-03-03T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [fixtureRow('ATP', '30000', '300000', `${day}T16:00:00.000Z`)]);
+        await rememberFixtures(env, 'WTA', [fixtureRow('WTA', '30001', '300010', `${day}T16:00:00.000Z`)]);
+        await cache.set(env, 21 * 24 * 60 * 60, { name: 'ATP 30000' }, 'draw-info', 'ATP', '30000', { skipStale: true });
+        await cache.set(env, 21 * 24 * 60 * 60, { name: 'WTA 30001' }, 'draw-info', 'WTA', '30001', { skipStale: true });
+    }
+
+    async function addLaterAtpEvent(env, day) {
+        await rememberTournaments(env, 'ATP', [
+            { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-03-03T00:00:00.000Z' },
+            { id: 30002, name: 'ATP 30002', tier: 'ATP 250', date: '2027-03-03T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [
+            fixtureRow('ATP', '30000', '300000', `${day}T16:00:00.000Z`),
+            fixtureRow('ATP', '30002', '300020', `${day}T16:00:00.000Z`),
+        ]);
+    }
+
+    it('stores ATP 30002 at 12:00 after a capped event leaves 3 draws calls', async () => {
+        const day = '2027-03-06';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        await seedCappedBudgetCase(env, day);
+        failDrawWrites(env, '30000');
+        for (const hour of [0, 6]) {
+            const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+            vi.setSystemTime(when);
+            await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+        }
+        expect(tally(env, 'rapidapi-events', day)).toBe(6);
+        await addLaterAtpEvent(env, day);
+        const noon = Date.parse(`${day}T12:00:00.000Z`);
+        vi.setSystemTime(noon);
+        await worker.scheduled({ scheduledTime: noon, cron: '0 */6 * * *' }, env);
+        const { readDraw } = await import('./d1Store.js');
+        expect((await readDraw(env, 'ATP', '30002'))?.payload?.rounds?.length).toBeGreaterThan(0);
+        expect((await readDraw(env, 'ATP', '30000'))?.payload).toBeFalsy();
+    });
+
+    it('stores ATP 30002 at 12:00 when a capped event leaves 2 draws calls', async () => {
+        const day = '2027-03-06';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        await seedCappedBudgetCase(env, day);
+        failDrawWrites(env, '30000');
+        for (const hour of [0, 6]) {
+            const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+            vi.setSystemTime(when);
+            await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+        }
+        const schedule = await cache.get(env, 'cron-schedule');
+        await cache.set(env, 21 * 24 * 60 * 60, { ...schedule.data, drawCalls: 7 }, 'cron-schedule', { skipStale: true });
+        await addLaterAtpEvent(env, day);
+        await cache.set(env, 21 * 24 * 60 * 60, { name: 'ATP 30002' }, 'draw-info', 'ATP', '30002', { skipStale: true });
+        const noon = Date.parse(`${day}T12:00:00.000Z`);
+        vi.setSystemTime(noon);
+        await worker.scheduled({ scheduledTime: noon, cron: '0 */6 * * *' }, env);
+        const { readDraw } = await import('./d1Store.js');
+        expect((await readDraw(env, 'ATP', '30002'))?.payload?.rounds?.length).toBeGreaterThan(0);
+    });
+
+    it('stores a finalDue draw at 18:00 from the saved pull after the draws cap is spent', async () => {
+        const day = '2027-03-06';
+        const env = mockEnv();
+        const calls = [];
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        const baseFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(async (url) => {
+            const href = String(url);
+            if (href.includes('/tournament/results/30000')) {
+                calls.push(href);
+                return new Response(JSON.stringify({
+                    data: { singles: [{
+                        id: 12, date: `${day}T16:00:00.000Z`, roundId: 12,
+                        player1Id: 11, player2Id: 22, match_winner: 11, result: '6-4 6-3',
+                        player1: { id: 11, name: 'Ada' }, player2: { id: 22, name: 'Bea' },
+                    }] },
+                }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-ratelimit-requests-remaining': '900',
+                        'x-ratelimit-requests-limit': '1000',
+                    },
+                });
+            }
+            return baseFetch(url);
+        });
+        await rememberTournaments(env, 'ATP', [
+            { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-02-24T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [fixtureRow('ATP', '30000', '300000', `${day}T16:00:00.000Z`)]);
+        const originalPrepare = env.DB.prepare.bind(env.DB);
+        failDrawWrites(env, '30000');
+        for (const hour of [0, 6, 12]) {
+            const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+            vi.setSystemTime(when);
+            await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, env);
+            await env.TENNIS_CACHE.delete('tw:draw-info:ATP:30000');
+        }
+        expect(tally(env, 'rapidapi-events', day)).toBe(9);
+        env.DB.prepare = originalPrepare;
+        const evening = Date.parse(`${day}T18:00:00.000Z`);
+        vi.setSystemTime(evening);
+        const beforeEvening = calls.length;
+        await worker.scheduled({ scheduledTime: evening, cron: '0 */6 * * *' }, env);
+        expect(drawCallsFor(calls.slice(beforeEvening), '30000')).toEqual([]);
+        const { readDraw } = await import('./d1Store.js');
+        const saved = await readDraw(env, 'ATP', '30000');
+        const final = (saved?.payload?.rounds || []).flatMap(round => round.matches || [])
+            .find(match => Number(match.roundId) === 12 || match.winner);
+        expect(final?.winner).toBeTruthy();
+        const settled = await cache.get(env, 'final-stored', 'ATP', '30000');
+        expect(settled?.data?.at).toBeTruthy();
+    });
+
+    it('adds no draws calls on a duplicate fire after a provider error', async () => {
+        const day = '2027-03-06';
+        const env = mockEnv();
+        const calls = [];
+        let failResults = true;
+        installFetch(calls, `${day}T16:00:00.000Z`);
+        const baseFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(async (url) => {
+            if (failResults && String(url).includes('/tournament/results/30000')) {
+                calls.push(String(url));
+                return new Response(JSON.stringify({ error: 'fail' }), {
+                    status: 500,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            return baseFetch(url);
+        });
+        await rememberTournaments(env, 'ATP', [
+            { id: 30000, name: 'ATP 30000', tier: 'ATP 250', date: '2027-03-03T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberTournaments(env, 'WTA', [
+            { id: 30001, name: 'WTA 30001', tier: 'WTA 250', date: '2027-03-03T00:00:00.000Z' },
+        ], { replace: true, year: '2027' });
+        await rememberFixtures(env, 'ATP', [fixtureRow('ATP', '30000', '300000', `${day}T16:00:00.000Z`)]);
+        await rememberFixtures(env, 'WTA', [fixtureRow('WTA', '30001', '300010', `${day}T16:00:00.000Z`)]);
+        const midnight = Date.parse(`${day}T00:00:00.000Z`);
+        vi.setSystemTime(midnight);
+        await worker.scheduled({ scheduledTime: midnight, cron: '0 */6 * * *' }, env);
+        failResults = false;
+        const beforeDup = calls.length;
+        await worker.scheduled({ scheduledTime: midnight, cron: '0 */6 * * *' }, env);
+        expect(calls.slice(beforeDup).filter(url => url.includes('/tournament/results/')
+            || url.includes('/tournament/info/')
+            || /\/(atp|wta)\/fixtures\/tournament\//.test(url))).toEqual([]);
+    });
+
     it('adds only dated finished draw-only rows inside the fixture window', async () => {
         const env = mockEnv();
         installCaches();

@@ -9,7 +9,7 @@ import { fixtureTier } from './transforms/fixtureTier.js';
 import { buildDrawPayload, drawFinalDone, storeBuiltDrawConfirmed } from './drawBuild.js';
 import { followUpState, markFollowUpDone, noteFinalStored } from './finalFollowUp.js';
 import { FEED_LIMITS, GROUP_EVENTS, markFetched } from './feedBudget.js';
-import { readSlotJobs, slotWhen, writeSlotJobs } from './slotJobs.js';
+import { readSlotJobs, slotStamp, slotWhen, writeSlotJobs } from './slotJobs.js';
 
 const DAY_MS = 86_400_000;
 export const DRAW_REFRESH_CALLS = 3;
@@ -131,6 +131,55 @@ async function noteFailedStoreRetry(env, tour, tournamentKey, now) {
 
 function retryCapReached(fails, event) {
     return fails >= 2 && !event.finalDue && !event.followUp;
+}
+
+function drawPullKey(tour, tournamentKey, day) {
+    return ['draw-pull', tour, tournamentKey, day];
+}
+
+function drawAttemptKey(slot, tour, tournamentKey) {
+    return ['draw-slot-attempt', slot, tour, tournamentKey];
+}
+
+async function readDayPull(env, tour, tournamentKey, day) {
+    try {
+        const hit = await cache.get(env, ...drawPullKey(tour, tournamentKey, day));
+        if (hit?.data?.day === day && hit.data.results && hit.data.fixtures) return hit.data;
+    } catch { /* miss */ }
+    return null;
+}
+
+async function saveDayPull(env, tour, tournamentKey, day, results, fixtures) {
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { day, results, fixtures },
+            ...drawPullKey(tour, tournamentKey, day),
+            { skipStale: true },
+        );
+    } catch { /* pull cache is best-effort */ }
+}
+
+async function slotAttempted(env, slot, tour, tournamentKey) {
+    try {
+        const hit = await cache.get(env, ...drawAttemptKey(slot, tour, tournamentKey));
+        return hit?.data?.slot === slot;
+    } catch {
+        return false;
+    }
+}
+
+async function markSlotAttempted(env, slot, tour, tournamentKey) {
+    try {
+        await cache.set(
+            env,
+            36 * 60 * 60,
+            { slot },
+            ...drawAttemptKey(slot, tour, tournamentKey),
+            { skipStale: true },
+        );
+    } catch { /* attempt marker is best-effort */ }
 }
 
 function drawInfoKey(tour, tournamentKey) {
@@ -278,7 +327,14 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
     } else {
         let planLeft = left;
         for (const event of queue) {
-            const cost = event.info ? 2 : 3;
+            const fails = await failedStoreRetries(env, event.tour, event.id, utcDay(now));
+            if (retryCapReached(fails, event)) continue;
+            const freshCost = event.info ? 2 : 3;
+            const savedPull = planLeft < freshCost
+                ? await readDayPull(env, event.tour, event.id, utcDay(now))
+                : null;
+            const cost = savedPull ? 0 : freshCost;
+            if (savedPull) event.reusePull = true;
             if (planLeft < cost) break;
             const againToday = await refreshedToday(env, event.tour, event.id, now);
             const repeatFinal = event.finalDue && againToday && hour >= 18;
@@ -287,7 +343,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             planned.push(event);
             planLeft -= cost;
         }
-        const plannedCalls = planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+        const plannedCalls = planned.reduce((sum, event) => sum + (event.reusePull ? 0 : (event.info ? 2 : 3)), 0);
         await writeSlotJobs(env, GROUP_EVENTS, slot, {
             jobs: planned.map(event => ({
                 tour: event.tour,
@@ -303,15 +359,21 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
 
     const slotCap = Number.isFinite(Number(held?.cap))
         ? Number(held.cap)
-        : planned.reduce((sum, event) => sum + (event.info ? 2 : 3), 0);
+        : planned.reduce((sum, event) => sum + (event.reusePull ? 0 : (event.info ? 2 : 3)), 0);
     if (env && typeof env === 'object') env.UPSTREAM_SLOT_CAP = { group: GROUP_EVENTS, cap: Math.max(0, slotCap) };
 
+    const slotStampNow = slotStamp(slot);
     for (const event of planned) {
         const fails = await failedStoreRetries(env, event.tour, event.id, utcDay(now));
         if (retryCapReached(fails, event)) continue;
+        if (await slotAttempted(env, slotStampNow, event.tour, event.id)) continue;
         const info = event.info || await cachedInfo(env, event.tour, event.id);
         event.info = info;
-        const cost = event.info ? 2 : 3;
+        const freshCost = event.info ? 2 : 3;
+        const savedPull = left < freshCost
+            ? await readDayPull(env, event.tour, event.id, utcDay(now))
+            : null;
+        const cost = savedPull ? 0 : freshCost;
         if (left < cost) break;
         const againToday = await refreshedToday(env, event.tour, event.id, now);
         const repeatFinal = event.finalDue && againToday && hour >= 18;
@@ -321,6 +383,11 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         let resultsData;
         let fixturesData;
         let infoData = event.info ? { data: event.info } : null;
+        if (savedPull) {
+            resultsData = savedPull.results;
+            fixturesData = savedPull.fixtures;
+            await markSlotAttempted(env, slotStampNow, event.tour, event.id);
+        }
         const pull = async (fn) => {
             try {
                 return { data: await fn(), held: false };
@@ -329,7 +396,8 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
                 throw err;
             }
         };
-        try {
+        if (!savedPull) try {
+            await markSlotAttempted(env, slotStampNow, event.tour, event.id);
             const tour = requireFeedTour(event.tour);
             const results = await pull(() => rapidAPI.tournamentResults(env, tour, event.id));
             if (!results.held) {
@@ -373,6 +441,7 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
         // the next day, and do not spend local budget for the held call.
         // Mark the event refreshed only after the draw is stored.
         if (!resultsData || !fixturesData) continue;
+        await saveDayPull(env, event.tour, event.id, utcDay(now), resultsData, fixturesData);
 
         const completed = resultsData?.data?.singles || [];
         const upcoming = fixturesData?.data || [];
