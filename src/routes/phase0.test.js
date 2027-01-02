@@ -75,6 +75,8 @@ const rapidMatch = {
 describe('phase 0 fixtures + last-good', () => {
     let env;
     beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-11-05T12:00:00.000Z'));
         env = cacheEnv();
         fixturesFeed.mockReset();
         tournamentFixtures.mockReset();
@@ -85,7 +87,10 @@ describe('phase 0 fixtures + last-good', () => {
         calendar.mockReset();
         calendarPage.mockReset();
     });
-    afterEach(() => { delete globalThis.caches; });
+    afterEach(() => {
+        vi.useRealTimers();
+        delete globalThis.caches;
+    });
 
     it('GET /api/fixtures?tour=atp fills keys from the RapidAPI envelope and drops a blank row', async () => {
         fixturesFeed.mockResolvedValue({
@@ -267,6 +272,14 @@ describe('import and backfill auth', () => {
 });
 
 describe('calendar helper stays quiet', () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-01-03T12:00:00.000Z'));
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
     it('does not throw when building a week from stored rows', async () => {
         const env = cacheEnv();
         calendar.mockRejectedValue(new Error('nope'));
