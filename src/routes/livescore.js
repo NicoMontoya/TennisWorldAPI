@@ -27,7 +27,7 @@ import { assignEventType } from '../transforms/eventType.js';
 function pickBestActive(items, now) {
     return (items || [])
         .filter(t => {
-            if (!isMainTourTier(t.tier) || !t.date) return false;
+            if (!isMainTourTier(t.tier, t.name) || !t.date) return false;
             const daysSince = (now - new Date(t.date)) / 86_400_000;
             return daysSince >= -1 && daysSince < 21;
         })
