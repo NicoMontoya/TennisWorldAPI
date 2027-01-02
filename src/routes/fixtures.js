@@ -585,6 +585,9 @@ export async function refreshFixturesSchedule(env, tours = ['ATP', 'WTA'], now =
             results.push(`${label}:ok:${good.length}`);
         } catch (e) {
             results.push(`${label}:err:${e.message}`);
+            // A duplicate fire of this slot stops here. Later jobs stay with
+            // the fire that already claimed the earlier requests.
+            if (e?.heldMarker) break;
         }
     }
     for (const tour of tours) {

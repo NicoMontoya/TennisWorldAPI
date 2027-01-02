@@ -248,14 +248,23 @@ export async function warmWeekDraws(env, now, budgetLeft = FEED_LIMITS.drawsAndR
             used += 1;
             left -= 1;
             if (!event.info) {
-                const fetched = await Promise.resolve(rapidAPI.tournamentInfo(env, requireFeedTour(event.tour), event.id)).catch(() => null);
+                let fetched = null;
+                try {
+                    fetched = await rapidAPI.tournamentInfo(env, requireFeedTour(event.tour), event.id);
+                } catch (err) {
+                    if (err?.heldMarker) throw err;
+                }
                 used += 1;
                 left -= 1;
                 const name = fetched?.data?.name || event.name;
                 infoData = { data: { name } };
                 if (fetched?.data?.name) await rememberInfo(env, event.tour, event.id, { name: fetched.data.name });
             }
-        } catch {
+        } catch (err) {
+            // A held slot marker means this request already went out on the
+            // first fire. Stop this fire so it cannot walk on to a later event
+            // the first fire has not reached, and do not spend local budget.
+            if (err?.heldMarker) break;
             used += 1;
             left -= 1;
             continue;

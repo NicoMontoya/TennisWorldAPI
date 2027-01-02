@@ -135,6 +135,11 @@ export function createCallBudget(limit) {
             used += count;
             return used;
         },
+        refund(n = 1) {
+            const count = Math.max(0, Math.floor(Number(n) || 0));
+            used = Math.max(0, used - count);
+            return used;
+        },
     };
 }
 

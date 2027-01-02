@@ -73,9 +73,13 @@ async function tallyCount(env, provider, when) {
     }
 }
 
-function takeSlotId(env, group) {
+function takeSlotId(env, group, requestId = '') {
     const base = env?.UPSTREAM_SLOT_BASE;
     if (!base || !group) return '';
+    const identity = String(requestId || '').trim();
+    // Production claims carry the outbound path, so two concurrent fires of
+    // one slot cover the same request even when call order diverges.
+    if (identity) return `${base}:${identity}`;
     if (!env.UPSTREAM_SLOT_SEQ || typeof env.UPSTREAM_SLOT_SEQ !== 'object') {
         env.UPSTREAM_SLOT_SEQ = { n: 0 };
     }
@@ -104,7 +108,7 @@ async function assertHigherPriorityReserve(env, group, cap, when) {
     if (globalUsed + 1 > cap - reserved) throw new QuotaStopError();
 }
 
-export async function claimRapidSlot(env) {
+export async function claimRapidSlot(env, requestId = '') {
     const cap = rapidDailyCallCap(env);
     const cls = env?.UPSTREAM_CLASS;
     if (cls === UPSTREAM_PUBLIC || cls === UPSTREAM_RESULTS) throw new QuotaStopError();
@@ -113,7 +117,7 @@ export async function claimRapidSlot(env) {
     if (cls === UPSTREAM_SCHEDULED) {
         const limit = await activeGroupCap(env, group, when);
         if (limit <= 0) throw new QuotaStopError();
-        const slot = takeSlotId(env, group);
+        const slot = takeSlotId(env, group, requestId);
         let already = false;
         if (slot) {
             const marker = slotMarkerProvider(group, slot);
@@ -131,7 +135,7 @@ export async function claimRapidSlot(env) {
                     }
                 }
             }
-            if (already) throw new QuotaStopError();
+            if (already) throw new QuotaStopError({ heldMarker: true });
         } else {
             await assertHigherPriorityReserve(env, group, cap, when);
             await claimCallSlot(env, groupProvider(group), limit, when);

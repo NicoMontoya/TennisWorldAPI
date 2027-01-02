@@ -54,10 +54,15 @@ export function resetQuotaStopStateForTests() {
 }
 
 export class QuotaStopError extends Error {
-    constructor() {
+    constructor({ heldMarker = false } = {}) {
         super('Upstream request failed');
         this.name = 'QuotaStopError';
+        this.heldMarker = heldMarker === true;
     }
+}
+
+export function isHeldMarker(err) {
+    return isQuotaStop(err) && err?.heldMarker === true;
 }
 
 export function isQuotaStop(err) {

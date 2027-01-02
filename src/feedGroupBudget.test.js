@@ -456,4 +456,134 @@ describe('per-group feed budget', () => {
         expect(groupTotals(env, day)).toEqual(afterFirst);
         expect(afterFirst.global).toBe(fetchesAfterFirst);
     });
+
+    it('gives two concurrent fires of one slot the single-run fetch set', async () => {
+        const day = '2027-01-12';
+        const slot = Date.parse(`${day}T00:00:00.000Z`);
+        const slate = {
+            ATP: [
+                { id: 30000, name: 'Adelaide International', tier: 'ATP 250', date: '2027-01-10T00:00:00.000Z' },
+                { id: 2, name: 'Brisbane International', tier: 'ATP 250', date: '2027-01-10T00:00:00.000Z' },
+            ],
+            WTA: [
+                { id: 30001, name: 'Hobart International', tier: 'WTA 250', date: '2027-01-10T00:00:00.000Z' },
+                { id: 13, name: 'ASB Classic Auckland', tier: 'WTA 250', date: '2027-01-10T00:00:00.000Z' },
+            ],
+        };
+
+        const onceCalls = [];
+        installFetch(onceCalls);
+        const onceEnv = mockEnv();
+        await seedDay(onceEnv, day, slate);
+        vi.setSystemTime(slot);
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, onceEnv);
+        const single = [...onceCalls].sort();
+
+        resetQuotaStopStateForTests();
+        installCaches();
+        const concurrentCalls = [];
+        installFetch(concurrentCalls);
+        const concurrentEnv = mockEnv();
+        await seedDay(concurrentEnv, day, slate);
+        vi.setSystemTime(slot);
+        await Promise.all([
+            worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, concurrentEnv),
+            worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, concurrentEnv),
+        ]);
+        const concurrent = [...concurrentCalls].sort();
+        expect(concurrent).toEqual(single);
+        expect(concurrent.some(url => url.includes('/tournament/results/30000'))).toBe(true);
+        expect(concurrent.some(url => url.includes('/tournament/results/30001'))).toBe(true);
+        const resultFetches = concurrent.filter(url => url.includes('/tournament/results/30001'));
+        expect(resultFetches).toHaveLength(1);
+        expect(groupTotals(concurrentEnv, day).global).toBe(concurrent.length);
+    });
+
+    it('leaves the calendar budget unchanged when a marked slot is fired again', async () => {
+        const day = '2027-01-02';
+        const slot = Date.parse(`${day}T00:00:00.000Z`);
+        vi.setSystemTime(slot);
+        await seedDay(env, day);
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, env);
+        const afterFirst = groupTotals(env, day);
+        const fetchesAfterFirst = calls.length;
+        const calendarAfterFirst = calls.filter(url => url.includes('/tournament/calendar/')).length;
+        const stateAfterFirst = JSON.parse(env.TENNIS_CACHE._store.get('tw:cron-schedule') || '{}');
+        expect(calendarAfterFirst).toBeGreaterThan(0);
+        expect(afterFirst.rankings).toBe(calendarAfterFirst);
+
+        const cached = await env.TENNIS_CACHE.get('tw:cron-schedule', 'json');
+        if (cached?.data && typeof cached.data === 'object') {
+            delete cached.data.planDone;
+            await env.TENNIS_CACHE.put('tw:cron-schedule', JSON.stringify(cached));
+        }
+
+        await worker.scheduled({ scheduledTime: slot, cron: '0 */6 * * *' }, env);
+        expect(calls.filter(url => url.includes('/tournament/calendar/')).length).toBe(calendarAfterFirst);
+        expect(calls.length).toBe(fetchesAfterFirst);
+        expect(groupTotals(env, day)).toEqual(afterFirst);
+        const stateAfterSecond = JSON.parse(env.TENNIS_CACHE._store.get('tw:cron-schedule') || '{}');
+        expect(Number(stateAfterSecond?.data?.rankCalls || 0)).toBe(Number(stateAfterFirst?.data?.rankCalls || 0));
+        expect(afterFirst.rankings).toBe(calendarAfterFirst);
+    });
+
+    it('pins scheduled call counts for 2-5 Jan 2027', async () => {
+        const slate = {
+            ATP: [
+                { id: 22340, name: 'United Cup - Australia', tier: 'United Cup', date: '2027-01-04T00:00:00.000Z' },
+                { id: 22341, name: 'Brisbane International', tier: 'ATP 250', date: '2027-01-04T00:00:00.000Z' },
+            ],
+            WTA: [
+                { id: 17470, name: 'United Cup - Australia', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z' },
+                { id: 17471, name: 'Brisbane International', tier: 'WTA 500', date: '2027-01-04T00:00:00.000Z' },
+            ],
+        };
+        const byDay = {};
+        for (const day of ['2027-01-02', '2027-01-03', '2027-01-04', '2027-01-05']) {
+            resetQuotaStopStateForTests();
+            installCaches();
+            const dayCalls = [];
+            installFetch(dayCalls);
+            const baseFetch = globalThis.fetch;
+            globalThis.fetch = vi.fn(async (url) => {
+                const href = String(url);
+                if (href.includes('/ranking/singles')) {
+                    dayCalls.push(href);
+                    return new Response(JSON.stringify({ data: [] }), {
+                        status: 200,
+                        headers: {
+                            'content-type': 'application/json',
+                            'x-ratelimit-requests-remaining': '900',
+                            'x-ratelimit-requests-limit': '1000',
+                        },
+                    });
+                }
+                return baseFetch(url);
+            });
+            const dayEnv = mockEnv();
+            await rememberTournaments(dayEnv, 'ATP', slate.ATP, { replace: true, year: '2027' });
+            await rememberTournaments(dayEnv, 'WTA', slate.WTA, { replace: true, year: '2027' });
+            await rememberFixtures(dayEnv, 'ATP', [
+                fixtureRow('ATP', '22340', '9001', '2027-01-01T02:00:00.000Z'),
+                fixtureRow('ATP', '22340', '9002', '2027-01-02T02:00:00.000Z'),
+                fixtureRow('ATP', '22340', '9003', '2027-01-03T02:00:00.000Z'),
+            ]);
+            await rememberFixtures(dayEnv, 'WTA', [
+                fixtureRow('WTA', '17470', '8001', '2027-01-01T02:00:00.000Z'),
+                fixtureRow('WTA', '17470', '8002', '2027-01-02T02:00:00.000Z'),
+            ]);
+            for (let hour = 0; hour < 24; hour += 6) {
+                const when = Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00.000Z`);
+                vi.setSystemTime(when);
+                await worker.scheduled({ scheduledTime: when, cron: '0 */6 * * *' }, dayEnv);
+            }
+            byDay[day] = dayCalls.length;
+        }
+        expect(byDay).toEqual({
+            '2027-01-02': 23,
+            '2027-01-03': 25,
+            '2027-01-04': 26,
+            '2027-01-05': 26,
+        });
+    });
 });
