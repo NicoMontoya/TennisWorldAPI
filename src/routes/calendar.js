@@ -2,6 +2,7 @@ import { getCalendarYear } from '../calendarYear.js';
 import { parseTour } from '../security.js';
 import { tagAsOf } from '../asOf.js';
 import { readTournaments } from '../d1Store.js';
+import { isMainTourTier } from '../transforms/matchstatLive.js';
 
 // court.name → surface label
 function parseSurface(courtName) {
@@ -51,28 +52,24 @@ export function shapeCalendar(allTournaments, dateStart, dateStop) {
     const rangeStop  = new Date(dateStop  + 'T23:59:59Z');
     const MAX_DURATION_MS = 21 * 86_400_000;
 
-    const MAIN_TOUR_TIERS = ['Grand Slam', 'ATP Masters 1000', 'WTA 1000', 'ATP 500', 'WTA 500', 'ATP 250', 'WTA 250', 'Finals'];
-    function isMainTour(tier) {
-        if (!tier) return false;
-        return MAIN_TOUR_TIERS.some(t => tier.includes(t));
-    }
-
     const filtered = (allTournaments || []).filter(t => {
-        if (!t.date) return false;
-        if (!isMainTour(t.tier)) return false;
-        const start = new Date(t.date);
+        const startRaw = t?.date || t?.startDate;
+        if (!startRaw) return false;
+        if (!isMainTourTier(t.tier || t.rank?.name, t.name)) return false;
+        const start = new Date(startRaw);
         const end   = new Date(start.getTime() + MAX_DURATION_MS);
         return start <= rangeStop && end >= rangeStart;
     });
 
     const tournaments = filtered.map(t => {
-        const status = deriveStatus(t.date);
+        const startRaw = t.date || t.startDate;
+        const status = deriveStatus(startRaw);
         return {
             tournamentKey: String(t.id),
             name:          t.name || '',
             surface:       parseSurface(t.court?.name),
-            season:        new Date(t.date || Date.now()).getFullYear(),
-            startDate:     t.date ? t.date.split('T')[0] : '',
+            season:        new Date(startRaw || Date.now()).getFullYear(),
+            startDate:     startRaw ? String(startRaw).split('T')[0] : '',
             endDate:       '',
             status,
             tier:          t.tier || '',
