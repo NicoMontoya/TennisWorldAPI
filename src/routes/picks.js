@@ -255,6 +255,37 @@ function savedPair(pick) {
     return unorderedPair(pick.player1_key, pick.player2_key);
 }
 
+function fixturePair(match) {
+    const [p1, p2] = playerKeys(match || {});
+    return unorderedPair(p1, p2);
+}
+
+// Before lock, a saved pair that no longer matches the fixture is shown as
+// player_changed. The stored row is left alone, so the original pair coming
+// back shows the saved pick and confidence again. Pair order does not matter.
+function pairChangedBeforeLock(pick, match, lock, nowMs) {
+    if (!pick || !match) return false;
+    if (pick.locked_at != null || rowLocked(lock, nowMs)) return false;
+    const saved = savedPair(pick);
+    const now = fixturePair(match);
+    return Boolean(saved[0] && now[0] && (saved[0] !== now[0] || saved[1] !== now[1]));
+}
+
+function shownPick(pick, match, lock, nowMs) {
+    if (!pairChangedBeforeLock(pick, match, lock, nowMs)) {
+        if (pick?.result === 'void' && pick.void_reason === 'player_changed'
+            && pick.locked_at == null && !rowLocked(lock, nowMs) && match) {
+            const saved = savedPair(pick);
+            const now = fixturePair(match);
+            if (saved[0] && now[0] && saved[0] === now[0] && saved[1] === now[1]) {
+                return { ...pick, result: 'pending', void_reason: '' };
+            }
+        }
+        return pick;
+    }
+    return { ...pick, result: 'void', void_reason: 'player_changed', confidence: null };
+}
+
 async function setPick(env, pick, result, reason, extra = {}) {
     if (pick.result === result && (pick.void_reason || '') === reason
         && (extra.firstSeenAt === undefined || seenAt(pick.scoreless_first_seen_at) === seenAt(extra.firstSeenAt))
@@ -275,11 +306,7 @@ async function gradeOne(env, pick, lock, schedule, nowMs) {
     const locked = pick.locked_at != null || rowLocked(lock, nowMs);
     const saved = savedPair(pick);
     if (!locked) {
-        if (!schedule || !saved[0]) return;
-        const now = unorderedPair(schedule.player1Key, schedule.player2Key);
-        if (now[0] && (now[0] !== saved[0] || now[1] !== saved[1])) {
-            await setPick(env, pick, 'void', 'player_changed');
-        }
+        // A pair change before lock is a read-time view. Do not rewrite the row.
         return;
     }
     if (pick.result === 'correct' || pick.result === 'wrong') return;
@@ -482,7 +509,10 @@ export async function handlePicksOpen(request, env) {
             hiddenTours.add(tourOf(match));
             continue;
         }
-        const pick = mineFor(match);
+        const stored = mineFor(match);
+        const lock = locks.get(matchId(tourOf(match), String(match.matchKey)));
+        const changed = pairChangedBeforeLock(stored, match, lock, nowMs);
+        const pick = changed ? null : stored;
         open.push({
             matchKey: String(match.matchKey),
             tournamentKey: String(match.tournamentKey || ''),
@@ -501,6 +531,7 @@ export async function handlePicksOpen(request, env) {
             player2Key: p2,
             player2Name: match.player2Name || '',
             pick: pick ? String(pick.picked_player_key) : null,
+            confidence: pick && pick.confidence != null ? Number(pick.confidence) : null,
         });
     }
     open.sort((a, b) => (a.locksAtUtc || '').localeCompare(b.locksAtUtc || '')
@@ -637,13 +668,14 @@ export async function handlePicksMine(request, env) {
             const t = lock ? lock.tour : (pick.pick_tour || pick.tour || '');
             const same = board.matches.filter(row => String(row.matchKey) === String(pick.match_key));
             const match = t ? same.find(row => tourOf(row) === t) : (same.length === 1 ? same[0] : undefined);
-            const view = { ...mineView(pick, match), tour: t || (match ? tourOf(match) : '') };
-            if (pick.result === 'correct' || pick.result === 'wrong') {
-                view.counts = !pause.countingPaused && pickCounts(pick);
+            const shown = shownPick(pick, match, lock, nowMs);
+            const view = { ...mineView(shown, match), tour: t || (match ? tourOf(match) : '') };
+            if (shown.result === 'correct' || shown.result === 'wrong') {
+                view.counts = !pause.countingPaused && pickCounts(shown);
             }
-            Object.assign(view, positionState(pick, lock, match,
+            Object.assign(view, positionState(shown, lock, match,
                 match ? gradeRow(match, board.overlays) : null, view.counts === true, nowMs),
-                positionTimes(pick, lock, match, nowMs));
+                positionTimes(shown, lock, match, nowMs));
             return view;
         });
     return { picks: views, summary: positionSummary(views) };
